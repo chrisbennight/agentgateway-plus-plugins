@@ -4860,7 +4860,7 @@
     },
     "/api/v1/price-proposal-imports": {
       "post": {
-        "summary": "Import agentgateway's price lists as proposals: for each provider route with no price and no pending proposal, the entries for its upstream provider and upstream model in the pinned agentgateway release's built-in list and in the deployment's own entries, if given, the deployment's laid over the built-in one as agentgateway does: base rates field by field, and tiers by service tier, the deployment's tiers for a service tier replacing the built-in ones for it. Proposals from the built-in list alone are proposed by the list, so anyone else with `approve_prices` may approve them; those with any rate from the deployment's entries are proposed by the caller",
+        "summary": "Import agentgateway's price lists as proposals: for each provider route with no price and no pending proposal, the entries for its upstream provider and upstream model in the pinned agentgateway release's built-in list and in the deployment's own entries, if given, the deployment's laid over the built-in one as agentgateway does: base rates field by field, and tiers by service tier, the deployment's tiers for a service tier replacing the built-in ones for it. Proposals from the built-in list alone are proposed by the list; those with any rate from the deployment's entries are proposed by the caller",
         "operationId": "import_price_proposals",
         "x-permission": "propose_prices",
         "security": [

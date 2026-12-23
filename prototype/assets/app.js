@@ -555,7 +555,7 @@
             <p class="untrusted section-gap">${icon('info', 'icon sm')} Evidence as submitted, shown as plain text</p><pre class="def">${esc(p.evidence)}</pre></div>
         </div>
         <footer class="proposal-foot">
-          <span class="why">Approving applies the new rates on every instance within about a second.</span>
+          <span class="why">${scheduled ? `Approving schedules the new rates to start ${esc(p.effective)}.` : 'Approving applies the new rates on every instance within about a second.'}</span>
           ${canChange() ? `<button class="btn danger" type="button" data-action="reject" data-id="${p.id}">Reject</button><button class="btn" type="button" data-action="schedule" data-id="${p.id}">${icon('calendar-clock')}Approve for a later time</button><button class="btn primary" type="button" data-action="approve" data-id="${p.id}">${icon('check')}${scheduled ? 'Approve as scheduled' : 'Approve now'}</button>` : ''}
         </footer></article>`;
     }).join('');
@@ -931,7 +931,7 @@
       case 'approve-model': openDialog(`Approve ${el.dataset.name}?`, 'Requests for this model are served from now on. Approving does not set a price; usage without a rate is recorded as unpriced.', 'Approve model', { onConfirm: () => toast(`${el.dataset.name} approved`) }); break;
       case 'propose': proposeDrawer(el.dataset.route, el.dataset.kind); break;
       case 'submit-proposal': closeOverlay(); toast('Proposal submitted. It is not in effect until it is approved.'); break;
-      case 'approve': openDialog(`Approve ${id}?`, 'The new rates apply on every instance within about a second. Requests already allowed keep the price they were allowed at.', 'Approve', { onConfirm: () => toast(`${id} approved`) }); break;
+      case 'approve': { const start = D.proposals.find((p) => p.id === id).effective; openDialog(`Approve ${id}?`, `${start === 'When approved' ? 'The new rates apply on every instance within about a second.' : `The new rates start ${start} on every instance.`} Requests already allowed keep the price they were allowed at.`, 'Approve', { onConfirm: () => toast(`${id} approved`) }); break; }
       case 'schedule': openDialog(`Approve ${id} for a later time`, 'The new rates start at this time on every instance. Until then they are listed as scheduled.', 'Approve and schedule', { field: '<div class="field section-gap"><label for="sch-at">Start (UTC)</label><input id="sch-at" class="input" type="datetime-local" value="2027-01-01T00:00"></div>', onConfirm: () => toast(`${id} approved and scheduled for 1 Jan 2027, 00:00 UTC`) }); break;
       case 'reject': openDialog(`Reject ${id}?`, 'The proposer sees your reason. Nothing changes in the prices.', 'Reject proposal', { danger: true, field: '<div class="field section-gap"><label for="rej-why">Reason</label><textarea id="rej-why" class="input"></textarea></div>', onConfirm: () => toast(`${id} rejected`) }); break;
       case 'bulk-approve': openDialog(`Approve ${ui.selected.size} proposals?`, 'Each applies at its own start time.', 'Approve selected', { onConfirm: () => toast(`${ui.selected.size} proposals approved`) }); break;
