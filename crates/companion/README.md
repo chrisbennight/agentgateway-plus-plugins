@@ -891,8 +891,9 @@ proposal is never in effect; only its approval saves it as a price version.
   at once, all or none; a batch that takes so long that its first prices would apply before it
   commits is refused, so approve fewer or give a later `effective_at`.
 - **Your own proposals:** a person or an agent with `approve_prices` may approve or reject a
-  proposal they made, alone or in a bulk approval. The version and the change history then name
-  them as both proposer and approver.
+  proposal they made, alone or in a bulk approval. The proposal and the change history then name
+  them as both proposer and decider, and a version saved by approving it names them as `set_by`
+  and `approved_by`.
 - **Superseded:** any new version of a route, approved or saved directly, marks the route's other
   pending proposals `superseded`, since they were compared with an older price; propose again
   against the new one.
