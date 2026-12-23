@@ -752,15 +752,15 @@ async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
             let mut dave = client(&slice, Some(&token), version);
             let list = dave.list_tools().await;
             let call = read(&mut dave).await;
-            let listing = list.error()["message"].as_str().expect("a message");
-            assert_eq!(list.error()["code"], -32603, "{broken} {version}");
             if broken == "companion" {
                 for answer in [&list, &call] {
-                    let message = &answer.error()["message"];
-                    assert_eq!(message, "guardrail check failed", "{version}");
+                    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE, "{version}");
+                    assert!(answer.header("www-authenticate").is_none(), "{version}");
                 }
                 continue;
             }
+            let listing = list.error()["message"].as_str().expect("a message");
+            assert_eq!(list.error()["code"], -32603, "{broken} {version}");
             // The companion says that a retry may work, and gives a request id where there is a
             // record to find with it.
             assert_eq!(call.result()["isError"], true, "{broken} {version}");
@@ -776,15 +776,29 @@ async fn lists_and_calls_are_refused_when_they_cannot_be_checked_or_recorded() {
             // The other checks record or decide a list once the servers have answered.
             assert_eq!(reached().1, before.1);
         }
-        // The alerts go by these outcomes. Only the policy service is asked after the servers. The
-        // other failures stop an older client's list at the gateway's own `initialize`, which
+        // The alerts go by these. A companion that does not answer stops a request before
+        // agentgateway counts it as an MCP one. Only the policy service is asked after the servers.
+        // The other failures stop an older client's list at the gateway's own `initialize`, which
         // agentgateway counts instead of the list, so the companion's own count has to show them.
-        let expected = if broken == "policy service" {
-            ("protocol_error", 2.0)
-        } else {
-            ("gateway_error", 1.0)
+        let expected: &[_] = match broken {
+            "companion" => &[],
+            "policy service" => &[("protocol_error", 2.0)],
+            _ => &[("gateway_error", 1.0)],
         };
-        assert_eq!(failed_lists(&slice).await, [expected], "{broken}");
+        assert_eq!(failed_lists(&slice).await, expected, "{broken}");
+        if broken == "companion" {
+            let metrics = gateway_metrics(&slice).await;
+            for route in ["default/tools", "default/tool-calls"] {
+                assert!(
+                    metrics.lines().any(|line| {
+                        line.starts_with("agentgateway_requests_total{")
+                            && line.contains("status=\"503\",reason=\"ExtAuth\"")
+                            && line.contains(&format!("route=\"{route}\""))
+                    }),
+                    "{metrics}"
+                );
+            }
+        }
         if broken != "companion" {
             let failed = ["point=\"mcp\"", "outcome=\"failed\""];
             let failed = metric(&slice, "companion_checks_total", &failed).await;
@@ -915,7 +929,7 @@ async fn a_server_that_fails_partway_through_an_answer_affects_only_that_answer(
 /// key still gets the gateway's own refusal.
 #[tokio::test(flavor = "multi_thread")]
 async fn callers_with_a_key_are_told_about_a_failed_server_too() {
-    let key = random_hex();
+    let key = new_key();
     let slice = Slice::configured(Transport::Dual, with_support_key(&key)).await;
     let with_key = |key: &str, version: &'static str| {
         let mut bot = client(&slice, None, version);
@@ -938,7 +952,7 @@ async fn callers_with_a_key_are_told_about_a_failed_server_too() {
             version,
             "key",
         );
-        let wrong = random_hex();
+        let wrong = new_key();
         for refused in [
             with_key(&wrong, version).list_tools().await,
             read(with_key(&wrong, version)).await,
@@ -989,7 +1003,7 @@ fn own_discovery_answer() -> Value {
 /// gateway answers discovery itself, so clients connect and use the other server.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_answers_404_does_not_stop_clients_from_connecting() {
-    let key = random_hex();
+    let key = new_key();
     let slice = newest_only_slice(&key).await;
     let token = slice.token("dave", "support");
     for status in [
@@ -1014,12 +1028,12 @@ async fn a_server_that_answers_404_does_not_stop_clients_from_connecting() {
     }
 }
 
-/// The gateway's own answer to discovery comes after the sign-in and before the companion. So it
+/// The gateway's own answer to discovery comes after the sign-in and before the policy. So it
 /// tells a blocked caller nothing that others do not get, and their lists and calls are still
 /// refused and recorded.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gateways_discovery_answer_needs_a_sign_in_and_tells_everyone_the_same() {
-    let key = random_hex();
+    let key = new_key();
     let slice = newest_only_slice(&key).await;
     let mut claims = slice.issuer.standard_claims("dave");
     claims["aud"] = json!(RESOURCE);
@@ -1032,7 +1046,7 @@ async fn the_gateways_discovery_answer_needs_a_sign_in_and_tells_everyone_the_sa
     let dave = format!("{}#dave", slice.issuer.issuer());
     slice.set_blocked(Records::Users, &dave, true).await;
     let token = slice.token("dave", "support");
-    let wrong_key = random_hex();
+    let wrong_key = new_key();
     let at_servers = || (slice.docs.requests().len(), slice.tickets.requests().len());
     let before = at_servers();
     for token in [None, Some(&*expired)] {
@@ -1079,7 +1093,7 @@ async fn the_gateways_discovery_answer_needs_a_sign_in_and_tells_everyone_the_sa
 /// because an empty one would say that there are no tools.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_fails_when_every_server_is_down() {
-    let key = random_hex();
+    let key = new_key();
     let mut slice = newest_only_slice(&key).await;
     let token = slice.token("dave", "support");
     for case in ["404", "stopped"] {
@@ -1101,47 +1115,29 @@ async fn a_list_fails_when_every_server_is_down() {
     }
 }
 
-/// The example's four MCP routes each have the same rules, checks and limits as the others of their
-/// kind. The fifth route is the check relay.
+/// The example's two MCP routes have the same sign-in, checks and servers. The third route is the
+/// check relay.
 #[test]
 fn the_routes_stay_in_step() {
     let example = include_str!("../../../../../examples/agentgateway/mcp.yaml");
     let config = yaml_rust2::YamlLoader::load_from_str(example).expect("YAML");
     let routes = config[0]["routes"].as_vec().expect("routes");
-    let named = |name: &str| {
-        routes
-            .iter()
-            .find(|route| route["name"].as_str() == Some(name))
-            .unwrap_or_else(|| panic!("no route {name}"))
-    };
-    assert_eq!(routes.len(), 5);
-    let (first_list, first_call) = (named("tools"), named("tool-calls"));
-    for (list, call, sign_in) in [
-        ("tools", "tool-calls", "mcpAuthentication"),
-        ("tools-api-key", "tool-calls-api-key", "apiKey"),
+    let names: Vec<_> = routes.iter().map(|route| route["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        [Some("check-relay"), Some("tools"), Some("tool-calls")]
+    );
+    let (list, call) = (&routes[1], &routes[2]);
+    assert_eq!(list["backends"][0]["mcp"], call["backends"][0]["mcp"]);
+    for rule in [
+        "mcpAuthentication",
+        "extAuthz",
+        "authorization",
+        "directResponse",
+        "mcpGuardrails",
     ] {
-        let (list, call) = (named(list), named(call));
-        assert!(!list["policies"][sign_in].is_badvalue());
-        assert_eq!(list["policies"][sign_in], call["policies"][sign_in]);
-        assert_eq!(list["backends"][0]["mcp"], call["backends"][0]["mcp"]);
-        for (route, first) in [(list, first_list), (call, first_call)] {
-            for rule in ["authorization", "directResponse", "mcpGuardrails"] {
-                assert_eq!(route["policies"][rule], first_list["policies"][rule]);
-            }
-            for rule in ["transformations", "timeout"] {
-                assert_eq!(route["policies"][rule], first["policies"][rule]);
-            }
-            assert_eq!(
-                route["backends"][0]["policies"],
-                first["backends"][0]["policies"]
-            );
-            if sign_in == "apiKey" {
-                assert_eq!(
-                    route["policies"]["requestHeaderModifier"]["remove"][0].as_str(),
-                    Some("authorization")
-                );
-            }
-        }
+        assert!(!list["policies"][rule].is_badvalue(), "{rule}");
+        assert_eq!(list["policies"][rule], call["policies"][rule], "{rule}");
     }
 }
 

@@ -18,8 +18,9 @@
 //! request, and the check sees it as an `upgrade` header (see [`CheckInput::upgrade`]).
 
 use envoy_types::ext_authz::v3::pb::CheckRequest;
+use envoy_types::pb::envoy::service::auth::v3::AttributeContext;
 use envoy_types::pb::google::protobuf::value::Kind;
-use envoy_types::pb::google::protobuf::{Struct, Value as ProtoValue};
+use envoy_types::pb::google::protobuf::{ListValue, Struct, Value as ProtoValue};
 use serde_json::{Map, Value};
 
 use crate::{MODEL_GROUP_HEADER, REQUEST_ID_HEADER, ROUTED_MODEL_HEADER};
@@ -39,6 +40,9 @@ const UPGRADE_HEADER: &str = "upgrade";
 /// The context key and value that mark the gateway-level check.
 pub const CHECK_CONTEXT: &str = "check";
 pub const GATEWAY_CHECK: &str = "gateway";
+/// The value of [`CHECK_CONTEXT`] that marks the check of an MCP route, which
+/// [`crate::mcp::route_check`] answers.
+pub const MCP_CHECK: &str = "mcp";
 /// The context key carrying the server's label in a server check.
 pub const SERVER_CONTEXT: &str = "server";
 
@@ -248,18 +252,7 @@ impl CheckInput {
             field(MODEL_ENTRY, "bodyTooLarge").and_then(|value| value.kind.as_ref()),
             Some(Kind::BoolValue(true))
         );
-        let token = match field(TOKEN_ENTRY, "claims").and_then(|value| value.kind.as_ref()) {
-            Some(Kind::StructValue(claims)) => Some(Token {
-                claims: struct_to_json(claims),
-                token_type: match field(TOKEN_TYPE_ENTRY, "typ")
-                    .and_then(|value| value.kind.as_ref())
-                {
-                    Some(Kind::StringValue(typ)) => Some(typ.clone()),
-                    _ => None,
-                },
-            }),
-            _ => None,
-        };
+        let token = attributes.and_then(verified_token);
         let api_key = match field(KEY_ENTRY, "apiKey").and_then(|value| value.kind.as_ref()) {
             Some(Kind::StructValue(key)) => Some(struct_to_json(key)),
             _ => None,
@@ -324,6 +317,26 @@ impl CheckInput {
     }
 }
 
+/// The access token the gateway verified, from the entries [`TOKEN_ENTRY`] and
+/// [`TOKEN_TYPE_ENTRY`]. Callers cannot write these.
+pub(crate) fn verified_token(attributes: &AttributeContext) -> Option<Token> {
+    let entries = &attributes.metadata_context.as_ref()?.filter_metadata;
+    let Some(Kind::StructValue(claims)) = &entries.get(TOKEN_ENTRY)?.fields.get("claims")?.kind
+    else {
+        return None;
+    };
+    let typ = entries
+        .get(TOKEN_TYPE_ENTRY)
+        .and_then(|entry| entry.fields.get("typ")?.kind.as_ref());
+    Some(Token {
+        claims: struct_to_json(claims),
+        token_type: match typ {
+            Some(Kind::StringValue(typ)) => Some(typ.clone()),
+            _ => None,
+        },
+    })
+}
+
 /// A protocol buffer `Struct` as a JSON object.
 pub fn struct_to_json(fields: &Struct) -> Map<String, Value> {
     fields
@@ -348,15 +361,43 @@ fn value_to_json(value: &ProtoValue) -> Value {
     }
 }
 
+/// A JSON object as a protocol buffer `Struct`.
+pub fn json_to_struct(fields: &Map<String, Value>) -> Struct {
+    let mut converted = Struct::default();
+    converted.fields = fields
+        .iter()
+        .map(|(key, value)| (key.clone(), json_to_value(value)))
+        .collect();
+    converted
+}
+
+fn json_to_value(value: &Value) -> ProtoValue {
+    let kind = match value {
+        Value::Null => Kind::NullValue(0),
+        Value::Bool(flag) => Kind::BoolValue(*flag),
+        Value::Number(number) => Kind::NumberValue(number.as_f64().unwrap_or_default()),
+        Value::String(text) => Kind::StringValue(text.clone()),
+        Value::Array(items) => {
+            let mut list = ListValue::default();
+            list.values = items.iter().map(json_to_value).collect();
+            Kind::ListValue(list)
+        }
+        Value::Object(fields) => Kind::StructValue(json_to_struct(fields)),
+    };
+    let mut converted = ProtoValue::default();
+    converted.kind = Some(kind);
+    converted
+}
+
 /// Builders for check requests shaped like agentgateway's, for tests here and elsewhere.
 pub mod build {
     use envoy_types::ext_authz::v3::pb::CheckRequest;
     use envoy_types::pb::envoy::config::core::v3::Metadata;
     use envoy_types::pb::envoy::service::auth::v3::AttributeContext;
     use envoy_types::pb::envoy::service::auth::v3::attribute_context::{HttpRequest, Request};
-    use envoy_types::pb::google::protobuf::value::Kind;
-    use envoy_types::pb::google::protobuf::{ListValue, Struct, Value as ProtoValue};
     use serde_json::Value;
+
+    use super::json_to_struct;
 
     /// A check request with this context, path, headers, and metadata entries (each a JSON
     /// object).
@@ -375,12 +416,10 @@ pub mod build {
         request.http = Some(http);
         let mut filter_metadata = Metadata::default();
         for (entry, value) in metadata {
-            if let Kind::StructValue(fields) =
-                json_to_value(value).kind.unwrap_or(Kind::NullValue(0))
-            {
+            if let Value::Object(fields) = value {
                 filter_metadata
                     .filter_metadata
-                    .insert((*entry).to_owned(), fields);
+                    .insert((*entry).to_owned(), json_to_struct(fields));
             }
         }
         let mut attributes = AttributeContext::default();
@@ -394,30 +433,6 @@ pub mod build {
         let mut check = CheckRequest::default();
         check.attributes = Some(attributes);
         check
-    }
-
-    fn json_to_value(value: &Value) -> ProtoValue {
-        let kind = match value {
-            Value::Null => Kind::NullValue(0),
-            Value::Bool(flag) => Kind::BoolValue(*flag),
-            Value::Number(number) => Kind::NumberValue(number.as_f64().unwrap_or_default()),
-            Value::String(text) => Kind::StringValue(text.clone()),
-            Value::Array(items) => {
-                let mut list = ListValue::default();
-                list.values = items.iter().map(json_to_value).collect();
-                Kind::ListValue(list)
-            }
-            Value::Object(fields) => {
-                let mut object = Struct::default();
-                for (key, value) in fields {
-                    object.fields.insert(key.clone(), json_to_value(value));
-                }
-                Kind::StructValue(object)
-            }
-        };
-        let mut proto = ProtoValue::default();
-        proto.kind = Some(kind);
-        proto
     }
 }
 

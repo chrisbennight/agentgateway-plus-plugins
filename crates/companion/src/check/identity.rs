@@ -14,13 +14,12 @@
 //!   team claim's name), because every charge needs a team; its organization and roles are read
 //!   under the same names as for tokens.
 //!
-//! MCP requests follow the same rule with three differences (see [`SignInRule::identify_mcp`]): an
-//! issuer's tokens may have to hold more claims (`mcp_required_claims`); a key counts only when the
-//! settings turn keys on for MCP (`sign_in.mcp_api_keys`), and is then used even beside a token;
-//! and a key whose metadata has a `name` is a caller of its own ([`named_key_id`]), so policies,
-//! blocking, and the audit log can name that one key.
+//! The model checks read the keys listed in the gateway's configuration, as above. An MCP request is
+//! resolved by [`SignInRule::resolve`] instead, which finds a key the service keeps (see
+//! [`crate::keys`]) by the secret the caller sent, and gives it an id of its own. An issuer's
+//! tokens may also have to hold more claims for MCP (`mcp_required_claims`).
 //!
-//! Anything else is refused with 401, including a model request with both a token and a key: a caller
+//! Anything else is refused with 401, including a request with both a token and a key: a caller
 //! signs in one way per request, so whose identity and budget count is never ambiguous. Identity values must be at most [`MAX_IDENTITY_BYTES`] long
 //! and contain no NUL character (which Postgres text cannot hold), so a value the audit log could
 //! not store refuses only its own check rather than failing the audit batch it would join.
@@ -34,19 +33,23 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use deadpool_postgres::Pool;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::Error;
 use crate::check::input::{CheckInput, Token};
 use crate::check::pipeline::{Identified, IdentityStage, Refusal};
 use crate::config::{AdminClaim, AdminRole, Claims, DEFAULT_TOKEN_TYPES, SignIn};
+use crate::keys;
 
 /// The longest identity value accepted, in bytes. Real issuers, subjects, and team names are far
 /// shorter; the limit keeps audit records small.
 pub const MAX_IDENTITY_BYTES: usize = 512;
 
 /// How the caller signed in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CallerKind {
     Token,
     ApiKey,
@@ -63,11 +66,11 @@ impl CallerKind {
 }
 
 /// A signed-in caller and whom their spending counts toward.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Caller {
     pub kind: CallerKind,
-    /// `issuer#subject` for a token. For an API key, its own id on an MCP request made with a
-    /// named key (see [`named_key_id`]), and none otherwise.
+    /// `issuer#subject` for a token, `key:<name>` for a key the service keeps, and none for a key
+    /// listed in the gateway's configuration.
     pub user: Option<String>,
     pub team: Option<String>,
     pub org: Option<String>,
@@ -79,19 +82,13 @@ pub struct Caller {
 /// user's id starts with it, because an issuer is a URL.
 pub const API_KEY_SUBJECT_PREFIX: &str = "apikey:";
 
-/// The prefix of the id of one named API key (see [`named_key_id`]).
+/// The prefix of an API key's id; its name follows (see [`crate::keys`]). It differs from
+/// [`API_KEY_SUBJECT_PREFIX`], so no key shares an id with a whole team.
 pub const NAMED_KEY_PREFIX: &str = "key:";
 
-/// The API key metadata field that names the key itself.
-const KEY_NAME: &str = "name";
-
-/// The id of the API key called `name` of `team`: `key:<team>#<name>`. A `#` or `%` in the team is
-/// written `%23` or `%25`, so the first `#` always ends the team and no two keys share an id. The
-/// prefix differs from [`API_KEY_SUBJECT_PREFIX`], so no key shares an id with a whole team.
-pub fn named_key_id(team: &str, name: &str) -> String {
-    let team = team.replace('%', "%25").replace('#', "%23");
-    format!("{NAMED_KEY_PREFIX}{team}#{name}")
-}
+/// The header an API key is sent in. Without an identity provider, `Authorization: Bearer` works
+/// too.
+pub(crate) const KEY_HEADER: &str = "x-api-key";
 
 /// The most roles read from one caller; more refuses the check.
 pub const MAX_ROLES: usize = 64;
@@ -136,7 +133,6 @@ pub struct SignInRule {
     model_aliases: HashMap<String, Vec<String>>,
     admin_audiences: HashMap<String, Vec<String>>,
     mcp_issuers: HashMap<String, McpIssuer>,
-    mcp_api_keys: bool,
     issuers: HashMap<String, Accepted>,
     default: Accepted,
     claims: Claims,
@@ -179,7 +175,6 @@ impl SignInRule {
                     )
                 })
                 .collect(),
-            mcp_api_keys: settings.mcp_api_keys,
             issuers: settings
                 .issuers
                 .iter()
@@ -278,27 +273,47 @@ impl SignInRule {
 }
 
 impl SignInRule {
-    /// The caller of an MCP request, from what the gateway verified: a token for MCP, or an API
-    /// key when the settings turn keys on for MCP. The gateway checks that the token names an MCP
-    /// audience and that the key is one of those listed for MCP; this rule checks the audience
-    /// again and whether keys may be used at all. A key beside a token is the one used: the
-    /// example gateway configuration removes the token of a request that has a key.
-    pub fn identify_mcp(
+    /// The caller that a request's credentials belong to, if they may use `api`. `token` is the
+    /// token the gateway verified, and `headers` are the request's, by lowercase name. The gateway
+    /// takes a verified token out of `Authorization`, so whatever that header still holds is
+    /// unverified and can only be an API key.
+    ///
+    /// A request must carry exactly one credential. A key is looked up once, and an unknown one
+    /// costs no more than that. Whether the caller or their team is blocked is for the caller's
+    /// records to say (see [`crate::callers`]), for a key as for a person.
+    pub(crate) async fn resolve(
         &self,
+        pool: &Pool,
+        api: Api,
         token: Option<&Token>,
-        api_key: Option<&Map<String, Value>>,
-    ) -> Identified {
-        match (token, api_key) {
-            (_, Some(_)) if !self.mcp_api_keys => {
-                refused("API keys are not turned on for MCP (sign_in.mcp_api_keys)")
-            }
-            (_, Some(key)) => match self.identify_key(key) {
-                Identified::Caller(caller) => name_key(caller, text(key, KEY_NAME)),
-                other => other,
+        headers: &HashMap<String, String>,
+    ) -> Result<Identified, Error> {
+        let secret = match (token, headers.get(KEY_HEADER), headers.get("authorization")) {
+            (Some(token), None, None) => return Ok(self.identify_token(token, api)),
+            (None, Some(secret), None) => secret,
+            (None, None, Some(value)) => match value.split_once(' ') {
+                Some((scheme, secret)) if scheme.eq_ignore_ascii_case("bearer") => secret.trim(),
+                _ => {
+                    return Ok(refused(
+                        "the Authorization header is not a bearer credential",
+                    ));
+                }
             },
-            (Some(token), None) => self.identify_token(token, Api::Mcp),
-            (None, None) => refused("no verified access token or API key"),
-        }
+            (None, None, None) => return Ok(refused("no access token or API key")),
+            _ => {
+                return Ok(Identified::Refused(Refusal::credential(
+                    "Send an access token or an API key, not both.",
+                    "the request carries more than one credential",
+                )));
+            }
+        };
+        Ok(match keys::find(pool, secret).await? {
+            Some(key) => key_caller(key, api),
+            None => Identified::Refused(Refusal::credential(
+                "This API key is not known. Check that all of it was sent.",
+                "the API key is not known",
+            )),
+        })
     }
 
     fn identify_key(&self, key: &Map<String, Value>) -> Identified {
@@ -478,15 +493,44 @@ fn values<'a>(claims: &'a Map<String, Value>, name: &str) -> impl Iterator<Item 
         .filter(|value| !value.is_empty())
 }
 
-/// Gives the key called `name`, if it has a name, its own id. A key without one stays its team's.
-fn name_key(caller: Caller, name: Option<&str>) -> Identified {
-    let id = match (name, &caller.team) {
-        (Some(name), Some(team)) => named_key_id(team, name),
-        _ => return Identified::Caller(caller),
+/// The key as a caller, if it is still valid and may use `api`. A key that is not is still named, so
+/// the audit log says which one was refused.
+fn key_caller(key: keys::Found, api: Api) -> Identified {
+    let (access, what) = match api {
+        Api::Model => (key.model_access, "models"),
+        Api::Mcp => (key.tool_access, "tools"),
+        Api::Admin => (false, "the admin API"),
     };
-    match storable(Some(&id)) {
-        Ok(user) => Identified::Caller(Caller { user, ..caller }),
-        Err(()) => refused("an identity value of the API key is too long or not storable text"),
+    let refusal = if key.revoked {
+        Some(Refusal::credential(
+            "This API key was revoked. Ask an administrator for a new one.",
+            "the API key is revoked",
+        ))
+    } else if key.expired {
+        Some(Refusal::credential(
+            "This API key has expired. Ask an administrator for a new one.",
+            "the API key has expired",
+        ))
+    } else if !access {
+        Some(Refusal::new(
+            403,
+            "no_access",
+            &format!("This API key may not use {what}. Ask an administrator to allow it."),
+            &format!("the API key may not use {what}"),
+        ))
+    } else {
+        None
+    };
+    let caller = Caller {
+        kind: CallerKind::ApiKey,
+        user: Some(key.id),
+        team: key.team,
+        org: key.org,
+        roles: key.roles,
+    };
+    match refusal {
+        Some(refusal) => Identified::Blocked { caller, refusal },
+        None => Identified::Caller(caller),
     }
 }
 
@@ -616,7 +660,6 @@ mod tests {
             admin_claims: Vec::new(),
             model_resource: None,
             mcp_resource: None,
-            mcp_api_keys: false,
         })
     }
 
@@ -770,7 +813,6 @@ mod tests {
             admin_claims: Vec::new(),
             model_resource: None,
             mcp_resource: None,
-            mcp_api_keys: false,
         });
         let claims = json!({"iss": "https://issuer", "sub": "x", "preferred_username": "alice",
                             "org": "acme", "organization": "ignored"});
@@ -976,7 +1018,7 @@ mod tests {
     }
 
     /// A rule for MCP at `https://gateway/mcp`, whose issuer also lists `shared-id`.
-    fn mcp_rule(keys: bool, required: &[(&str, &str)]) -> SignInRule {
+    fn mcp_rule(required: &[(&str, &str)]) -> SignInRule {
         SignInRule::new(&SignIn {
             issuers: vec![Issuer {
                 issuer: "https://issuer".to_owned(),
@@ -991,14 +1033,13 @@ mod tests {
             }],
             model_resource: Some("https://models".to_owned()),
             mcp_resource: Some("https://gateway/mcp".to_owned()),
-            mcp_api_keys: keys,
             ..SignIn::default()
         })
     }
 
-    fn mcp(rule: &SignInRule, claims: Option<Value>, key: Option<Value>) -> Identified {
-        let input = input(claims.map(|claims| (claims, Some("JWT"))), key);
-        rule.identify_mcp(input.token.as_ref(), input.api_key.as_ref())
+    fn mcp(rule: &SignInRule, claims: Value) -> Identified {
+        let input = input(Some((claims, Some("JWT"))), None);
+        rule.identify_token(&input.token.expect("a token"), Api::Mcp)
     }
 
     fn reason(identified: Identified) -> String {
@@ -1016,87 +1057,115 @@ mod tests {
         claims
     }
 
-    #[test]
-    fn a_key_signs_in_to_mcp_only_when_the_settings_turn_keys_on() {
-        let key = || Some(json!({"team": "blue"}));
-        let refused = reason(mcp(&mcp_rule(false, &[]), None, key()));
-        assert!(refused.contains("sign_in.mcp_api_keys"), "{refused}");
-        // A token beside the key does not hide that keys are off.
-        assert_refused(mcp(&mcp_rule(false, &[]), Some(shared(json!({}))), key()));
-        // Without a name the key is its team's, as for models.
-        assert_eq!(
-            caller(mcp(&mcp_rule(true, &[]), None, key())),
-            Caller {
-                kind: CallerKind::ApiKey,
-                user: None,
-                team: Some("blue".to_owned()),
-                org: None,
-                roles: Vec::new(),
-            }
-        );
-        assert_refused(mcp(&mcp_rule(true, &[]), None, Some(json!({"name": "ci"}))));
-        assert_refused(mcp(&mcp_rule(true, &[]), None, None));
-    }
-
-    #[test]
-    fn a_named_key_is_a_caller_of_its_own_and_is_used_before_a_token() {
-        let rule = mcp_rule(true, &[]);
-        let key = json!({"team": "blue", "name": "ci", "roles": ["analyst"]});
-        for token in [None, Some(shared(json!({})))] {
-            let found = caller(mcp(&rule, token, Some(key.clone())));
-            assert_eq!(found.kind, CallerKind::ApiKey);
-            assert_eq!(found.user.as_deref(), Some("key:blue#ci"));
-            assert_eq!(found.team.as_deref(), Some("blue"));
-            assert_eq!(found.roles, ["analyst"]);
+    fn found() -> keys::Found {
+        keys::Found {
+            id: "key:ci".to_owned(),
+            team: Some("blue".to_owned()),
+            org: None,
+            roles: vec!["analyst".to_owned()],
+            model_access: true,
+            tool_access: true,
+            dashboard_role: None,
+            permission_sets: Vec::new(),
+            blocked: false,
+            revoked: false,
+            expired: false,
         }
-        // Model requests are unchanged: the key counts as its team.
-        assert_eq!(
-            caller(rule.identify_now(&input(None, Some(key)))).user,
-            None
-        );
-        let long = "x".repeat(MAX_IDENTITY_BYTES);
-        assert_refused(mcp(
-            &rule,
-            None,
-            Some(json!({"team": "blue", "name": long})),
-        ));
     }
 
     #[test]
-    fn no_two_keys_share_an_id_whatever_their_teams_are_called() {
-        let pairs = [
-            ("a", "b#c"),
-            ("a#b", "c"),
-            ("a%23b", "c"),
-            ("a%2523b", "c"),
-            ("a", "b%23c"),
-            ("a:b", "c"),
-            ("a", "b:c"),
-        ];
-        let ids: BTreeSet<String> = pairs
-            .iter()
-            .map(|(team, name)| named_key_id(team, name))
-            .collect();
-        assert_eq!(ids.len(), pairs.len(), "{ids:?}");
-        assert!(ids.iter().all(|id| !id.starts_with(API_KEY_SUBJECT_PREFIX)));
-        assert!(!ids.iter().any(|id| is_http_url(id)));
+    fn a_key_is_the_same_caller_for_every_api_it_may_use() {
+        let model = caller(key_caller(found(), Api::Model));
+        assert_eq!(model.user.as_deref(), Some("key:ci"));
+        assert_eq!(model, caller(key_caller(found(), Api::Mcp)));
+    }
+
+    #[test]
+    fn a_key_that_may_not_be_used_is_refused_by_name_and_told_why() {
+        let told = |change: fn(&mut keys::Found), api| {
+            let mut key = found();
+            change(&mut key);
+            match key_caller(key, api) {
+                Identified::Blocked { caller, refusal } => {
+                    assert_eq!(caller.user.as_deref(), Some("key:ci"));
+                    (refusal.status, refusal.body["error"]["message"].to_string())
+                }
+                other => panic!("not refused by name: {other:?}"),
+            }
+        };
+        for (status, message, refused) in [
+            (401, "revoked", told(|key| key.revoked = true, Api::Mcp)),
+            (401, "expired", told(|key| key.expired = true, Api::Mcp)),
+            (403, "tools", told(|key| key.tool_access = false, Api::Mcp)),
+            (
+                403,
+                "models",
+                told(|key| key.model_access = false, Api::Model),
+            ),
+            (403, "admin", told(|_| {}, Api::Admin)),
+        ] {
+            assert_eq!(refused.0, status);
+            assert!(refused.1.contains(message), "{}", refused.1);
+        }
+    }
+
+    /// The database is not asked about any of these.
+    #[tokio::test]
+    async fn a_request_must_carry_exactly_one_credential() {
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+        let pool = crate::db::pool(nowhere.parse().expect("settings"), 1).expect("a pool");
+        let rule = mcp_rule(&[]);
+        let resolve = async |token: Option<Token>, headers: &[(&str, &str)]| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            rule.resolve(&pool, Api::Mcp, token.as_ref(), &headers)
+                .await
+                .expect("no lookup")
+        };
+        let token = || input(Some((shared(json!({})), Some("JWT"))), None).token;
+        caller(resolve(token(), &[]).await);
+        for (token, headers, expected) in [
+            (None, &[][..], "no access token or API key"),
+            (None, &[("x-api-key", "")][..], "not known"),
+            (None, &[("x-api-key", "another-product")][..], "not known"),
+            (None, &[("authorization", "Bearer a.b.c")][..], "not known"),
+            (None, &[("authorization", "Basic YTpi")][..], "not a bearer"),
+            (token(), &[("x-api-key", "agwp_1")][..], "more than one"),
+            (
+                token(),
+                &[("authorization", "Bearer agwp_1")][..],
+                "more than one",
+            ),
+            (
+                None,
+                &[("x-api-key", "agwp_1"), ("authorization", "Bearer agwp_1")][..],
+                "more than one",
+            ),
+        ] {
+            let refused = resolve(token, headers).await;
+            assert_refused(refused.clone());
+            let reason = reason(refused);
+            assert!(reason.contains(expected), "{reason}");
+        }
     }
 
     #[test]
     fn an_issuer_can_ask_for_a_claim_that_its_id_tokens_lack() {
         // Without the setting, only the audience and the type count.
-        caller(mcp(&mcp_rule(false, &[]), Some(shared(json!({}))), None));
-        let rule = mcp_rule(false, &[("scope", "tools")]);
-        let refused = reason(mcp(&rule, Some(shared(json!({}))), None));
+        caller(mcp(&mcp_rule(&[]), shared(json!({}))));
+        let rule = mcp_rule(&[("scope", "tools")]);
+        let refused = reason(mcp(&rule, shared(json!({}))));
         assert!(refused.contains("scope"), "{refused}");
-        assert_refused(mcp(&rule, Some(shared(json!({"scope": "tools2 x"}))), None));
+        assert_refused(mcp(&rule, shared(json!({"scope": "tools2 x"}))));
         for scope in [json!("tools"), json!("openid tools"), json!(["x", "tools"])] {
-            caller(mcp(&rule, Some(shared(json!({"scope": scope}))), None));
+            caller(mcp(&rule, shared(json!({"scope": scope}))));
         }
         // Words count only in the scope claims; another claim is compared whole.
-        let rule = mcp_rule(false, &[("use", "access")]);
-        assert_refused(mcp(&rule, Some(shared(json!({"use": "no access"}))), None));
-        caller(mcp(&rule, Some(shared(json!({"use": "access"}))), None));
+        let rule = mcp_rule(&[("use", "access")]);
+        assert_refused(mcp(&rule, shared(json!({"use": "no access"}))));
+        caller(mcp(&rule, shared(json!({"use": "access"}))));
         // The check is for MCP; the same token still works for models.
         let models = json!({"iss": "https://issuer", "sub": "alice", "aud": "https://models"});
         caller(rule.identify_now(&input(Some((models, Some("JWT"))), None)));
@@ -1104,14 +1173,13 @@ mod tests {
 
     #[test]
     fn mcp_refuses_a_token_for_an_audience_the_operator_did_not_list_for_it() {
-        let rule = mcp_rule(true, &[]);
+        let rule = mcp_rule(&[]);
         for audience in [json!("https://models"), json!("other"), json!(null)] {
-            assert_refused(mcp(&rule, Some(shared(json!({"aud": audience}))), None));
+            assert_refused(mcp(&rule, shared(json!({"aud": audience}))));
         }
         caller(mcp(
             &rule,
-            Some(shared(json!({"aud": ["https://models", "shared-id"]}))),
-            None,
+            shared(json!({"aud": ["https://models", "shared-id"]})),
         ));
     }
 }

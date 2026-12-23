@@ -7,19 +7,19 @@
 use deadpool_postgres::Pool;
 use serde_json::{Value, json};
 
-use super::store::{Caller, StoreError};
+use super::store::StoreError;
 use crate::check::identity::{self, CallerKind};
 use crate::check::policy::ConfiguredPolicy;
 use crate::config::ToolReviewSettings;
 use crate::mcp::reviews::{self, Withheld};
 use crate::mcp::{MAX_NAME_BYTES, storable_name};
 
-/// Whether `caller` sees `tool` of `server` in a tool list now, and what each check says.
+/// Whether the caller with the id `user` sees `tool` of `server` in a tool list now, and what each check says.
 pub async fn explain(
     pool: &Pool,
     policy: &ConfiguredPolicy,
     settings: &ToolReviewSettings,
-    caller: &Caller,
+    user: &str,
     server: &str,
     tool: &str,
 ) -> Result<Value, StoreError> {
@@ -29,30 +29,18 @@ pub async fn explain(
              bytes and no zero character."
         )));
     }
-    let (column, id) = match caller {
-        Caller::User(id) => ("user_id", id),
-        // A team stands for its API keys without a name: people and named keys are asked about by
-        // their own ids.
-        Caller::Team(id) => (
-            "caller_kind = 'api_key' AND user_id IS NULL AND team_id",
-            id,
-        ),
-    };
     // Only records of requests count: that of an answer to a slow list can come after a newer
     // request, and every list has a request.
     let (identity, seen_at, listed) = {
         let client = pool.get().await?;
         let last = client
             .query_opt(
-                &format!(
-                    "SELECT caller_kind, user_id, team_id, org_id, roles::text,
-                            to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
-                     FROM audit_log
-                     WHERE {column} = $1 AND point = 'mcp'
-                       AND caller_kind IS NOT NULL
-                     ORDER BY id DESC LIMIT 1"
-                ),
-                &[id],
+                "SELECT caller_kind, user_id, team_id, org_id, roles::text,
+                        to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+                 FROM audit_log
+                 WHERE user_id = $1 AND point = 'mcp' AND caller_kind IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                &[&user],
             )
             .await?
             .ok_or(StoreError::NotFound(
@@ -82,10 +70,10 @@ pub async fn explain(
         (identity, last.try_get::<_, String>(5)?, listed)
     };
 
-    let blocked = crate::callers::standing(pool, &identity)
-        .await?
-        .refusal()
-        .map(|refusal| refusal.reason);
+    let blocked = match crate::callers::standing(pool, &identity).await?.refusal() {
+        Some(refusal) => Some(refusal.reason),
+        None => key_refusal(pool, user).await?,
+    };
     let listings = policy
         .list_tools(&identity, &[(server.to_owned(), tool.to_owned())])
         .await
@@ -138,4 +126,22 @@ pub async fn explain(
         "review": withheld.map(Withheld::reason),
         "recorded": listed,
     }))
+}
+
+/// Why the key `id` may not use tools at all, if it is a key and that is so.
+async fn key_refusal(pool: &Pool, id: &str) -> Result<Option<String>, StoreError> {
+    let client = pool.get().await?;
+    let reason = client
+        .query_opt(
+            "SELECT CASE WHEN revoked_at IS NOT NULL THEN 'the API key is revoked'
+                         WHEN expires_at <= now() THEN 'the API key has expired'
+                         WHEN NOT tool_access THEN 'the API key may not use tools' END
+             FROM users WHERE id = $1 AND kind = 'key'",
+            &[&id],
+        )
+        .await?;
+    Ok(match reason {
+        Some(reason) => reason.try_get(0)?,
+        None => None,
+    })
 }

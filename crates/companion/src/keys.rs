@@ -43,8 +43,8 @@ pub fn key_id(name: &str) -> String {
 }
 
 /// Whether the user id `id` is that of a key, which only creating the key may make a record for.
-/// The id of a key listed in the gateway's own configuration holds a `#`, which no name of a key
-/// kept here can.
+/// An id with a `#` is not: earlier releases recorded keys listed in the gateway's configuration as
+/// `key:<team>#<name>`, and no name of a key kept here can hold one.
 pub fn is_key_id(id: &str) -> bool {
     id.strip_prefix(NAMED_KEY_PREFIX)
         .is_some_and(|name| !name.contains('#'))

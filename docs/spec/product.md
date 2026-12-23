@@ -440,9 +440,9 @@ spending, the audit log and the change history name them the same way.
 - **KEY-7** Every change to a key or team is recorded with who made it. No secret appears in the
   history, in logs, in errors or in what is kept to answer a repeated request.
 
-The gateway does not yet accept the keys managed here on model or tool requests: it accepts the
-keys listed in its own configuration. A dashboard role or admin permissions given to a key do not
-yet sign it in to the admin interface.
+A key that may use tools works for MCP requests. Model requests do not yet accept the keys managed
+here: they accept the keys listed in the gateway's own configuration. A dashboard role or admin
+permissions given to a key do not yet sign it in to the admin interface.
 
 ## 4. The dashboard
 

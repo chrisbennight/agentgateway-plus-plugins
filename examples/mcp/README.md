@@ -2,7 +2,7 @@
 
 Start a gateway with three real MCP servers behind it, connect your agent, and watch what it may and may not do. Everything runs on your computer, and you need no account anywhere.
 
-**Not for production.** The passwords and the API key are published here, and all traffic is plain HTTP. The addresses are reachable only from your own computer.
+**Not for production.** The passwords are published here, and all traffic is plain HTTP. The addresses are reachable only from your own computer.
 
 You need Git, Docker with Docker Compose, and Python 3.10 or later for the first client below.
 
@@ -33,7 +33,18 @@ All three have one address: `http://127.0.0.1:3100/mcp`. Two people can sign in:
 | `dave` | `dave-demo-password` | support | All three servers |
 | `bob` | `bob-demo-password` | ml-platform | `demo-memory` and `demo-terraform` |
 
-Programs that cannot sign in use an API key. The demo key `agw-plus-demo-tools-key` works as a member of the support team.
+Programs that cannot sign in use an API key. An administrator makes one, here `erin`, who may use the admin API. These two commands sign her in and create a key for the support team that may use tools:
+
+```sh
+token="$(curl -s http://127.0.0.1:8080/realms/agw-plus/protocol/openid-connect/token \
+  -d grant_type=password -d client_id=agw-plus-admin-cli -d username=erin -d password=erin-demo-password \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')"
+key="$(curl -s http://127.0.0.1:9200/api/v1/keys -H "authorization: Bearer $token" \
+  -d '{"name": "demo-agent", "team": "support", "tool_access": true}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["secret"])')"
+```
+
+The key is now in `$key`. It is shown only once, so keep it, or [replace its secret](../../crates/companion/README.md#api-keys) later. A name can be used only once, so choose another for a second key.
 
 ## 2. Connect a client
 
@@ -54,7 +65,7 @@ Your browser opens Keycloak. Sign in as `dave`. The program then prints, among o
 With the API key, no browser is needed:
 
 ```sh
-.venv/bin/python examples/mcp/connect.py --key agw-plus-demo-tools-key
+.venv/bin/python examples/mcp/connect.py --key "$key"
 ```
 
 ### Claude Code
@@ -69,7 +80,7 @@ claude mcp login demo
 Or use the key:
 
 ```sh
-claude mcp add --transport http demo-key http://127.0.0.1:3100/mcp --header "x-api-key: agw-plus-demo-tools-key"
+claude mcp add --transport http demo-key http://127.0.0.1:3100/mcp --header "x-api-key: $key"
 ```
 
 `claude mcp list` shows the connection. Then ask, for example, "Which open orders from Oslo are in the shop database?"
@@ -82,20 +93,20 @@ Sign in as a person:
 codex mcp add demo --url http://127.0.0.1:3100/mcp --oauth-client-id agw-plus-agents
 ```
 
-Or use the key, in `~/.codex/config.toml`:
+Or use the key. Put it in the environment variable `DEMO_KEY`, and this in `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.demo-key]
 url = "http://127.0.0.1:3100/mcp"
-http_headers = { "x-api-key" = "agw-plus-demo-tools-key" }
+env_http_headers = { "x-api-key" = "DEMO_KEY" }
 ```
 
 ### What was tried
 
-- **On every change,** the automated tests start this demo and run `connect.py` with the API key.
+- **On every change,** the automated tests start this demo, create an API key and run `connect.py` with it.
 - **Once, on 22 December 2026,** as [recorded with this demo](https://github.com/chrisbennight/agentgateway-plus-plugins/pull/235) and with a script in place of the browser:
-  - The official Python library, versions 2.4.0 and 1.30.0, called tools on every server, by signing in and with the key.
-  - Claude Code 2.1.348 and Codex 0.177.4 connected and listed the tools, by signing in and with the key, and saw a server added as in step 4. Codex also called the database tool, started by a program and not by a model.
+  - The official Python library, versions 2.4.0 and 1.30.0, called tools on every server, by signing in and with a key.
+  - Claude Code 2.1.348 and Codex 0.177.4 connected and listed the tools, by signing in and with a key, and saw a server added as in step 4. Codex also called the database tool, started by a program and not by a model.
 - **Not tried:** a model choosing and calling a tool in either of them, because that needs a paid account.
 
 ### Other clients

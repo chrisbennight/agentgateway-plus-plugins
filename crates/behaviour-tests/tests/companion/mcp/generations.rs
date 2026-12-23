@@ -195,7 +195,7 @@ async fn servers_without_a_common_version_are_not_served_together() {
 /// because an empty one would say that there are no tools.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_server_costs_newer_clients_only_its_own_tools() {
-    let key = random_hex();
+    let key = new_key();
     for transports in [
         (Transport::Legacy, Transport::Dual),
         (
@@ -274,11 +274,7 @@ async fn an_older_client_cannot_connect_when_no_server_speaks_its_version() {
 /// A setup in which `key` is an API key of the support team.
 pub(super) fn with_support_key(key: &str) -> Setup {
     Setup {
-        sign_in: "mcp_api_keys = true",
-        gateway: vec![(
-            NO_KEYS,
-            keys(&[(key, json!({"team": "support", "name": "ticket-bot"}))]),
-        )],
+        keys: vec![(key.to_owned(), "ticket-bot", "support")],
         ..Setup::default()
     }
 }
@@ -287,18 +283,18 @@ pub(super) fn with_support_key(key: &str) -> Setup {
 /// it too.
 pub(super) fn docs_without_a_credential(config: &str) -> String {
     let (before, rest) = config.split_once("      - name: docs\n").expect("docs");
-    let (docs, rest) = rest.split_once("      - &tickets\n").expect("tickets");
-    let address = docs.lines().next().expect("the address");
+    let (docs, rest) = rest.split_once("      - name: tickets\n").expect("tickets");
+    let address = docs.lines().find(|line| line.contains("mcp: {host:"));
+    let address = address.expect("the address");
     assert!(docs.contains("backendAuth") && !address.contains("backendAuth"));
-    let rest = rest.replace("      - *tickets\n", "      - *docs\n      - *tickets\n");
-    format!("{before}      - &docs\n        name: docs\n{address}\n      - &tickets\n{rest}")
+    format!("{before}      - name: docs\n{address}\n      - name: tickets\n{rest}")
 }
 
 /// A server that needs no credential can have none in the example. It gets nothing of the
 /// caller's: not the token, and not the API key.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_without_a_credential_does_not_get_the_callers() {
-    let key = random_hex();
+    let key = new_key();
     let transports = (Transport::Dual, Transport::Dual);
     let setup = with_support_key(&key);
     let slice = Slice::start_set_up(transports, setup, docs_without_a_credential).await;
@@ -375,9 +371,8 @@ pub(super) async fn assert_progress_arrives(
 /// keys, not the one for tokens, and their progress arrives while the tool runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn api_keys_work_for_clients_of_both_generations() {
-    let key = random_hex();
+    let key = new_key();
     let slice = Slice::configured(Transport::Dual, with_support_key(&key)).await;
-    // Alice may not use the tickets server. The key beside her token may.
     let token = slice.token("alice", "ml-platform");
     for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
         let with_key = |key: &str, token: Option<&str>| {
@@ -391,23 +386,23 @@ async fn api_keys_work_for_clients_of_both_generations() {
             bot.list_tools().await.tool_names(),
             ["tickets_close", "tickets_read"]
         );
-        for mut bot in [bot, with_key(&key, Some(&token))] {
-            let read = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
-            assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
-            assert_progress_arrives(&slice.tickets, &mut bot, "tickets_read", version).await;
-        }
+        let read = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
+        assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+        assert_progress_arrives(&slice.tickets, &mut bot, "tickets_read", version).await;
         let records = slice.audit().await;
         let last = records.last().expect("a record of the call");
         assert_eq!(last.action.as_deref(), Some("tools/call"));
-        assert_eq!(last.user.as_deref(), Some("key:support#ticket-bot"));
+        assert_eq!(last.user.as_deref(), Some("key:ticket-bot"));
 
         let calls = slice.tickets.tool_calls().len();
-        let mut wrong = with_key(&random_hex(), Some(&token));
-        for answer in [
-            wrong.list_tools().await,
-            wrong.call_tool("tickets_read", json!({"id": "T-1"})).await,
-        ] {
-            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{version}");
+        // A wrong key is refused, and so is a right one beside a token.
+        for mut wrong in [with_key(&new_key(), None), with_key(&key, Some(&token))] {
+            for answer in [
+                wrong.list_tools().await,
+                wrong.call_tool("tickets_read", json!({"id": "T-1"})).await,
+            ] {
+                assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{version}");
+            }
         }
         assert_eq!(slice.tickets.tool_calls().len(), calls);
     }

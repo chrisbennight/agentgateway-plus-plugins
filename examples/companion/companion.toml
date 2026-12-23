@@ -90,9 +90,6 @@ timeout_ms = 150
 model_resource = "http://127.0.0.1:3000"
 # The address of the MCP demo (examples/mcp/README.md), which tokens for tools name.
 mcp_resource = "http://127.0.0.1:3100/mcp"
-# Accept API keys for MCP as well. Off unless this line is present. A key works only when the MCP
-# gateway lists it too.
-mcp_api_keys = true
 
 # The issuer of tokens for tools: the demo realm that programs on your computer can reach. For
 # your own setup (examples/agentgateway/mcp.yaml), use your identity provider's issuer.

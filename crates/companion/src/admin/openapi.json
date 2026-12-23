@@ -2213,18 +2213,11 @@
           {
             "name": "user",
             "in": "query",
+            "required": true,
             "schema": {
               "type": "string"
             },
-            "description": "A person, as issuer#subject. Name either a user or a team."
-          },
-          {
-            "name": "team",
-            "in": "query",
-            "schema": {
-              "type": "string"
-            },
-            "description": "A team, for the callers that use its API keys without a name. Name another key as user, such as key:support#ticket-bot."
+            "description": "A person, as issuer#subject, or an API key, as key:name."
           },
           {
             "name": "server",
