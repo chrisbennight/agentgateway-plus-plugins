@@ -54,6 +54,21 @@ pub fn address_from_gateway(port: u16) -> String {
     format!("{HOST_FROM_GATEWAY}:{port}")
 }
 
+/// `config`, an MCP gateway file of the examples, with both companion instances of its check relay
+/// at `check`, a `host:port` the gateway container reaches. The checks still go through the relay.
+pub fn with_check_instances_at(config: &str, check: &str) -> String {
+    let (host, port) = check.rsplit_once(':').expect("host:port");
+    let ports = "default/companion.local: {9000: 9000}";
+    assert!(config.contains(ports), "the file names the check ports");
+    let mut config = config.replace(ports, &format!("default/companion.local: {{9000: {port}}}"));
+    for instance in ["companion-1", "companion-2"] {
+        let name = format!("hostname: {instance}\n");
+        assert!(config.contains(&name), "the file lists {instance}");
+        config = config.replace(&name, &format!("hostname: {host}\n"));
+    }
+    config
+}
+
 /// An address the gateway cannot reach, for testing how it handles a server that is down.
 ///
 /// It is port 1 on the loopback interface of the gateway's own container. Each container has its

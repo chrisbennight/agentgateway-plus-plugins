@@ -76,10 +76,12 @@ request when that check fails. So every check, the gateway check and each server
   agentgateway's container can reach it. It has no sign-in and no checks of its own: every request
   on it is a check agentgateway itself sends.
 - **`routes` `check-relay`**, the only route attached to it, sends each check over HTTP/2 to the
-  `companion` service. It tries another instance, after a 25 millisecond pause, when the connection to
-  one fails (refused, or not made within 50 milliseconds), with `codes: []` so it never tries again after an instance has
-  answered, and so no check is decided twice. An instance whose connection failed is left out for
-  2 seconds (`health.eviction`), so the next checks go straight to the other. Each check's own
+  `companion` service. It tries another instance, after a 25 millisecond pause, when the connection
+  to one fails (refused, not made within 50 milliseconds, or broken before an answer), with `codes:
+  []` so it never tries again after an instance has answered, and so no check is answered twice. An
+  instance that crashes while it holds a check may already have recorded it, so the audit log can
+  then hold two records for one request. An instance whose connection failed is left out for 2
+  seconds (`health.eviction`), so the next checks go straight to the other. Each check's own
   `requestTimeout` still bounds the whole attempt. To try again, agentgateway keeps a copy of the
   check, up to `frontendPolicies.http.maxBufferSize`; an upload check whose body comes close to
   that size is sent once, without a second try.
@@ -89,6 +91,9 @@ request when that check fails. So every check, the gateway check and each server
 - **The access log export** leaves out the relay's own requests (the `otlp.filter`): they are
   checks, not model requests, and carry no usage, so the companion service never receives them as
   usage reports.
+
+The MCP gateway files ([mcp.yaml](mcp.yaml) and [the demo's](../mcp/gateway.yaml)) have the same
+relay for their checks.
 
 An instance accepts connections on its check port only once it is ready, so a starting instance
 refuses connections and checks go to the other; a stopping instance stops accepting connections
@@ -150,7 +155,7 @@ request that passes sign-in is refused with 403, because the gateway check fails
 
 ## MCP listener
 
-To try tools on your own computer first, start the [MCP demo](../mcp/README.md). For your own deployment, use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. Keep both gateways on the private network with the same companion service. Its tool checks go to one address (`companion:9000`), not through a [check relay](#the-check-relay), so while a companion instance restarts, MCP requests that reach it are refused. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp`, `/.well-known/oauth-protected-resource/mcp` and everything under `/.well-known/oauth-authorization-server/mcp` without rewriting the path, and pass the original `Host` and `X-Forwarded-Proto`, which sign-in through the gateway uses to build its addresses. Keep the admin interface private.
+To try tools on your own computer first, start the [MCP demo](../mcp/README.md). For your own deployment, use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. Keep both gateways on the private network with the same companion service. Its checks go through a [check relay](#the-check-relay) of its own, which finds the companion instances by host name: under `workloads`, list your own instances, one entry each with its own name, in place of `companion-1` and `companion-2`. If none of the names can be resolved, every MCP request is refused. With a single instance, list only that one; requests are then refused while it restarts. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp`, `/.well-known/oauth-protected-resource/mcp` and everything under `/.well-known/oauth-authorization-server/mcp` without rewriting the path, and pass the original `Host` and `X-Forwarded-Proto`, which sign-in through the gateway uses to build its addresses. Keep the admin interface private.
 
 Keep `mcpAuthentication` in `strict` mode (or leave the mode out): MCP clients rely on its 401 challenge to find the sign-in metadata, and `optional` mode would skip it. Run the companion with a copy of [companion.toml](../companion/companion.toml). Under `[sign_in]`, set `mcp_resource` to your public MCP URL, replace the issuer that ends in `agw-plus-tools` with yours, and remove `mcp_api_keys = true` unless you want [API keys](#credentials-for-mcp). List each model audience other than the model resource under the matching issuer in `sign_in.issuers`, and set `policy.kind` to `cedar`. If token exchange uses a client secret, supply it through `clientAuth.clientSecret.file`. [Credentials for MCP](#credentials-for-mcp) covers providers that cannot put the MCP URL in their tokens, sign-in through the gateway, and API keys.
 
@@ -160,12 +165,13 @@ Upgrade the companion before you use this file: releases up to 1.1.0 refuse `ini
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 
-Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the routes with their exact paths, the transport rule (`authorization` on the `tools` route), and the companion as the only host of remote processors. Cedar decides which tools callers can see and use. New and changed definitions appear for [review](../../crates/companion/README.md#review-mcp-tool-definitions) and stay usable unless an admin rejects them. A deployment or a single server can require approval first.
+Use HTTP for exchanged tokens only to trusted internal servers. External servers and any server receiving a stored key need verified HTTPS. Give each target a unique name of at most 253 bytes using lowercase letters, digits, dots, or hyphens, where each dot-separated part is non-empty and neither starts nor ends with a hyphen. Keep the routes with their exact paths, the transport rule (`authorization` on the `tools` route), and the check relay (`127.0.0.1:9001`) as the only host of remote processors. Cedar decides which tools callers can see and use. New and changed definitions appear for [review](../../crates/companion/README.md#review-mcp-tool-definitions) and stay usable unless an admin rejects them. A deployment or a single server can require approval first.
 
 All MCP routes that callers use keep these settings, which the companion's checks depend on. (The internal routes [for a server that causes trouble](#routes-of-its-own-for-a-server-that-causes-trouble) do not: they have no checks.) `tools` and `tools-api-key` hold them, and the other routes take them from these two by reference, so change them there:
 
 - No `mcpAuthorization`. Every route has a sign-in: `mcpAuthentication`, or a strict `apiKey` on the routes for keys. Those also remove the `authorization` header, so a token sent beside a key never reaches a server.
 - The `directResponse` entries stay complete and in order: they answer every method the companion does not check, so that it never reaches a server.
+- The check relay keeps `bindAddress: 127.0.0.1`, carries only the `check-relay` route, which sends to the companion service and nothing else, has no sign-in, checks, or other policies, and retries only failed connections (`codes: []`). The companion `service` lists only companion instances.
 - Each guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt`, `apiKey: apiKey` and the `tokenType` expression, and sets a `requestTimeout`. Together they send `initialize: request`, `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`.
 - Every MCP backend has `prefixMode: always`, and the processors send `namesPrefixed: 'true'`. See [Tool names](#tool-names).
 - `maxBufferSize` is at least 1 MiB below the companion's `mcp.max_message_bytes`. See [Limits for MCP](../../crates/companion/README.md#limits-for-mcp).
