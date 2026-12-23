@@ -62,6 +62,7 @@ use serde_json::{Value, json};
 use yaml_rust2::YamlLoader;
 
 mod skip_paths;
+mod slow_writes;
 
 /// The repository's root directory, where `compose.yaml` is.
 fn repository() -> PathBuf {
