@@ -46,20 +46,8 @@ async fn start_docs(kind: &str) -> (Child, u16) {
 /// Runs the client of `kind` (see `client.mjs`) as the caller with `token`, and returns what it
 /// saw.
 async fn run_client(slice: &Slice, token: &str, kind: &str, ask: bool) -> Value {
-    let connected = run_client_at(slice, GATEWAY_MCP_PATH, token, kind, ask).await;
-    connected.unwrap_or_else(|error| panic!("the {kind} client failed: {error}"))
-}
-
-/// The same at another `path`. Returns what the client wrote about its failure if it failed.
-async fn run_client_at(
-    slice: &Slice,
-    path: &str,
-    token: &str,
-    kind: &str,
-    ask: bool,
-) -> Result<Value, String> {
     let output = Command::new("node")
-        .args(["client.mjs", &slice.gateway.url(path), kind])
+        .args(["client.mjs", &slice.gateway.url(GATEWAY_MCP_PATH), kind])
         .args(ask.then_some("ask"))
         .env("MCP_TOKEN", token)
         .current_dir(programs())
@@ -68,13 +56,15 @@ async fn run_client_at(
         .output()
         .await
         .expect("run the client");
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-    }
+    assert!(
+        output.status.success(),
+        "the {kind} client failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     // The library may print remarks of its own before it.
     let printed = String::from_utf8_lossy(&output.stdout);
     let seen = printed.lines().last().expect("the client prints a line");
-    Ok(serde_json::from_str(seen).expect("the client prints JSON"))
+    serde_json::from_str(seen).expect("the client prints JSON")
 }
 
 /// A slice whose docs server is an official library's, listening on `port`.
@@ -142,6 +132,22 @@ async fn assert_clients_see(
     }
 }
 
+/// With a docs server that knows only older versions, clients of the newest version stay on it and
+/// miss only that server's tools. A call there by name gets the server's own error, and the calls
+/// after it work.
+async fn assert_newer_clients_miss_only_docs(slice: &Slice) {
+    assert_clients_see(
+        slice,
+        &[("automatic", "2026-07-28"), ("pinned", "2026-07-28")],
+        &["tickets_close", "tickets_read"],
+        &json!({
+            "error": "Error POSTing to endpoint: {\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\
+                      \"message\":\"Bad Request: Server not initialized\"},\"id\":null}",
+        }),
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Node.js and `npm ci --ignore-scripts` in crates/behaviour-tests/mcp-clients"]
 async fn official_clients_reach_a_current_server_without_choosing_a_version() {
@@ -171,16 +177,9 @@ async fn official_clients_reach_a_current_server_without_choosing_a_version() {
 async fn official_clients_reach_an_older_server_with_sessions_beside_a_newer_one() {
     let (_docs, port) = start_docs("older").await;
     let slice = slice_with_docs(port).await;
-    assert_clients_work(
-        &slice,
-        &[
-            // Falls back by itself, because the docs server does not speak the newest version.
-            ("automatic", "2025-11-25"),
-            ("default", "2025-11-25"),
-            ("older", "2025-11-25"),
-        ],
-    )
-    .await;
+    let older = [("default", "2025-11-25"), ("older", "2025-11-25")];
+    assert_clients_work(&slice, &older).await;
+    assert_newer_clients_miss_only_docs(&slice).await;
     // Asking the person for something needs the server to reach the client during the call, which
     // these versions do through a session. The call must end and say so, not wait for an answer.
     let token = slice.token("dave", "support");
@@ -220,62 +219,39 @@ async fn official_clients_go_on_after_calling_a_stopped_server() {
     .await;
 }
 
-/// While a server answers 404, the official clients can connect only where the gateway answers
-/// discovery itself, and they accept its answer.
+/// The official clients accept the gateway's own answer to discovery, so they connect and use the
+/// other server while one answers 404.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Node.js and `npm ci --ignore-scripts` in crates/behaviour-tests/mcp-clients"]
 async fn official_clients_connect_while_a_server_answers_404() {
-    for on_main_path in [false, true] {
-        let slice = failures::discovery_slice(&random_hex(), on_main_path).await;
-        let token = slice.token("dave", "support");
-        slice
-            .docs
-            .fail(Some(Failure::Refuses(StatusCode::NOT_FOUND)));
-        // The automatic client falls back to `initialize`, which no server here accepts.
-        for (kind, failure) in [
-            ("automatic", "Error POSTing to endpoint"),
-            ("pinned", "Version negotiation failed"),
-        ] {
-            for (path, connects) in [(GATEWAY_MCP_PATH, on_main_path), ("/mcp/current", true)] {
-                let seen = run_client_at(&slice, path, &token, kind, false).await;
-                if !connects {
-                    let error = seen.expect_err("no version in common");
-                    assert!(error.contains(failure), "{kind} {path}: {error}");
-                    continue;
-                }
-                let seen = seen.unwrap_or_else(|error| panic!("{kind} {path}: {error}"));
-                assert_eq!(seen["version"], STATELESS_VERSION, "{kind} {path}");
-                assert_eq!(seen["tools"], json!(["tickets_close", "tickets_read"]));
-                assert_eq!(
-                    seen["read"],
-                    json!({"text": slice.tickets.result_text("read"), "refused": false})
-                );
-                assert_eq!(seen["search"]["refused"], true, "{kind} {path}");
-                assert!(
-                    seen["search"]["text"]
-                        .as_str()
-                        .is_some_and(|text| text.starts_with("The MCP server \"docs\" ")),
-                    "{kind} {path}: {seen}"
-                );
-            }
-        }
-    }
+    let slice = failures::newest_only_slice(&random_hex()).await;
+    slice
+        .docs
+        .fail(Some(Failure::Refuses(StatusCode::NOT_FOUND)));
+    assert_clients_see(
+        &slice,
+        &[("automatic", "2026-07-28"), ("pinned", "2026-07-28")],
+        &["tickets_close", "tickets_read"],
+        &json!({
+            "text": "The MCP server \"docs\" answered with HTTP status 404. It may have refused the \
+                     arguments of this call, or it may be failing. Other servers are not affected.",
+            "refused": true,
+        }),
+    )
+    .await;
 }
 
 /// A server built with the older official library starts its answer to a list and never finishes
-/// it. With the README's routes of its own, every client still gets the other servers' tools and
-/// can still call the silent server's.
+/// it. With the README's routes of its own, every client still gets the other servers' tools, and
+/// clients of its version can still call the silent server's.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Node.js and `npm ci --ignore-scripts` in crates/behaviour-tests/mcp-clients"]
 async fn a_silent_official_server_with_routes_of_its_own_does_not_stop_the_others() {
     let (_docs, port) = start_docs("silent").await;
     let slice = slice_with_docs_and(port, with_routes_of_its_own).await;
-    let clients = [
-        ("automatic", "2025-11-25"),
-        ("default", "2025-11-25"),
-        ("older", "2025-11-25"),
-    ];
+    let clients = [("default", "2025-11-25"), ("older", "2025-11-25")];
     assert_clients_work(&slice, &clients).await;
+    assert_newer_clients_miss_only_docs(&slice).await;
     let token = slice.token("dave", "support");
     McpClient::new(&slice.gateway, Some(&token))
         .call_tool("docs_search", json!({"query": "silence"}))
@@ -288,4 +264,5 @@ async fn a_silent_official_server_with_routes_of_its_own_does_not_stop_the_other
         &json!({"text": "found budgets", "refused": false}),
     )
     .await;
+    assert_newer_clients_miss_only_docs(&slice).await;
 }

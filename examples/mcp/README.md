@@ -176,7 +176,7 @@ To keep one tool away from people, name it as `<server>/<tool>`. Add this to the
 
 The policy service then logs a warning that the schema does not declare this tool. That helps you find a spelling mistake, and changes nothing else. [mcp-demo.cedar](../cedar/policies/mcp-demo.cedar) shows a policy for one team, and the [Cedar guide](../cedar/README.md) shows rules about the arguments of a call.
 
-If the new tools do not appear, `docker compose logs --tail 20 agentgateway-mcp` says which server was left out and why.
+If the new tools do not appear, `docker compose logs --tail 20 agentgateway-mcp` says which server was left out and why. A server that supports only protocol versions before 2026-07-28 is left out for newer clients: [upgrade it](../agentgateway/README.md#which-clients-and-servers-work).
 
 A server of your own that runs in Docker needs to be on the network `tools-private`. One that runs directly on your computer is at `http://host.docker.internal:<port>/mcp` with Docker Desktop. A server that needs a key or the caller's identity is shown in the [example for a real deployment](../agentgateway/README.md#mcp-listener).
 

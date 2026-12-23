@@ -202,17 +202,14 @@ Models and tools have a gateway each, with the same companion service. More in t
 - No sessions. A server that must remember something between two calls does not work, and neither
   does the retired HTTP+SSE transport.
 - Cancelling a call does not stop the tool.
-- Servers without an MCP version in common, such as one that supports only 2026-07-28 and one that
-  supports only older versions, [need separate paths](examples/agentgateway/README.md#which-clients-and-servers-work).
+- Clients of MCP 2026-07-28 do not see the tools of a server that supports only older versions, and
+  are not told. [Upgrade that server](examples/agentgateway/README.md#which-clients-and-servers-work).
 - Two kinds of failure make the tool list fail for everyone: a server that
   [starts its answer and then goes silent](examples/agentgateway/README.md#a-server-that-goes-silent),
   and one that lists a tool whose definition breaks the protocol
   ([known problem](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232)). Give such a
   server [routes of its own](examples/agentgateway/README.md#routes-of-its-own-for-a-server-that-causes-trouble),
   and only its own tools are missing.
-- While a server answers 404, as a proxy does for a stopped app, clients that speak only 2026-07-28
-  [cannot connect](examples/agentgateway/README.md#a-server-that-answers-404), unless you change a
-  setting.
 - Callers are not told that a failed server is missing from their list. Administrators see it in
   [metrics and alerts](docs/operating.md#mcp-servers-that-fail). In
   [some cases](examples/agentgateway/README.md#when-a-server-fails) a client must reconnect to see the
