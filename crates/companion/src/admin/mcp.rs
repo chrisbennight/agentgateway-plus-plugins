@@ -456,13 +456,7 @@ async fn call(state: &McpState, admin: &Admin, id: Value, params: &Value) -> Val
     let call = match call_id() {
         Ok(call_id) => Call {
             id: call_id,
-            tool: params["name"]
-                .as_str()
-                .unwrap_or_default()
-                .chars()
-                .filter(|character| *character != '\0')
-                .take(MAX_RECORDED_TOOL_CHARACTERS)
-                .collect(),
+            tool: recorded_tool(params["name"].as_str().unwrap_or_default()),
             arguments: recorded_arguments(found, &arguments),
         },
         Err(error) => {
@@ -573,6 +567,15 @@ fn takes(tool: &Tool, name: &str) -> bool {
         || tool.query_parameters.iter().any(|known| known == name)
         || (tool.takes_body && name == BODY_ARGUMENT)
         || (tool.operation.method != "GET" && name == KEY_ARGUMENT)
+}
+
+/// The tool's name as a call's record keeps it: without NUL characters, which the database
+/// cannot store, without the secret of an API key, and no longer than a record allows.
+fn recorded_tool(name: &str) -> String {
+    crate::keys::without_secrets(&name.replace('\0', ""))
+        .chars()
+        .take(MAX_RECORDED_TOOL_CHARACTERS)
+        .collect()
 }
 
 /// The arguments a call's record keeps: only those its tool takes, so a value sent by mistake
