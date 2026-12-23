@@ -8,8 +8,8 @@ name: Publish
 # both pass, and agentgateway's signature has been verified, are the images signed, given their
 # provenance and SBOM attestations, and tagged.
 #
-# Runs have no concurrency group, because GitHub cancels a waiting run when a newer one joins its
-# group. A manual run on main publishes the newest commit, unless its images already have their tags.
+# Runs for different commits never wait for or cancel each other. Runs for one commit take turns, so
+# that it gets one pair of images. A manual run on main publishes the newest commit, unless its images already have their tags.
 on:
   push:
     branches: [main]
@@ -25,6 +25,10 @@ on:
   workflow_dispatch:
 
 permissions: {}
+
+concurrency:
+  group: publish-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   # A commit is published once. The tags are assigned last, so images that have them are complete.

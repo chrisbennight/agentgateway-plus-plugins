@@ -10,9 +10,11 @@ on:
 
 permissions: {}
 
-# Every tag gets its own run, and a run is never cancelled half way through publishing.
+# Releases take turns, because two versions can share a combined tag name. None is cancelled:
+# queue: max keeps every waiting run.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
+  queue: max
   cancel-in-progress: false
 
 jobs:
