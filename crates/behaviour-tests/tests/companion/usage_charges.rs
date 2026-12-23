@@ -30,9 +30,7 @@ use behaviour_tests::otlp::{OtlpLogsReceiver, string_attribute};
 use behaviour_tests::wait::poll_until;
 use companion::MODEL_GROUP_HEADER;
 use companion::charging::REQUEST_ID_ATTRIBUTE;
-use companion::check::input::{
-    CHECK_CONTEXT, GATEWAY_CHECK, MODEL_ENTRY, SERVER_CONTEXT, TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
-};
+use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK, SERVER_CONTEXT};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
@@ -41,7 +39,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::admin::admin_settings;
-use crate::support::{Database, config_with, wait_until_ready};
+use crate::support::{Database, check_metadata, config_with, wait_until_ready};
 
 /// The audience of tokens for the gateway's model APIs, as [`admin_settings`] names it.
 const MODEL_AUDIENCE: &str = "https://models.example";
@@ -49,14 +47,10 @@ const MODEL_AUDIENCE: &str = "https://models.example";
 const GROUP: &str = "group-a";
 const LABEL: &str = "a-primary";
 
-/// The token type header, read from the raw token, as the example configuration sends it.
-const TOKEN_TYPE_EXPRESSION: &str =
-    r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
-
 /// The gateway check's model entry, exactly as the example configuration writes it: the model,
 /// and for speech the input text, for image generation the size, quality and number of images,
 /// and otherwise the service tier the body asks for.
-const MODEL_ENTRY_EXPRESSION: &str = "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || apiKey != null) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'model': json(request.body).model, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null}) : {'bodyTooLarge': true}";
+const MODEL_ENTRY_EXPRESSION: &str = "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_') || default(request.headers['authorization'], '').matches('^(?i:bearer) +agwp_')) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_') || default(request.headers['authorization'], '').matches('^(?i:bearer) +agwp_')) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'model': json(request.body).model, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null}) : {'bodyTooLarge': true}";
 
 /// The model whose answer the upstream holds until the test releases it.
 const HELD: &str = "held-chat";
@@ -144,17 +138,11 @@ impl Instance {
 
 /// An `extAuthz` check at the companion service at `host` with `context` and the model `entry`.
 fn check_policy(host: &str, context: Value, entry: &str) -> Value {
+    let metadata = check_metadata(&context, entry);
     json!({
         "host": host,
         "failureMode": "deny",
-        "protocol": {"grpc": {
-            "context": context,
-            "metadata": {
-                MODEL_ENTRY: entry,
-                TOKEN_ENTRY: "{'claims': jwt}",
-                TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
-            },
-        }},
+        "protocol": {"grpc": {"context": context, "metadata": metadata}},
         "policies": {"http": {"requestTimeout": "2s"}},
     })
 }

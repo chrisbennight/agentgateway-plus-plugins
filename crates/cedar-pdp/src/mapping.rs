@@ -5,6 +5,7 @@
 //! | AuthZEN                                   | Cedar                                         |
 //! |-------------------------------------------|-----------------------------------------------|
 //! | subject `{"type": "user", "id": ...}`     | principal `User::"<id>"`                      |
+//! | subject property `kind` (string)          | `User.kind`: the companion sends `person` or `key` |
 //! | subject property `team` (string)          | `User.team`, and the user is `in Team::"<team>"` |
 //! | subject property `organization` (string)  | `User.organization`, and the user and team are `in Organization::"<org>"` |
 //! | subject property `roles` (string array)   | `User.roles` (a set; empty when absent)       |
@@ -144,11 +145,12 @@ pub fn to_cedar(request: Evaluation<'_>, tools: &ToolSchema) -> Result<CedarQuer
         return Err("subject id is empty".into());
     }
     let subject_props = subject.properties.as_ref();
+    let kind = optional_string(subject_props, "subject", "kind")?;
     let team = optional_string(subject_props, "subject", "team")?;
     let organization = optional_string(subject_props, "subject", "organization")?;
     let roles = string_list(subject_props, "subject", "roles")?;
 
-    let (user_uid, mut entities) = user_entities(subject, team, organization, &roles)?;
+    let (user_uid, mut entities) = user_entities(subject, kind, team, organization, &roles)?;
     if request.resource.kind == MCP_SERVER_RESOURCE_TYPE {
         return tool_query(request, tools, user_uid, entities);
     }
@@ -211,6 +213,7 @@ pub fn to_cedar(request: Evaluation<'_>, tools: &ToolSchema) -> Result<CedarQuer
 /// The user, and their team and organization when given, as entities.
 fn user_entities(
     subject: &Subject,
+    kind: Option<&str>,
     team: Option<&str>,
     organization: Option<&str>,
     roles: &[&str],
@@ -229,6 +232,12 @@ fn user_entities(
         ),
     )]);
     let mut user_parents = HashSet::new();
+    if let Some(kind) = kind {
+        user_attrs.insert(
+            "kind".to_owned(),
+            RestrictedExpression::new_string(kind.to_owned()),
+        );
+    }
     if let Some(team) = team {
         user_attrs.insert(
             "team".to_owned(),
@@ -356,8 +365,9 @@ pub fn check_schema_accepts_mapped_entities(tools: &ToolSchema) -> Result<(), St
             text_map(&[("group", Value::from("example-group"))]),
         ),
         (
-            "a user with a team, organization, and roles, and a model with a server",
+            "a user with a team, organization, roles, and kind, and a model with a server",
             text_map(&[
+                ("kind", Value::from("key")),
                 ("team", Value::from("example-team")),
                 ("organization", Value::from("example-organization")),
                 ("roles", Value::from(vec!["example-role"])),

@@ -1,6 +1,6 @@
 # Example agentgateway configuration for agentgateway-plus-plugins. NOT FOR PRODUCTION as it
-# stands: host names are placeholders for the services in the examples, the API key entry is a
-# placeholder, and traffic is plain HTTP. Written for the agentgateway release pinned in
+# stands: host names are placeholders for the services in the examples, and traffic is plain
+# HTTP. Written for the agentgateway release pinned in
 # deploy/agentgateway.image (v1.8.1); see examples/agentgateway/README.md for the rules for editing it,
 # and docs/design.md ("How a request flows" and "Sending each model to its own server group") for
 # the design it follows.
@@ -14,11 +14,12 @@
 #   kserve-fraud-*:8080       KServe model servers (examples/kserve-model)
 #   otel-collector:4317       an OpenTelemetry collector that forwards usage reports
 #
-# How a request goes through: sign-in at the gateway (a verified token or a known API key), then
-# the gateway check at the companion service, which answers with the model's server group in the
-# header x-agw-plus-model-group and a new request id in x-agw-plus-request-id. The route matching
-# that group header sends the request to the group's servers, and the server check runs before
-# every attempt on a server.
+# How a request goes through: the gateway verifies an access token, if there is one, then asks
+# the companion service (the gateway check), which finds the caller (the token's user, or the API
+# key sent in x-api-key) and answers with the model's server group in the header
+# x-agw-plus-model-group, a new request id in x-agw-plus-request-id, and the caller as metadata,
+# removing the credential. The route matching that group header sends the request to the group's
+# servers, and the server check runs before every attempt on a server.
 #
 # Separate listeners serve model and companion admin traffic. See mcp.yaml for the MCP listener. docs/design.md ("Paths
 # around the checks") lists every way into the deployment and what stops it.
@@ -31,7 +32,7 @@
 # relay" in examples/agentgateway/README.md).
 #
 # YAML anchors (&name) and aliases (*name) repeat identical values, so every check carries
-# the same identity entries and the timeout for its check type.
+# the same identity entry and the timeout for its check type.
 
 config:
   # The admin interface has no sign-in, so it listens on the container's loopback address only.
@@ -51,7 +52,7 @@ config:
     # The user recorded in access logs and their export. Since agentgateway 1.8 the default
     # prefers the token's email, which some identity providers let users change; the issuer and
     # subject identify a person across identity providers. Requests made with an API key have no
-    # token; the companion service identifies them from the key's metadata instead.
+    # token; the `agw_plus.api_key` fields of the access log below name the key.
     user: "jwt.iss + '#' + jwt.sub"
   # agentgateway's own price list, in US dollars per million tokens, keyed by provider and model
   # name. The companion service does not read it, nor the cost agentgateway computes from it: it
@@ -117,10 +118,10 @@ frontendPolicies:
       agw_plus.llm.input_text_tokens: 'llm.inputTextTokens'
       agw_plus.llm.input_image_tokens: 'llm.inputImageTokens'
       agw_plus.llm.service_tier: 'llm.serviceTier'
-      # For a request made with an API key, the key's name and team from its metadata (never
-      # the key itself). A request with a token has no key, and these fields are left out.
-      agw_plus.api_key.name: 'apiKey.name'
-      agw_plus.api_key.team: 'apiKey.team'
+      # For a request made with an API key, the key's id and team, as the gateway check named
+      # them (never the key itself). A request with a token leaves these fields out.
+      agw_plus.api_key.id: "extauthz.identity.kind == 'api_key' ? extauthz.identity.user : null"
+      agw_plus.api_key.team: "extauthz.identity.kind == 'api_key' ? extauthz.identity.team : null"
     # Export the access log, with the fields above, over OpenTelemetry. The companion service
     # charges budgets from these usage reports. Without `otlp.fields`, the export carries the same
     # fields as the log on standard output.
@@ -173,15 +174,18 @@ gateways:
     bindAddress: 127.0.0.1
   default:
     port: 3000
-    # Sign-in, before any route is chosen. Access tokens and API keys arrive in different headers,
-    # so agentgateway checks each by itself: an access token in `Authorization: Bearer <token>`,
-    # an API key in `x-api-key: <key>`. `jwtAuth` in optional mode verifies a token when one is
-    # sent and removes it; `apiKey` in optional mode accepts a known key and removes it. An
-    # invalid, expired, or misaddressed token, or an unknown key, is refused with 401 here, so
-    # unverified claims never reach the check. Neither can be strict, because sign-in at the
-    # gateway applies to every request: a strict `jwtAuth` would refuse every API key, and a
-    # strict `apiKey` every token. So a request with no credential passes both, and the gateway
-    # check below refuses it, as it refuses a request that sends both a token and a key.
+    # Sign-in, before any route is chosen. Access tokens and API keys arrive in different headers:
+    # an access token in `Authorization: Bearer <token>`, an API key in `x-api-key: <key>`.
+    # `jwtAuth` in optional mode verifies a token when one is sent and removes it. An invalid,
+    # expired, or misaddressed token is refused with 401 here, so unverified claims never reach
+    # the check, and so is anything else in `Authorization`. It cannot be strict, because sign-in
+    # at the gateway applies to every request: a strict `jwtAuth` would refuse every API key.
+    #
+    # The gateway has no `apiKey` policy. API keys are made in the companion service, which looks
+    # a key up when the gateway check sends it the request, and refuses a request with no
+    # credential, an unknown key, or both a token and a key. The check's allowing answer removes
+    # the key, so no model server receives it. Without an identity provider, remove `jwtAuth` and
+    # the two token metadata entries; a key then also works in `Authorization: Bearer <key>`.
     jwtAuth:
       mode: optional
       issuer: http://keycloak:8080/realms/agw-plus
@@ -193,41 +197,25 @@ gateways:
       # restart.
       jwks:
         url: http://keycloak:8080/realms/agw-plus/protocol/openid-connect/certs
-    # API keys, for programs that cannot sign in. Only each key's SHA-256 hash is written, so this
-    # file holds no usable key. Generate the entries at deployment and never commit them. A key's
-    # entry is `keyHash: sha256:<hex SHA-256 digest of the key>`; examples/agentgateway/README.md
-    # has the commands. (They are not written here because agentgateway replaces environment
-    # variable references, written with a dollar sign, anywhere in this file, comments included,
-    # and refuses to start if a variable is not set.) Give the key to its owner through a secret
-    # store. A key must name its team: the companion service charges the key's requests to that
-    # team and refuses a key without one. API-key callers have no token to exchange, so they
-    # cannot use a server group with token exchange (the premium and KServe groups): the example
-    # Cedar rules refuse API keys the KServe model, and agentgateway refuses an API key's request
-    # to the premium group with 400 when it tries to exchange the missing token.
-    apiKey:
-      mode: optional
-      # Read the key only from this header, never from `Authorization`, which carries tokens.
-      location:
-        header:
-          name: x-api-key
-      keys:
-      # PLACEHOLDER: this hash belongs to no known key. Replace it.
-      - keyHash: sha256:0000000000000000000000000000000000000000000000000000000000000000
-        metadata:
-          name: example-batch-job
-          team: ml-platform
     # The gateway check, which runs on every request before a route is chosen. The companion
-    # service refuses a request with no verified identity or with both a token and a key (401),
-    # a token whose type is not an access token, or an API key without a team; resolves the caller; asks the Cedar policy
-    # service; writes the audit record; and allows the request with the model's server group and
-    # a new request id in headers that replace any the caller sent, plus the model it routed on
-    # (x-agw-plus-model), which each server check compares with the model agentgateway parsed.
+    # service finds the caller; refuses a request with no credential, with both a token and a
+    # key, with a token whose type is not an access token (401), or from a blocked caller (403);
+    # asks the Cedar policy service; writes the audit record; and allows the request with the
+    # model's server group and a new request id in headers that replace any the caller sent, plus
+    # the model it routed on (x-agw-plus-model), which each server check compares with the model
+    # agentgateway parsed. The answer also removes `x-api-key` and `Authorization`, and names the
+    # caller in its metadata, which agentgateway keeps on the request as `extauthz`.
     # A model in no group is refused, a body over `frontendPolicies.http.maxBufferSize` is
     # refused with 413, and a request that names no model is allowed only on the exact paths
     # routed to the companion service below.
+    #
+    # The conditions below pass an upload body and the speech and image details to the check for
+    # a verified token, or for a credential that starts like a companion API key (`agwp_`). That
+    # start is public, so it only filters out unrelated values: the companion service looks the
+    # key up before it reads a body, and holds at most 64 MiB of bodies at once.
     extAuthz:
       conditional:
-      - condition: "(jwt != null || apiKey != null) && request.path in ['/v1/audio/transcriptions', '/v1/images/edits'] && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')"
+      - condition: "(jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_') || default(request.headers['authorization'], '').matches('^(?i:bearer) +agwp_')) && request.path in ['/v1/audio/transcriptions', '/v1/images/edits'] && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')"
         includeRequestBody:
           maxRequestBytes: 16777216
           packAsBytes: true
@@ -251,15 +239,14 @@ gateways:
             # the input text, whose characters are charged; for image generation the size,
             # quality and number of images; for other APIs the service tier the body asks for,
             # if any. A body larger than the gateway holds
-            # is left out of `request.body`, and the entry then marks it as too large. The other three entries carry the
-            # verified identity: the token's claims (null without a token), its type header (left
-            # out when the token has none; `jwtAuth` has already verified the token), and the API
-            # key's metadata (null without a key; the key itself is redacted).
+            # is left out of `request.body`, and the entry then marks it as too large. The other two
+            # entries carry the verified token: its claims (null without a token) and its type
+            # header (left out when the token has none; `jwtAuth` has already verified the token).
+            # An API key needs no entry: the check reads it from the request's headers.
             metadata:
-              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || apiKey != null) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || apiKey != null) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'model': json(request.body).model, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null}) : {'bodyTooLarge': true}"
-              agw-plus-token: &token-entry "{'claims': jwt}"
-              agw-plus-token-type: &token-type-entry "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}"
-              agw-plus-key: &key-entry "{'apiKey': apiKey}"
+              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_') || default(request.headers['authorization'], '').matches('^(?i:bearer) +agwp_')) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_') || default(request.headers['authorization'], '').matches('^(?i:bearer) +agwp_')) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'model': json(request.body).model, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null}) : {'bodyTooLarge': true}"
+              agw-plus-token: "{'claims': jwt}"
+              agw-plus-token-type: "{'typ': unvalidatedJwtPayload('x.' + jwt.rawToken.unredacted().split('.')[0] + '.x').typ}"
       - host: 127.0.0.1:9001
         policies: *check-timeout
         protocol: *gateway-protocol
@@ -391,9 +378,9 @@ routes:
                   context: {server: general-primary}
                   metadata:
                     agw-plus: &llm-model-entry "{'model': llm.requestModel}"
-                    agw-plus-token: *token-entry
-                    agw-plus-token-type: *token-type-entry
-                    agw-plus-key: *key-entry
+                    # The caller the gateway check named. A server check refuses a request
+                    # without it, and never looks a key up.
+                    agw-plus-identity: &identity-entry "extauthz.identity"
       - providers:
         - name: general-fallback
           provider:
@@ -410,9 +397,7 @@ routes:
                   context: {server: general-fallback}
                   metadata:
                     agw-plus: *llm-model-entry
-                    agw-plus-token: *token-entry
-                    agw-plus-token-type: *token-type-entry
-                    agw-plus-key: *key-entry
+                    agw-plus-identity: *identity-entry
 
 # The "premium" server group: the expensive model, on its own server. The example Cedar policies
 # allow it to the ml-platform team only. The server needs the caller's identity, so the caller's
@@ -430,24 +415,26 @@ routes:
     # A failed token exchange is refused by agentgateway with a terse plain-text answer. This
     # replaces only those answers with a JSON error that says what happened, keeping the status:
     # 400 when the identity provider refused to exchange the caller's token, and 500 or 502 when
-    # it could not be reached, failed, or refused the gateway's own credentials. It matches the
-    # gateway's own error message for these failures (`proxy.error.message`), which agentgateway
-    # may change in a later release; the behaviour tests check it for the pinned release. Every
-    # other answer, from a model server, the server check, or the gateway, passes unchanged; a
-    # request without a token (an API key) keeps agentgateway's `invalid request`. A header set to
-    # null is removed, so the content type is otherwise set to what it already was.
+    # it could not be reached, failed, or refused the gateway's own credentials. A request made
+    # with an API key has no token to exchange, and is told so (400). It matches the gateway's own
+    # error message for these failures (`proxy.error.message`), which agentgateway may change in a
+    # later release; the behaviour tests check it for the pinned release. Every other answer, from
+    # a model server, the server check, or the gateway, passes unchanged. A header set to null is
+    # removed, so the content type is otherwise set to what it already was.
     transformations: &token-exchange-errors
       response:
         set:
           content-type: >-
-            (default(proxy.error.message, '') == 'invalid request'
-            && default(jwt.sub, '') != '')
+            default(proxy.error.message, '') == 'invalid request'
             || default(proxy.error.message, '').startsWith('backend authentication failed: token exchange')
             ? 'application/json' : default(response.headers['content-type'], null)
         body: >-
-          default(proxy.error.message, '') == 'invalid request' && default(jwt.sub, '') != ''
+          default(proxy.error.message, '') == 'invalid request'
+          ? (default(jwt.sub, '') != ''
           ? {'error': {'type': 'token_exchange_refused', 'message':
           "The identity provider refused to exchange the caller's token for one addressed to this model server."}}
+          : {'error': {'type': 'token_required', 'message':
+          "This model server needs the caller's own access token, so an API key cannot use it."}})
           : default(proxy.error.message, '').startsWith('backend authentication failed: token exchange')
           ? {'error': {'type': 'token_exchange_unavailable', 'message':
           'The identity provider could not be reached or failed, so no token for this model server could be obtained.'}}
@@ -488,9 +475,7 @@ routes:
                   context: {server: premium}
                   metadata:
                     agw-plus: *llm-model-entry
-                    agw-plus-token: *token-entry
-                    agw-plus-token-type: *token-type-entry
-                    agw-plus-key: *key-entry
+                    agw-plus-identity: *identity-entry
 
 # The KServe server group pair (v2, the Open Inference Protocol) for the fraud-detector model.
 # The servers pass every request through unchanged (`routes: {"*": passthrough}`), which keeps
@@ -543,9 +528,7 @@ routes:
                   context: {server: kserve-fraud-primary}
                   metadata:
                     agw-plus: &path-model-entry "{'model': request.path.split('/')[3]}"
-                    agw-plus-token: *token-entry
-                    agw-plus-token-type: *token-type-entry
-                    agw-plus-key: *key-entry
+                    agw-plus-identity: *identity-entry
       - providers:
         - name: kserve-fraud-fallback
           provider:
@@ -571,6 +554,4 @@ routes:
                   context: {server: kserve-fraud-fallback}
                   metadata:
                     agw-plus: *path-model-entry
-                    agw-plus-token: *token-entry
-                    agw-plus-token-type: *token-type-entry
-                    agw-plus-key: *key-entry
+                    agw-plus-identity: *identity-entry

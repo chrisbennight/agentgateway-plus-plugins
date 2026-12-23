@@ -21,10 +21,7 @@ use serde_json::json;
 
 use crate::mcp_client::McpClient;
 use crate::slow_writes::Watch;
-use crate::{
-    API_KEY_TEAM, COMPANIONS, Credential, EXAMPLE_API_KEY, Stack, client, made_up_api_key,
-    provider, provider::IdentityProvider, write_config,
-};
+use crate::{API_KEY_TEAM, COMPANIONS, Credential, Stack, client, create_key, provider};
 
 /// Clients sending requests at the same time.
 const CLIENTS: usize = 4;
@@ -208,45 +205,23 @@ async fn start_tools(stack: &Stack) -> Option<Tools> {
         "agentgateway-mcp",
         "memory-mcp",
     ]);
-    let admin = IdentityProvider::discover(stack)
-        .await
-        .admin_token("erin")
-        .await;
-    let created = client()
-        .post(format!(
-            "http://{}/api/v1/keys",
-            stack.published("agentgateway", "9200")
-        ))
-        .bearer_auth(admin)
-        .json(&json!({"name": "rolling-tools", "team": API_KEY_TEAM, "tool_access": true}))
-        .send()
-        .await
-        .expect("the admin API");
-    assert_eq!(created.status(), StatusCode::CREATED);
-    let created: serde_json::Value = created.json().await.expect("JSON");
+    let key = create_key(
+        stack,
+        json!({"name": "rolling-tools", "team": API_KEY_TEAM, "tool_access": true}),
+    )
+    .await;
     Some(Tools {
         gateway: stack.published("agentgateway-mcp", "3000"),
-        key: created["secret"].as_str().expect("the secret").to_owned(),
+        key,
     })
 }
 
-/// Starts the stack with a made-up API key in the team `support`, which has no budget, and
-/// returns the gateway's address and the key.
-fn start(stack: &mut Stack) -> (String, String) {
-    let example = provider::gateway_config();
-    let (key, digest) = made_up_api_key();
-    assert!(example.contains(EXAMPLE_API_KEY), "the placeholder API key");
-    let configured = example.replacen(
-        EXAMPLE_API_KEY,
-        &format!(
-            "keyHash: sha256:{digest}\n        metadata:\n          name: rolling\n          \
-             team: {API_KEY_TEAM}"
-        ),
-        1,
-    );
-    stack.gateway_config = Some(write_config(&stack.project, "gateway", &configured));
+/// Starts the stack, creates an API key in the team `support`, which has no budget, and returns
+/// the gateway's address and the key.
+async fn start(stack: &mut Stack) -> (String, String) {
     stack.build_and_pull();
     stack.up();
+    let key = create_key(stack, json!({"name": "rolling", "team": API_KEY_TEAM})).await;
     (stack.published("agentgateway", "3000"), key)
 }
 
@@ -383,7 +358,7 @@ async fn assert_nothing_refused_and_everything_counted_once(stack: &Stack, outco
 async fn a_rolling_restart_refuses_no_request() {
     crate::assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("restart");
-    let (gateway, key) = start(&mut stack);
+    let (gateway, key) = start(&mut stack).await;
     let _watch = Watch::start(&stack);
     let tools = start_tools(&stack).await;
     let with_tools = tools.is_some();

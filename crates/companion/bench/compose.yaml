@@ -3,7 +3,7 @@
 # Everything runs on one private Docker network, so the numbers do not include the host's port forwarding.
 #
 # The fake model server and the load generator are the ledger prototype's measurement tool
-# (`ledger-bench`), used unchanged.
+# (`ledger-bench`).
 #
 # Use run.sh rather than calling this directly; it sets the variables below.
 #   AGW_IMAGE         the agentgateway image, read from deploy/agentgateway.image

@@ -980,8 +980,8 @@ impl Config {
             if issuer.issuer.is_empty() {
                 return Err(format!("sign_in.issuers[{index}]: the issuer is empty").into());
             }
-            // Issuers are URLs. Requiring that keeps token users' policy subjects
-            // (`issuer#subject`) from ever taking the form reserved for API-key teams.
+            // Issuers are URLs. Requiring that keeps a token user's id (`issuer#subject`) from
+            // ever taking the form of a key's (`key:<name>`).
             if !crate::check::identity::is_http_url(&issuer.issuer) {
                 return Err(format!(
                     "sign_in.issuers[{index}]: the issuer must be an http or https URL with a host and no query or fragment"
@@ -2020,7 +2020,7 @@ mod tests {
     }
 
     #[test]
-    fn issuers_must_be_urls_so_users_never_look_like_api_key_teams() {
+    fn issuers_must_be_urls_so_users_never_look_like_api_keys() {
         for issuer in [
             "apikey:blue",
             "legacy",

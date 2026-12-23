@@ -365,8 +365,9 @@ fn port_of(address: &str) -> &str {
     address.rsplit_once(':').expect("an address with a port").1
 }
 
-/// Adds an API key of `team` that may use tools, as creating it through the admin API does.
-async fn add_key(database: &Database, secret: &str, name: &str, team: &str) {
+/// Adds an API key of `team` that may use models and tools, as creating it through the admin API
+/// does.
+pub(crate) async fn add_key(database: &Database, secret: &str, name: &str, team: &str) {
     let client = database.pool.get().await.expect("connection");
     let id = companion::keys::key_id(name);
     client

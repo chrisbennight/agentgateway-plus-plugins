@@ -1,5 +1,5 @@
-# agentgateway configuration for the companion service's load measurement: sign-in at the
-# listener, the gateway check there, one server group with a server check before each attempt,
+# agentgateway configuration for the companion service's load measurement: token sign-in at the
+# listener, the gateway check there (which also checks API keys), one server group with a server check before each attempt,
 # and usage reports sent straight to the companion service, which charges them at the price
 # run.sh saves in its catalog.
 # (agentgateway expands a dollar sign followed by a name or digit as an environment variable
@@ -41,12 +41,6 @@ gateways:
       audiences: [ledger-bench-gateway]
       jwks:
         file: /keys/jwks.json
-    apiKey:
-      mode: optional
-      location:
-        header:
-          name: x-api-key
-      keys: []
     extAuthz:
       host: companion:9000
       policies:
@@ -62,7 +56,6 @@ gateways:
             agw-plus-token-type: >-
               {'typ': unvalidatedJwtPayload("x." +
               jwt.rawToken.unredacted().split(".")[0] + ".x").typ}
-            agw-plus-key: "{'apiKey': apiKey}"
 
 routes:
   - name: bench
@@ -99,8 +92,4 @@ routes:
                             server: bench-server
                           metadata:
                             agw-plus: "{'model': llm.requestModel}"
-                            agw-plus-token: "{'claims': jwt}"
-                            agw-plus-token-type: >-
-                              {'typ': unvalidatedJwtPayload("x." +
-                              jwt.rawToken.unredacted().split(".")[0] + ".x").typ}
-                            agw-plus-key: "{'apiKey': apiKey}"
+                            agw-plus-identity: "extauthz.identity"

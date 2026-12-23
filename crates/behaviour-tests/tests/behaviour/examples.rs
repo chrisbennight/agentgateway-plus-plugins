@@ -96,21 +96,23 @@ async fn example_configuration_loads_and_refuses_unchecked_requests() {
     let (status, body) = chat(None).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "no credential; body: {body}");
 
-    // An unknown API key in the key header, and something that is not a valid token in the
-    // Authorization header, are each refused with 401 by sign-in itself, before the check.
-    for (what, header) in [
-        (
-            "unknown API key",
-            (API_KEY_HEADER, "not-a-configured-key".to_owned()),
-        ),
-        (
-            "invalid token",
-            ("authorization", "Bearer not-a-configured-key".to_owned()),
-        ),
-    ] {
-        let (status, body) = chat(Some(header)).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}; body: {body}");
-    }
+    // API keys are checked by the companion service, so a key passes the gateway's sign-in and is
+    // refused here because that service cannot be reached.
+    let (status, body) = chat(Some((API_KEY_HEADER, "not-a-known-key".to_owned()))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "API key; body: {body}");
+
+    // Something that is not a valid token in the Authorization header is refused with 401 by
+    // sign-in itself, before the check.
+    let (status, body) = chat(Some((
+        "authorization",
+        "Bearer not-a-valid-token".to_owned(),
+    )))
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "invalid token; body: {body}"
+    );
 
     // A valid access token passes sign-in, but the gateway check cannot be made, so the model
     // request is refused and no route is chosen.

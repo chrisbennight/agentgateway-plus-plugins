@@ -36,7 +36,9 @@ The model group is not in the token or the request: the companion service looks 
 name, and uses the same group to choose the server group in the example agentgateway
 configuration. These examples assume `general-chat` and `general-embed` are in `general`,
 `frontier-large` in `premium`, and `fraud-detector` in `kserve-fraud`. Team, organization, and roles come from the
-token claims set by the example Keycloak realm ([`examples/keycloak`](../keycloak/README.md)).
+token claims set by the example Keycloak realm ([`examples/keycloak`](../keycloak/README.md)), or
+from an [API key](../../crates/companion/README.md#api-keys)'s record. A key is the user
+`key:<name>`; `principal has kind && principal.kind == "key"` matches every key.
 
 ## Checking them
 

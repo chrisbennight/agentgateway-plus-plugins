@@ -70,9 +70,9 @@ model_resource = "https://models.example"  # required with admin or MCP
 
 [sign_in.claims]              # Optional top-level names shared across issuers
 user = "sub"                  # the caller is issuer#<this claim>
-team = "team"                 # also read from an API key's metadata; of several values, the first
-organization = "organization" # also read from an API key's metadata
-roles = "roles"               # Only a flat list of strings grants roles, including in API key metadata
+team = "team"                 # of several values, the first
+organization = "organization"
+roles = "roles"               # Only a flat list of strings grants roles
 
 [[sign_in.admin_claims]]      # optional; none by default: claim values that grant admin rights
 issuer = "https://issuer.example"
@@ -187,7 +187,8 @@ max_seconds = 3600
 3. Connect over WebSocket through the public gateway using
    `GET /v1/realtime?model=gpt-realtime` with the usual sign-in header. Use a secure connection
    outside the private network. The only query parameter is `model`. The companion makes a
-   fresh upstream connection with that model. It does not forward the caller's headers.
+   fresh upstream connection with that model. It does not forward the caller's headers. An open
+   session is not checked again for a block or a revoked or expired key; `max_seconds` bounds it.
 
 The relay supports text WebSocket frames for audio buffer append, commit and clear,
 conversation item creation, response creation and cancellation. Use one explicit response
@@ -255,7 +256,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 | Step | Interface | What runs |
 |---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. |
-| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. (On MCP routes the companion looks up the key itself: see [The MCP hook](#the-mcp-hook).) The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). |
+| Identity | `IdentityStage` | `SignInRule`: at the gateway check, a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or an [API key](#api-keys) that may use models, but not both; otherwise 401. The user, team, organization, and roles of a token come from claims named in `sign_in.claims`, and those of a key from its record. A server check takes the caller the gateway check named and refuses (403) without one; it never looks a key up. A credential header that signs nobody in is counted but not recorded. (On MCP routes a check of its own names the caller: see [The MCP hook](#the-mcp-hook).) Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). |
 | Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group in the model registry and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model the registry lacks, one pending approval, and a disabled one get 403 (`model_not_registered`, `model_pending_approval`, `model_disabled`) with the model recorded (see [Model groups](#model-groups)). Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. Protocol switches are refused except for [live voice](#live-voice). The server check requires the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). |
@@ -323,8 +324,8 @@ organization a signed-in caller has named, in the `users`, `teams`, and `organiz
 At each gateway check of a signed-in caller, one statement, using the connection pool the checks
 already use:
 
-- creates the user, team, and organization records that do not exist yet (a key listed in the
-  gateway's configuration has a team and maybe an organization, but no user). Each insert skips an id that already exists (`ON
+- creates the user, team, and organization records that do not exist yet (a key has its records
+  from when it was created). Each insert skips an id that already exists (`ON
   CONFLICT DO NOTHING`), and an insert that collides with one not yet committed waits for it and
   then skips, so many first requests at the same time create each record exactly once;
 - copies each default budget of the record's kind from `default_budgets` into `budgets` for each
@@ -334,7 +335,8 @@ already use:
 - reads whether the user or the team is blocked. A blocked caller is refused with 403 and an
   error of type `blocked`, and the audit record names them. Nothing is cached, so a block (setting
   `blocked` in `users` or `teams`) applies from the next request; blocking a team also refuses its
-  API keys. The server checks of a request already allowed do not read the records again.
+  API keys. The server checks of a request already allowed do not read the records again, and an
+  open [live voice](#live-voice) session is not checked again for a block.
 
 A key managed through the admin API has a user record of its own, which only creating the key
 makes (see [API keys](#api-keys)).
@@ -348,8 +350,8 @@ with another's record not yet committed waits for it and then finds it: every co
 service runs its transactions at read committed, whatever the database's or the role's default.
 
 **Admin rights from claims.** Which token claim values grant a role in the admin interface is data:
-the [role mappings](#role-mappings). No claim grants anything unless a mapping names it, and a key
-in the gateway's configuration never does. `sign_in.admin_claims` in the settings only fills the role mappings at the first
+the [role mappings](#role-mappings). No claim grants anything unless a mapping names it, and an API
+key never does. `sign_in.admin_claims` in the settings only fills the role mappings at the first
 start with an admin interface; after that it is ignored. Every issuer named there must be in
 `admin.issuers`, since only those issuers' tokens are verified.
 
@@ -361,7 +363,7 @@ start with an admin interface; after that it is ignored. Every issuer named ther
 
 | AuthZEN | Sent |
 |---|---|
-| subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. On an MCP request, a key [created here](#api-keys) has its own id, `key:<name>`, so policies can also allow one key. Properties `team` and `organization` when known, and `roles` (possibly empty). |
+| subject | type `user`, id the caller's own: `issuer#subject` with an access token, or `key:<name>` with an API key (the id the budgets and audit log name), so policies can allow one key. Property `kind` is `person` or `key`; `team` and `organization` when known, and `roles` (possibly empty). |
 | action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v1/realtime` is `realtime`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
 | resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
 
@@ -451,8 +453,8 @@ record holds:
 | `price_version` | No longer written (each charge records the companion price version it used); older records keep the version of the price list the service used then. A later migration can drop the column. |
 
 No record holds a token, an API key, or a request or response body, and so no MCP tool argument
-or result: identity comes from the verified claims agentgateway sends, and only the claims named
-above are kept.
+or result: identity comes from the verified claims agentgateway sends, or from the key's record,
+and only the fields named above are kept.
 `compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed` searches every
 service's log and the whole database for the credentials it used.
 
@@ -502,7 +504,7 @@ models alike. `prices` lists the price in effect now of each of the model's prov
 has one, from the [price catalog](#the-price-catalog): its server label, upstream provider,
 effective time and rates.
 agentgateway sends both paths here through exact-path routes, after the gateway check has
-allowed them. The gateway has removed the caller's token by then, so the service finds the
+allowed them. The gateway has removed the caller's token or key by then, so the service finds the
 caller by the request id the gateway check set: that check's audit record names the caller and
 their roles. Before deciding anything, the list claims the id in the `model_list_claims` table,
 in the same statement that reads the caller, and only within 10 seconds of the gateway check
@@ -541,15 +543,18 @@ hiding a model does not replace checking it.
 
 ### Configuring agentgateway
 
-Each check's `extAuthz` policy sends the model and the verified identity in four metadata entries
-and keeps agentgateway's default failure mode, which refuses the request when the service is slow
+Each check's `extAuthz` policy sends the model and the caller in metadata entries and keeps agentgateway's default failure mode, which refuses the request when the service is slow
 or unreachable. The [listener configuration](../../examples/agentgateway/config.yaml)
 has two forms of this policy, chosen by a condition. For transcription and image editing by a
-signed-in caller, the first sends the whole upload to the companion; without it, neither works. The
-second serves every other request and sends only metadata. Blocked callers are refused before the
-upload is parsed, so their audit record can lack the model and group. The metadata of a speech
+caller with a verified token or a value that starts like an API key, the first sends the whole upload to the companion; without it, neither works. The
+second serves every other request and sends only metadata. Unknown, revoked and blocked callers are
+refused before the upload is parsed, so a blocked caller's audit record can lack the model and
+group. The metadata of a speech
 request holds its text, so that the companion can count the characters. Neither the text nor
-uploaded audio goes into the audit log. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
+uploaded audio goes into the audit log. The gateway check's entries are the token's claims and
+type (`agw-plus-token`, `agw-plus-token-type`); a key arrives in its header. Its allowing answer
+removes the credential headers and names the caller, which each server check receives as
+`agw-plus-identity: "extauthz.identity"`. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
 message limit is 17 MiB including metadata. Each check service admits up to 64 MiB of decoded upload bytes across active checks. It drops excess upload bytes immediately and records a capacity refusal (503) for eligible callers. This bound excludes transport buffers and messages being decoded.
 
 Each server of a group's `ai` backend has the same policy with `context: {server: <label>}` and
@@ -677,7 +682,7 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
 ([`src/ledger.rs`](src/ledger.rs), [`src/period.rs`](src/period.rs)).
 
 - **Several budgets apply at once.** At each server check, every budget of the caller's user,
-  team, and organization is read (an API key has a team and maybe an organization, but no user),
+  team, and organization is read (a key's user is the key, `key:<name>`, and it may have no team),
   and one owner may have several, for example $5 an hour and $100 a week. If any is used up the
   attempt is refused with 429 before it reaches a model. When several are used up, the refusal
   names the one that resets last. Every charge counts toward every budget the check read, and each
@@ -1385,10 +1390,11 @@ is refused whole: create a deployment's keys before importing their budgets.
 ### API keys
 
 An API key is an identity of its own, kept in `users` with the id `key:<name>` beside people
-([`src/admin/keys.rs`](src/admin/keys.rs), [`src/keys.rs`](src/keys.rs)). MCP requests accept a
-key that has `tool_access` (see [The MCP hook](#the-mcp-hook)). Model requests do not accept these
-keys yet: they accept the keys listed in the gateway's own configuration. A dashboard role or
-permission sets given to a key do not yet sign it in to the admin interface.
+([`src/admin/keys.rs`](src/admin/keys.rs), [`src/keys.rs`](src/keys.rs)). Model requests accept a
+key that has `model_access`, sent as `x-api-key` (see [The check pipeline](#the-check-pipeline)),
+and MCP requests one that has `tool_access` (see [The MCP hook](#the-mcp-hook)). A dashboard role
+or permission sets given to a key do not yet sign it in to the admin interface. Model servers whose
+access needs the caller's own token, through token exchange, refuse a key.
 
 ```sh
 curl -X POST http://127.0.0.1:9200/api/v1/keys \
@@ -1712,7 +1718,7 @@ curl -s http://127.0.0.1:9200/mcp -H "Authorization: Bearer $token" \
 | `companion_mcp_server_last_missing_timestamp` | `server` | When a list last lacked the tools of each MCP server, in seconds since 1970 (zero if none has since this instance started). |
 | `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |
 
-In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and
+In the spending metrics, `user` is `issuer#subject`, or `key:<name>` for an API key; `team` and
 `organization` are empty when the caller has none; `model` is the configured model name. Each
 instance counts the charges it made, from when it started, so sum them across instances
 (`sum by (team) (rate(companion_spend_dollars_total[1h]))`, for example). They have one series for
@@ -1753,7 +1759,7 @@ private network: the service has no authentication of its own on these ports.
 Logs go to standard error. They carry the request id the service handed out, the check point,
 the failing stage, and SQLSTATE codes with a fixed category. The warning about usage that could not
 be priced also names the model and the server label. The logs never hold a token, a claim, an API
-key's metadata, or Postgres's own message or error detail, which can quote stored values.
+key, or Postgres's own message or error detail, which can quote stored values.
 
 ## Tests
 
@@ -1824,8 +1830,8 @@ chat and KServe models of these settings behind agentgateway.
 
 ## Not built yet
 
-- **Keys created through the admin API on model requests**: these [API keys](#api-keys) work for
-  MCP tools, and not yet for model requests or as a sign-in to the admin interface.
+- **API keys as a sign-in to the admin interface**: a key's dashboard role and permission sets do
+  not yet sign it in.
 - **Linking refusals and timeouts to requests**: a model request refused at the gateway check gets
   an id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.
