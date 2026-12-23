@@ -1451,6 +1451,19 @@ fn number(parameters: &HashMap<String, String>, name: &str) -> Result<Option<i64
         .transpose()
 }
 
+/// Whether a string or a field name in `value` holds an API key's secret.
+fn holds_key_secret(value: &Value) -> bool {
+    use crate::keys::holds_secret;
+    match value {
+        Value::String(text) => holds_secret(text),
+        Value::Array(items) => items.iter().any(holds_key_secret),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(name, value)| holds_secret(name) || holds_key_secret(value)),
+        _ => false,
+    }
+}
+
 /// A JSON request body of type `T`.
 fn body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, Response> {
     if bytes.len() > MAX_BODY_BYTES {
@@ -1461,8 +1474,9 @@ fn body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, Response> {
         ));
     }
     // What a change names is kept for good, in its record and in the change history, so no field
-    // of any body may hold a key's secret. The refusal does not repeat it.
-    if std::str::from_utf8(bytes).is_ok_and(crate::keys::holds_secret) {
+    // of any body may hold a key's secret. The text is read as it will be kept, with its escapes
+    // decoded. The refusal does not repeat it. A body that is not JSON is refused below.
+    if serde_json::from_slice::<Value>(bytes).is_ok_and(|body| holds_key_secret(&body)) {
         return Err(error(
             StatusCode::BAD_REQUEST,
             "invalid",

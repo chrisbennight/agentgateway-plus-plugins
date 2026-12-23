@@ -1423,8 +1423,8 @@ curl -X POST http://127.0.0.1:9200/api/v1/keys \
   stop it for good: a revoked key cannot be changed or given a secret.
 - **Admin access.** Only a full admin, a caller with the `admin` role, can create a key with a
   `dashboard_role` or `permission_sets`, or change, block or revoke one in any way. An agent is
-  not a full admin, whatever permission sets it holds. A tool call's record keeps its arguments
-  with every key secret removed, so one sent by mistake is not stored.
+  not a full admin, whatever permission sets it holds. A tool call's record keeps the tool's name
+  and its arguments with every key secret removed, so one sent by mistake is not stored.
 - **Versions.** A change states the key's `version` as read, and is refused with 409 if the key
   has changed since.
 - **History.** Changes are recorded as `key.create`, `key.change`, `key.secret_replace` and
