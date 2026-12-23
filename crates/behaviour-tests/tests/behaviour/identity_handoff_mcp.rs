@@ -250,8 +250,8 @@ async fn identity_reaches_the_mcp_hook_on_every_protocol_version() {
 /// On MCP routes too the identity comes only from the route check's answer, whatever the caller
 /// sends in headers, in the body or in the URL. A caller with no credential is refused by the
 /// route check, and a bearer value that is not a token is refused by sign-in before it. Sign-in
-/// answers its own metadata paths, so the route check is not asked about them and need not allow
-/// them.
+/// answers the protected resource metadata path, so the route check is not asked about it and
+/// need not allow it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_mcp_caller_cannot_supply_or_replace_the_identity() {
     let issuer = TokenIssuer::start().await.expect("start issuer");

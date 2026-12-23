@@ -267,8 +267,8 @@ later check reads a key, and none needs a request id and a stored record to lear
   `tools/list` (request and result) and `tools/call`, with protocol versions 2025-03-26,
   2025-06-18, 2025-11-25 and 2026-07-28. For the versions before 2026-07-28 the hook is also asked
   about the `initialize` the gateway sends to the servers before it lists their tools. The route
-  check is asked once for each request of the caller, and not about the `.well-known` metadata
-  paths, which sign-in answers.
+  check is asked once for each request of the caller, and not about the route's protected resource
+  metadata path, which sign-in answers. No other `.well-known` path was tried.
 - A caller cannot supply or replace the identity through headers, the body or the URL.
 - A key is removed only if the first check says so. Otherwise model servers and MCP servers
   receive it.
