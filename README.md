@@ -60,7 +60,8 @@ budget.
 - **See only your own tools.** A list holds what the caller may use.
 - **Learn why a call was refused.** The agent is told
   [the reason and what to do next](crates/companion/README.md#why-an-mcp-request-was-refused), and
-  usually gets a request ID by which an administrator finds the refusal.
+  usually gets a request ID by which an administrator finds the refusal. Only when the companion
+  service does not answer at all is the error a general one.
 - **Keep working when a server fails.** It is left out, the others stay, and it is back when it
   recovers.
 - **See what changed.** New and changed tools are recorded for review and stay usable. You can
@@ -101,7 +102,8 @@ python3 examples/clients/python-examples.py
 
 The [example](examples/clients/README.md) approves the demo's models and sends requests as three
 people. Alice can run the fraud model because she is a researcher. Dave cannot. When an administrator
-sets Alice's hourly budget to zero, even her usual chat request stops. Part of the output:
+sets Alice's hourly budget to zero, even her usual chat request stops. Each run removes any
+zero-dollar hourly budget Alice has, including one you set yourself. Part of the output:
 
 ```text
 4. alice runs the KServe model fraud-detector
@@ -140,15 +142,18 @@ orders, and the Terraform registry.
 docker compose --file compose.yaml --file deploy/compose/published-images.yaml --profile mcp up --wait
 ```
 
-Connect a client to `http://127.0.0.1:3100/mcp`, for example Claude Code with the demo's API key:
+With Python 3.10 or later, this program lists the tools and calls one or more on each server, with
+the demo's API key:
 
 ```sh
-claude mcp add --transport http demo-key http://127.0.0.1:3100/mcp --header "x-api-key: agw-plus-demo-tools-key"
+python3 -m venv .venv
+.venv/bin/pip install mcp==2.4.0
+.venv/bin/python examples/mcp/connect.py --key agw-plus-demo-tools-key
 ```
 
-Then ask, for example, "Which open orders from Oslo are in the shop database?" The
-[MCP demo guide](examples/mcp/README.md) also shows a Python program, Codex, signing in as a person,
-what a refused agent reads, and how to add a server of your own.
+The [MCP demo guide](examples/mcp/README.md) shows how to connect Claude Code, Codex and other
+clients to `http://127.0.0.1:3100/mcp`, sign in as a person and add a server of your own, and what a
+refused agent reads.
 
 ### Look around and stop
 
@@ -176,7 +181,8 @@ Models and tools have a gateway each, with the same companion service. More in t
 **For models and tools**
 
 - **It refuses when unsure.** While the companion service, the policy service or PostgreSQL does not
-  answer, every request is refused. The example runs two copies of the first two.
+  answer, every model request, tool list and tool call is refused. The example runs two copies of the
+  first two.
 - **A refusal can be missing from the audit log** when a check took too long, for example because the
   database hung ([known problem](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/221)).
   agentgateway's own log has it.
