@@ -1,6 +1,6 @@
 #!/bin/sh
-# Tests deploy/is-commit-id.sh. The release workflow is the only other caller of the check, and it
-# runs only for a pushed tag, so CI runs this test to catch a wrong check before a release does.
+# Tests deploy/is-commit-id.sh. The check otherwise runs only while publishing or releasing, so CI
+# runs this test to catch a wrong check before then.
 #
 # Usage: deploy/is-commit-id.test.sh
 set -eu

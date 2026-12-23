@@ -1,0 +1,452 @@
+name: Publish
+
+# Every merge to main that changes an image builds, checks, and publishes the companion service and
+# Cedar policy service images as sha-<commit>. RELEASING.md describes the steps.
+#
+# The images are built once and pushed to GitHub Container Registry by digest only, with no tag.
+# The vulnerability scan and the end-to-end tests then run against those exact digests. Only when
+# both pass, and agentgateway's signature has been verified, are the images signed, given their
+# provenance and SBOM attestations, and tagged.
+#
+# Runs for different commits never wait for or cancel each other. Runs for one commit take turns, so
+# that it gets one pair of images. A manual run on main publishes the newest commit, unless its images already have their tags.
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".dockerignore"
+      - ".github/vulnerability-exceptions.trivyignore"
+      - ".github/workflows/publish.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/**"
+      - "deploy/agentgateway.image"
+      - "deploy/build-binaries.sh"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  # A commit is published once. The tags are assigned last, so images that have them are complete.
+  find:
+    name: Look for published images
+    if: github.repository == 'chrisbennight/agentgateway-plus-plugins' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: read
+    outputs:
+      published: ${{ steps.images.outputs.published }}
+    steps:
+      # GitHub ignores case when its conditions compare a branch name, so check the exact name.
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Look for the commit tags
+        id: images
+        run: |
+          found=0
+          for service in companion cedar-pdp; do
+            tag="ghcr.io/chrisbennight/agentgateway-plus-plugins/${service}:sha-${GITHUB_SHA}"
+            if docker buildx imagetools inspect "$tag" 2> inspect.err; then
+              found=$((found + 1))
+            elif [ "$(cat inspect.err)" != "ERROR: ${tag}: not found" ]; then
+              cat inspect.err >&2
+              exit 1
+            fi
+          done
+          if [ "$found" -eq 1 ]; then
+            echo "only one image has its tag; re-run the failed jobs of the run that set it" >&2
+            exit 1
+          fi
+          if [ "$found" -eq 2 ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  prepare:
+    name: Verify agentgateway's signature
+    needs: find
+    if: needs.find.outputs.published != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      agentgateway-image: ${{ steps.agentgateway.outputs.image }}
+      agentgateway-version: ${{ steps.agentgateway.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Refuse to publish images tested with an agentgateway image that agentgateway's release
+      # workflow did not sign for this exact version. The version comes from the tag in the image
+      # reference.
+      - name: Verify the agentgateway image signature
+        id: agentgateway
+        run: |
+          image="$(tr -d '[:space:]' < deploy/agentgateway.image)"
+          case "$image" in
+            *@sha256:*) ;;
+            *) echo "deploy/agentgateway.image must pin a digest, such as ...:v1.8.1@sha256:..." >&2; exit 1 ;;
+          esac
+          version="${image%@*}"
+          version="${version##*:}"
+          case "$version" in
+            v[0-9]*) ;;
+            *) echo "deploy/agentgateway.image must name a release tag, such as :v1.8.1" >&2; exit 1 ;;
+          esac
+          cosign verify "$image" \
+            --certificate-identity "https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/${version}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          {
+            echo "image=${image}"
+            echo "version=${version}"
+          } >> "$GITHUB_OUTPUT"
+
+  binaries:
+    name: Compile and run both services on ${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - run: deploy/build-binaries.sh "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: binaries/${{ matrix.arch }}/
+          if-no-files-found: error
+          retention-days: 90
+
+  build:
+    name: Build the images and push them by digest
+    needs: [prepare, binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      companion-digest: ${{ steps.companion.outputs.digest }}
+      cedar-pdp-digest: ${{ steps.cedar-pdp.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries-amd64
+          path: binaries/amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries-arm64
+          path: binaries/arm64
+      # Pushed by digest only: an image gets its tag in the publish job, once it has
+      # passed every check. BuildKit's own provenance and SBOM are off, because the publish job
+      # attaches signed ones to the index and its platform manifests.
+      - name: Build and push the companion service image
+        id: companion
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: crates/companion/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: BINARY_SOURCE=prebuilt
+          build-contexts: prebuilt=./binaries
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.title=companion
+            org.opencontainers.image.description=The companion service of agentgateway-plus-plugins, tested with agentgateway ${{ needs.prepare.outputs.agentgateway-version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          outputs: type=image,name=ghcr.io/chrisbennight/agentgateway-plus-plugins/companion,push-by-digest=true,name-canonical=true,push=true
+      - name: Build and push the Cedar policy service image
+        id: cedar-pdp
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: crates/cedar-pdp/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: BINARY_SOURCE=prebuilt
+          build-contexts: prebuilt=./binaries
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.title=cedar-pdp
+            org.opencontainers.image.description=The Cedar policy service of agentgateway-plus-plugins, tested with agentgateway ${{ needs.prepare.outputs.agentgateway-version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          outputs: type=image,name=ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp,push-by-digest=true,name-canonical=true,push=true
+
+  scan:
+    name: Scan the images for known vulnerabilities
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Run the scanner only if Trivy's own release workflow signed it.
+      - run: deploy/verify-trivy-image.sh
+      # Writes each image's SBOM, and fails on any critical finding or any high finding with a
+      # fix that .github/vulnerability-exceptions.trivyignore does not accept. Both images are
+      # scanned before failing, so one run shows every finding.
+      - name: Write the SBOMs and scan the images
+        env:
+          PREFIX: ghcr.io/chrisbennight/agentgateway-plus-plugins
+          COMPANION_DIGEST: ${{ needs.build.outputs.companion-digest }}
+          CEDAR_PDP_DIGEST: ${{ needs.build.outputs.cedar-pdp-digest }}
+        run: |
+          failed=0
+          for service in companion cedar-pdp; do
+            case "$service" in
+              companion) digest="$COMPANION_DIGEST" ;;
+              cedar-pdp) digest="$CEDAR_PDP_DIGEST" ;;
+            esac
+            image="${PREFIX}/${service}@${digest}"
+            if ! deploy/scan-platforms.sh "$image" "scan/${service}"; then
+              failed=1
+            fi
+            if [ -s "scan/${service}/blocking.md" ]; then
+              {
+                echo "### Blocking findings in ${service}"
+                echo
+                cat "scan/${service}/blocking.md"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sboms
+          path: |
+            scan/*/*/sbom.cdx.json
+            scan/*/platforms
+          if-no-files-found: error
+          retention-days: 90
+
+  end-to-end:
+    name: End-to-end tests against the images being published
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    # Building the stack's other images (the examples) takes most of this.
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      packages: read
+    env:
+      AGW_PLUS_COMPANION_IMAGE: ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@${{ needs.build.outputs.companion-digest }}
+      AGW_PLUS_CEDAR_PDP_IMAGE: ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp@${{ needs.build.outputs.cedar-pdp-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The tests read deploy/compose/published-images.yaml after compose.yaml. Check that the
+      # stack then runs exactly the images being published, builds neither of them, and runs the
+      # agentgateway image whose signature the prepare job verified.
+      - name: Check that the stack runs the images being published
+        env:
+          AGENTGATEWAY_IMAGE: ${{ needs.prepare.outputs.agentgateway-image }}
+        run: |
+          docker pull --quiet "$AGW_PLUS_COMPANION_IMAGE"
+          docker pull --quiet "$AGW_PLUS_CEDAR_PDP_IMAGE"
+          docker compose --file compose.yaml --file deploy/compose/published-images.yaml \
+            --env-file .env.example config --format json \
+            | jq --exit-status \
+                --arg companion "$AGW_PLUS_COMPANION_IMAGE" \
+                --arg cedar "$AGW_PLUS_CEDAR_PDP_IMAGE" \
+                --arg agentgateway "$AGENTGATEWAY_IMAGE" '
+                  .services["companion-1"].image == $companion
+                  and .services["companion-2"].image == $companion
+                  and .services["cedar-pdp"].image == $cedar
+                  and .services["companion-1"].build == null
+                  and .services["companion-2"].build == null
+                  and .services["cedar-pdp"].build == null
+                  and .services.agentgateway.image == $agentgateway' > /dev/null \
+            || { echo "the stack does not run the images being published" >&2; exit 1; }
+      # The companion image starts, becomes healthy, and restarts on the same database.
+      - run: docker pull --quiet "$(cat deploy/postgres-test.image)"
+      - run: crates/companion/container-test.sh "$AGW_PLUS_COMPANION_IMAGE"
+      - run: npm ci --prefix crates/behaviour-tests/dashboard --ignore-scripts --no-audit
+      # The key rotation test waits up to half an hour for the gateway's key refresh; it runs
+      # in key-rotation.yml instead.
+      - run: >-
+          cargo test -p behaviour-tests --locked --test compose -- --include-ignored --test-threads=1
+          --skip rotation::keycloak_key_rotation_is_picked_up_without_a_restart
+        env:
+          AGW_PLUS_TEST_COMPOSE_FILE: ${{ github.workspace }}/deploy/compose/published-images.yaml
+        # Ends the tests well before the job's limit, so the step below still runs.
+        timeout-minutes: 45
+      - name: Run the same images with Navikt in place of Keycloak
+        env:
+          AGW_PLUS_TEST_COMPOSE_FILE: ${{ github.workspace }}/deploy/compose/published-images.yaml
+          AGW_PLUS_TEST_PROVIDER: navikt
+        run: >-
+          cargo test -p behaviour-tests --locked --test compose --
+          --ignored --exact the_stack_starts_healthy_serves_the_first_slice_and_is_removed
+        timeout-minutes: 10
+      # A test removes its stack itself, also when it fails, but not when the run is cancelled or
+      # times out. Print the logs of any stack left behind and remove it.
+      - name: Remove any stack a cancelled run left behind
+        if: always()
+        run: |
+          for project in $(docker compose ls --all --quiet --filter name=agw-plus-test-); do
+            # Failing to read the logs must not stop the stack being removed.
+            docker compose --project-name "$project" --file compose.yaml \
+              --file deploy/compose/published-images.yaml --env-file .env.example \
+              logs --no-color --tail 200 || echo "could not read the logs of ${project}"
+            docker compose --project-name "$project" --file compose.yaml \
+              --file deploy/compose/published-images.yaml --env-file .env.example \
+              down --volumes --remove-orphans
+          done
+
+  publish:
+    name: Sign, attest, and tag the images
+    needs: [build, scan, end-to-end]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      # Keyless signing: the workflow's own identity token gets a short-lived certificate.
+      id-token: write
+      attestations: write
+    env:
+      COMPANION: ghcr.io/chrisbennight/agentgateway-plus-plugins/companion
+      COMPANION_DIGEST: ${{ needs.build.outputs.companion-digest }}
+      CEDAR_PDP: ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp
+      CEDAR_PDP_DIGEST: ${{ needs.build.outputs.cedar-pdp-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The SBOMs the scan job wrote and checked.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms
+          path: sboms
+      - name: Identify the scanned platform manifests
+        id: manifests
+        run: |
+          for service in companion cedar-pdp; do
+            while read -r arch digest; do
+              echo "${service}-${arch}=${digest}" >> "$GITHUB_OUTPUT"
+            done < "sboms/$service/platforms"
+          done
+      - name: Sign the images
+        run: |
+          cosign sign --yes "${COMPANION}@${COMPANION_DIGEST}"
+          cosign sign --yes "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}"
+      - name: Attest the companion service image's provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.COMPANION }}
+          subject-digest: ${{ env.COMPANION_DIGEST }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the companion service amd64 image's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.COMPANION }}
+          subject-digest: ${{ steps.manifests.outputs.companion-amd64 }}
+          sbom-path: sboms/companion/amd64/sbom.cdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the companion service arm64 image's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.COMPANION }}
+          subject-digest: ${{ steps.manifests.outputs.companion-arm64 }}
+          sbom-path: sboms/companion/arm64/sbom.cdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the Cedar policy service image's provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.CEDAR_PDP }}
+          subject-digest: ${{ env.CEDAR_PDP_DIGEST }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the Cedar policy service amd64 image's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.CEDAR_PDP }}
+          subject-digest: ${{ steps.manifests.outputs.cedar-pdp-amd64 }}
+          sbom-path: sboms/cedar-pdp/amd64/sbom.cdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the Cedar policy service arm64 image's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.CEDAR_PDP }}
+          subject-digest: ${{ steps.manifests.outputs.cedar-pdp-arm64 }}
+          sbom-path: sboms/cedar-pdp/arm64/sbom.cdx.json
+          push-to-registry: true
+          create-storage-record: false
+      # The same check RELEASING.md tells users to run, so images whose signature or attestations
+      # cannot be verified are never tagged.
+      - name: Verify the signatures and attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deploy/verify-release-image.sh "${COMPANION}@${COMPANION_DIGEST}" "$GITHUB_SHA"
+          deploy/verify-release-image.sh "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}" "$GITHUB_SHA"
+      # Re-running this job finishes the work if only one image was tagged.
+      - name: Tag the images
+        run: >-
+          deploy/tag-images.sh
+          "${COMPANION}@${COMPANION_DIGEST}" "sha-${GITHUB_SHA}"
+          "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}" "sha-${GITHUB_SHA}"

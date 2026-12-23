@@ -21,8 +21,8 @@
 //! service's log first.
 //!
 //! `AGW_PLUS_TEST_COMPOSE_FILE` names a Compose file every test reads right after `compose.yaml`.
-//! CI and the release workflow set it to `deploy/compose/published-images.yaml`, so the two
-//! providers exercise the same service images. CI builds them locally and releases use digests.
+//! CI and the publish workflow set it to `deploy/compose/published-images.yaml`, so the two
+//! providers exercise the same service images. CI builds them locally and the publish workflow uses digests.
 
 mod admin;
 mod agents;

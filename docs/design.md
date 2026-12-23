@@ -66,7 +66,7 @@ listed in that README against the pinned image.
 - **High availability.** Multiple instances can share one Postgres database. Configuration files
   reload without a restart when written in place, if file-change notifications reach the container
   (see [Operating the stack](operating.md#applying-gateway-changes)). (Tested: reload takes about 3 seconds.)
-- **Signed releases.** Release images are signed with cosign by the project's release workflow.
+- **Signed releases.** Release images are signed with cosign by the project's publish workflow.
   (Tested.)
 
 ## What we build

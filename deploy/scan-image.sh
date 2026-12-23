@@ -7,7 +7,7 @@
 # are found because the images are built with cargo-auditable, which records them in each binary.
 #
 # Trivy runs from the image pinned in deploy/trivy.image, so the scan is the same on a laptop and
-# in the release workflow. The image to scan must be in the local Docker daemon (pull it first);
+# in the publish workflow. The image to scan must be in the local Docker daemon (pull it first);
 # it is handed to Trivy as a saved archive, so Trivy needs neither registry credentials nor the
 # Docker socket.
 #

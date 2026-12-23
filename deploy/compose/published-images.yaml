@@ -7,7 +7,7 @@
 #   AGW_PLUS_CEDAR_PDP_IMAGE=ghcr.io/...cedar-pdp@sha256:... \
 #   docker compose --file compose.yaml --file deploy/compose/published-images.yaml up --wait
 #
-# The release workflow runs the end-to-end tests this way, against the exact images it is about
+# The publish workflow runs the end-to-end tests this way, against the exact images it is about
 # to publish (see RELEASING.md). `build: !reset null` removes the build instructions, so Compose
 # pulls these images and never replaces them with a local build.
 services:
