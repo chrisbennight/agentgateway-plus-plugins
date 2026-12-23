@@ -10009,11 +10009,14 @@
             "description": "The key's organization, or null for none."
           },
           "roles": {
-            "type": "array",
+            "type": [
+              "array",
+              "null"
+            ],
             "items": {
               "type": "string"
             },
-            "description": "The role names the key carries, for access policies."
+            "description": "The role names the key carries, for access policies, or null for none."
           },
           "expires_at": {
             "type": [
@@ -10042,7 +10045,10 @@
             "description": "The key's role in the admin interface, if any. Not together with permission sets."
           },
           "permission_sets": {
-            "type": "array",
+            "type": [
+              "array",
+              "null"
+            ],
             "items": {
               "enum": [
                 "read",
@@ -10066,7 +10072,7 @@
                 "read_identity"
               ]
             },
-            "description": "Limited admin permissions, named as agents' permission sets. Not together with a dashboard role."
+            "description": "Limited admin permissions, named as agents' permission sets, or null for none. Not together with a dashboard role."
           }
         }
       },
