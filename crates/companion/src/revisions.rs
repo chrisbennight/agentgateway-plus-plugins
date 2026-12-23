@@ -31,6 +31,9 @@ pub enum Area {
     RoleMappings,
     /// The price catalog: every provider route's price versions (see [`crate::prices`]).
     Prices,
+    /// API keys (see [`crate::keys`]). Every change to one raises the number; no instance holds
+    /// keys in memory, since each lookup reads the database.
+    Keys,
 }
 
 impl Area {
@@ -40,6 +43,7 @@ impl Area {
             Self::Registry => "registry",
             Self::RoleMappings => "role_mappings",
             Self::Prices => "prices",
+            Self::Keys => "keys",
         }
     }
 }

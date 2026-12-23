@@ -361,7 +361,7 @@ fn digest(text: &str) -> Vec<u8> {
 }
 
 /// 256 random bits from the operating system's secure generator, as hex.
-fn random() -> Result<String, crate::Error> {
+pub(super) fn random() -> Result<String, crate::Error> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())

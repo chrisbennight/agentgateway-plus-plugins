@@ -310,7 +310,7 @@
   });
 
   const sets = ['read','read_access','read_health','propose_prices','manage_budgets','remove_budgets',
-    'manage_models','remove_models','approve_models','approve_prices','block_callers','review_tool_definitions','manage_tool_review_modes',
+    'manage_models','remove_models','approve_models','approve_prices','block_callers','manage_keys','review_tool_definitions','manage_tool_review_modes',
     'set_prices','read_spending','read_prices','read_own_usage','read_identity'];
   function editAgent(agent) {
     const choices = [...new Set([...sets,...agent.permission_sets])].map(name=>`<label class="checkbox">

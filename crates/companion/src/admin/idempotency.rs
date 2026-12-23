@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::Transaction;
 
 use super::store::StoreError;
+use crate::keys::holds_secret;
 
 /// The request header that carries the key.
 pub const HEADER: &str = "idempotency-key";
@@ -40,8 +41,12 @@ pub struct RequestKey {
 }
 
 /// Whether `key` is acceptable: 1 to [`MAX_KEY_BYTES`] printable ASCII characters without spaces.
+/// A key's secret is not: the key of a request is kept in the change history.
 pub fn valid_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= MAX_KEY_BYTES && key.bytes().all(|byte| byte.is_ascii_graphic())
+    !key.is_empty()
+        && key.len() <= MAX_KEY_BYTES
+        && key.bytes().all(|byte| byte.is_ascii_graphic())
+        && !holds_secret(key)
 }
 
 /// The SHA-256 digest, in lowercase hexadecimal, of a request's method, path with query, and
@@ -161,6 +166,10 @@ mod tests {
         assert!(!valid_key(&"k".repeat(MAX_KEY_BYTES + 1)));
         assert!(!valid_key("with space"));
         assert!(!valid_key("caf\u{e9}"));
+        assert!(!valid_key(&format!(
+            "agwp_{}",
+            "0123456789abcdef".repeat(4)
+        )));
     }
 
     #[test]

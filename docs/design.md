@@ -74,7 +74,7 @@ listed in that README against the pinned image.
 | Need | How |
 |---|---|
 | Token type check | agentgateway reads the verified token's type from its header with a CEL expression and sends it, with the token's claims, to the companion service's route check. The route check keeps a list of accepted token types per issuer and refuses any other type with 401. The default list is `at+jwt` and `application/at+jwt` (access tokens, RFC 9068), so by default a token of another type, or with no type, is refused (tested with both accepted types, `JWT`, and no type). An issuer that sets no type can be configured to accept tokens without one. An `authorization` rule cannot do this at the listener: it runs after `extAuthz` there (checked by hand), and it would also have to let API-key requests through. |
-| Users, teams, and organizations | The companion service creates them from token claims when first seen, each once even when first requests arrive together, with the default budgets for new ones. A blocked user or team is refused with 403 from its next request. An API key is charged to the team named in its metadata; a key without a team is refused. |
+| Users, teams, and organizations | The companion service creates them from token claims when first seen, each once even when first requests arrive together, with the default budgets for new ones. A blocked user or team is refused with 403 from its next request. An API key listed in the gateway's configuration is charged to the team named in its metadata; such a key without a team is refused. Keys managed by the companion are users too ([Identities and API keys](#identities-and-api-keys)). |
 | API keys | Each key is written in agentgateway's configuration file under the listener-level `apiKey` policy, with `team` metadata. Keys in agentgateway's database are not used, because their requests get no check before each server attempt (tested). The file holds only each key's SHA-256 hash (`keyHash`), so it contains no usable key; it is generated at deployment and never committed. |
 | Sign-in | Sign-in runs at the listener, before the route check: `jwtAuth` in `optional` mode reading `Authorization: Bearer`, then `apiKey` in `optional` mode reading only `x-api-key`. agentgateway refuses an invalid token or an unknown key with 401; the route check refuses with 401 a request with neither a verified access token nor a known API key, or with both (see [How a request flows](#how-a-request-flows)). |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
@@ -210,6 +210,40 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
    id. Counts agentgateway never reports (images, speech characters, and one request per
    successful call, which is how KServe inference is charged) come from the companion's own
    gateway check (tested end to end).
+
+## Identities and API keys
+
+The companion keeps one record for each identity in `users`, for people and API keys alike, so
+budgets, blocks, charges, the audit log and the change history name both the same way.
+
+- **Ids** are permanent and never used again: `issuer#subject` for a person and `key:<name>` for
+  a key. No id contains a team, so moving a key changes nothing that names it. A record is never
+  removed, which is what keeps the name of a revoked key taken.
+- **Teams.** An identity is in at most one team and may be in none; no team is stored for
+  "Personal". A key's team and organization are on its record. A person's still come from their
+  token on each request.
+- **A key's record** also holds the role names it carries for access policies, whether it may use
+  models (yes unless turned off) and tools (no unless turned on), an optional dashboard role, an
+  optional expiry and when it was revoked. Limited admin permissions are a row in `agents` that
+  names the key, so permission sets are kept in one place. Blocking is the users' own flag.
+- **Budgets.** A key has the budgets given when it was created, or else the default budgets of a
+  new user. Every budget that applies is enforced: the identity's own, then its team's, then its
+  organization's.
+- **Secrets.** A secret is `agwp_` followed by 64 hexadecimal digits: 256 bits from the
+  operating system's secure generator. `key_secrets` holds its SHA-256 digest, which is unique,
+  and its last four characters, never the secret. A fast hash is enough because there is nothing
+  to guess. Replacing a secret adds a row and gives the earlier ones a time at which they stop.
+- **The prefix** `agwp_` is the constant `companion::keys::KEY_PREFIX`. It never changes, so a
+  gateway condition or a secret scanner can tell these keys from other values.
+- **Looking a key up** is one query by digest (`companion::keys::find`), which answers with the
+  identity, its settings and whether it is blocked, revoked or expired, by the database's clock.
+  Nothing holds keys in memory, so a change applies from the next look-up at both instances. Each
+  change also raises the `keys` data revision, for anything that does keep them.
+- **Changes** go through the admin API, at the version the admin read and recorded like any other.
+  Only a full admin creates or changes a key with a dashboard role or admin permissions.
+
+The gateway still checks the keys listed in its own configuration. It does not yet accept the
+keys described here; the next section is how it can.
 
 ## Passing an API key's identity through the gateway
 
@@ -874,8 +908,8 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   path to a model, but its admin console can change which roles and teams a user's token claims.
   Its demo administrator password must be replaced outside local testing.
 
-**Covered by its own sign-in: the companion service's admin interface.** It changes budgets and
-blocks users and teams, so it is closed to everyone but admins:
+**Covered by its own sign-in: the companion service's admin interface.** It changes budgets,
+blocks users and teams and issues API keys, so it is closed to everyone but admins:
 
 - **Its own port.** The example publishes an admin listener on 127.0.0.1:9200. It sends requests
   to both companion instances with the same connection failover as the check relay. The model

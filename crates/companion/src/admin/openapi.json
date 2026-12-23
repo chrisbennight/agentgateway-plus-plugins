@@ -3,7 +3,7 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, the model registry, the price catalog and price proposals of the companion service. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the admin role holds every permission; the viewer role every permission that only reads; all human roles have `read_identity`; the finance viewer `read_spending` and `read_prices`; the team lead `read` and `read_spending` over its teams only; the developer `read_own_usage`. A person holds every role their claims are granted. `read` includes the narrower reads. A permission held over a team lead's teams reaches only the operations marked `x-team-scoped`, which read only those teams and refuse with 403 a request naming another, and an agent (a token a role mapping marks with the role `agent`) holds only the permission sets granted to it (`/agents`), named after permissions: any permission except `manage_role_mappings` and `manage_agents`, which are never available to agents. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, API keys, the model registry, the price catalog and price proposals of the companion service. An API key's id is `key:<name>`; its record is a user record. Creating or changing a key that has a dashboard role or permission sets needs the admin role itself, not only `manage_keys`. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the admin role holds every permission; the viewer role every permission that only reads; all human roles have `read_identity`; the finance viewer `read_spending` and `read_prices`; the team lead `read` and `read_spending` over its teams only; the developer `read_own_usage`. A person holds every role their claims are granted. `read` includes the narrower reads. A permission held over a team lead's teams reaches only the operations marked `x-team-scoped`, which read only those teams and refuse with 403 a request naming another, and an agent (a token a role mapping marks with the role `agent`) holds only the permission sets granted to it (`/agents`), named after permissions: any permission except `manage_role_mappings` and `manage_agents`, which are never available to agents. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
@@ -234,7 +234,7 @@
         }
       ],
       "post": {
-        "summary": "Block a user: its next request is refused with 403",
+        "summary": "Block a user: its next request is refused with 403. Blocking or unblocking a key with a dashboard role or permission sets needs a full admin",
         "operationId": "block_user",
         "x-permission": "block_callers",
         "security": [
@@ -330,7 +330,7 @@
         }
       ],
       "post": {
-        "summary": "Unblock a user: its next request is allowed again",
+        "summary": "Unblock a user: its next request is allowed again. Blocking or unblocking a key with a dashboard role or permission sets needs a full admin",
         "operationId": "unblock_user",
         "x-permission": "block_callers",
         "security": [
@@ -393,6 +393,408 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionRead"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/keys": {
+      "get": {
+        "summary": "List API keys, also revoked ones; no answer holds a secret",
+        "operationId": "list_keys",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The keys, by id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Key"
+                      }
+                    },
+                    "next_after": {
+                      "description": "Pass as `after` to get the next page; null on the last page."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "description": "Only ids containing this text, ignoring case.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "Only ids after this one, for the next page.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many items, 1 to 500; 100 by default.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      "post": {
+        "summary": "Create an API key; its secret is in this answer only. A repeat of the request with the same Idempotency-Key makes no second key and has `secret_note` instead of the secret. A team or organization not seen yet is created. A key with a dashboard role or permission sets needs a full admin, and budgets of its own need `manage_budgets`",
+        "operationId": "create_key",
+        "x-permission": "manage_keys",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "201": {
+            "description": "The key, its budgets, and its secret.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedKey"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewKey"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/keys/{name}": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The key's name: its id without `key:`."
+        }
+      ],
+      "get": {
+        "summary": "One API key, with its budgets and their spending",
+        "operationId": "show_key",
+        "x-permission": "read",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Key"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "patch": {
+        "summary": "Change an API key: move it to another team or to none, or change what it may do. Its id and secret stay. A key with admin access, or one getting it, needs a full admin",
+        "operationId": "change_key",
+        "x-permission": "manage_keys",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The key as written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Key"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeyChange"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/keys/{name}/secret": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The key's name: its id without `key:`."
+        }
+      ],
+      "post": {
+        "summary": "Replace an API key's secret, keeping its identity. The new secret is in this answer only; earlier secrets stop at once or at the time given. A key with admin access needs a full admin",
+        "operationId": "replace_key_secret",
+        "x-permission": "manage_keys",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The key and its new secret.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedKey"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretReplacement"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/keys/{name}/revoke": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "The key's name: its id without `key:`."
+        }
+      ],
+      "post": {
+        "summary": "Revoke an API key for good; its name is never used again. A key with admin access needs a full admin",
+        "operationId": "revoke_key",
+        "x-permission": "manage_keys",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "The key as written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Key"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
           }
         },
         "parameters": [
@@ -492,6 +894,64 @@
             }
           }
         ]
+      },
+      "post": {
+        "summary": "Create a team before anyone uses it, with the default budgets of a new team",
+        "operationId": "create_team",
+        "x-permission": "manage_keys",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "201": {
+            "description": "The team and its budgets.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordWithBudgets"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/IdempotencyKeyReused"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewTeam"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/teams/{id}": {
@@ -973,7 +1433,7 @@
         "description": "A team lead reads only the budgets of its teams; naming another owner kind or team is refused with 403."
       },
       "post": {
-        "summary": "Add a budget for a named owner; an owner not seen yet is created with its default budgets, and a default with the same periods is given this budget's limit instead",
+        "summary": "Add a budget for a named owner; an owner not seen yet is created with its default budgets, and a default with the same periods is given this budget's limit instead; a user `key:<name>` must be a key that already exists",
         "operationId": "create_budget",
         "x-permission": "manage_budgets",
         "security": [
@@ -1012,6 +1472,9 @@
           },
           "422": {
             "$ref": "#/components/responses/IdempotencyKeyReused"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         },
         "requestBody": {
@@ -3757,7 +4220,7 @@
     },
     "/api/v1/import": {
       "post": {
-        "summary": "Import a budget file (at most 10,000 entries and 16 MiB): add or update each budget it names, and replace the defaults if it has them; owners not seen yet are created without default budgets, so the file restores exactly what it lists",
+        "summary": "Import a budget file (at most 10,000 entries and 16 MiB): add or update each budget it names, and replace the defaults if it has them; owners not seen yet are created without default budgets, so the file restores exactly what it lists; a file naming a key that does not exist is refused whole",
         "operationId": "import_budgets",
         "x-permission": "remove_budgets",
         "security": [
@@ -4241,6 +4704,7 @@
                         "approve_models",
                         "approve_prices",
                         "block_callers",
+                        "manage_keys",
                         "review_tool_definitions",
                         "manage_tool_review_modes",
                         "set_prices",
@@ -9376,6 +9840,431 @@
             "description": "Age of the oldest charge waiting for spending totals, or zero when caught up."
           }
         }
+      },
+      "NewKey": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,128}$",
+            "not": {
+              "enum": [
+                ".",
+                ".."
+              ]
+            },
+            "description": "The key's id is `key:<name>`. A name is never used again."
+          },
+          "team": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key's team, or null for none. A team not seen yet is created."
+          },
+          "organization": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key's organization, or null for none."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The role names the key carries, for access policies."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the key stops working, with its offset from UTC, such as `\"2027-01-01T00:00:00Z\"`; in the future. Null for no expiry."
+          },
+          "model_access": {
+            "type": "boolean",
+            "description": "Whether the key may reach models.",
+            "default": true
+          },
+          "tool_access": {
+            "type": "boolean",
+            "description": "Whether the key may reach MCP tools.",
+            "default": false
+          },
+          "dashboard_role": {
+            "enum": [
+              "admin",
+              "viewer",
+              "finance_viewer",
+              "team_lead",
+              "developer",
+              null
+            ],
+            "description": "The key's role in the admin interface, if any. Not together with permission sets."
+          },
+          "permission_sets": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "read",
+                "read_access",
+                "read_health",
+                "propose_prices",
+                "manage_budgets",
+                "remove_budgets",
+                "manage_models",
+                "remove_models",
+                "approve_models",
+                "approve_prices",
+                "block_callers",
+                "manage_keys",
+                "review_tool_definitions",
+                "manage_tool_review_modes",
+                "set_prices",
+                "read_spending",
+                "read_prices",
+                "read_own_usage",
+                "read_identity"
+              ]
+            },
+            "description": "Limited admin permissions, named as agents' permission sets. Not together with a dashboard role."
+          },
+          "budgets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KeyBudget"
+            },
+            "maxItems": 500,
+            "description": "The key's own budgets; setting any needs `manage_budgets`. Without any it receives the default budgets of a new user."
+          }
+        }
+      },
+      "KeyBudget": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "period",
+          "limit"
+        ],
+        "properties": {
+          "period": {
+            "enum": [
+              "hour",
+              "day",
+              "week",
+              "month",
+              "custom"
+            ]
+          },
+          "limit": {
+            "type": "string",
+            "description": "Dollars as text, such as `\"5.00\"`.",
+            "examples": [
+              "5.00"
+            ]
+          },
+          "length": {
+            "type": "string",
+            "description": "A custom period's length, such as `\"6h\"` or `\"90m\"`.",
+            "examples": [
+              "6h"
+            ]
+          },
+          "start": {
+            "type": "string",
+            "description": "When one of a custom period's periods starts: with its offset from UTC, such as `\"2026-11-01T01:30:00-05:00\"` (exports write this form, which names one moment even in an hour the clocks repeat), or as a local time in the time zone, such as `\"2026-01-01T09:00:00\"`."
+          }
+        }
+      },
+      "KeyChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version"
+        ],
+        "description": "Each field given replaces the key's; each left out stays.",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "description": "The key's `version` as read."
+          },
+          "team": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key's team, or null for none. A team not seen yet is created."
+          },
+          "organization": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key's organization, or null for none."
+          },
+          "roles": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The role names the key carries, for access policies, or null for none."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the key stops working, with its offset from UTC, such as `\"2027-01-01T00:00:00Z\"`; in the future. Null for no expiry."
+          },
+          "model_access": {
+            "type": "boolean",
+            "description": "Whether the key may reach models."
+          },
+          "tool_access": {
+            "type": "boolean",
+            "description": "Whether the key may reach MCP tools."
+          },
+          "dashboard_role": {
+            "enum": [
+              "admin",
+              "viewer",
+              "finance_viewer",
+              "team_lead",
+              "developer",
+              null
+            ],
+            "description": "The key's role in the admin interface, if any. Not together with permission sets."
+          },
+          "permission_sets": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "enum": [
+                "read",
+                "read_access",
+                "read_health",
+                "propose_prices",
+                "manage_budgets",
+                "remove_budgets",
+                "manage_models",
+                "remove_models",
+                "approve_models",
+                "approve_prices",
+                "block_callers",
+                "manage_keys",
+                "review_tool_definitions",
+                "manage_tool_review_modes",
+                "set_prices",
+                "read_spending",
+                "read_prices",
+                "read_own_usage",
+                "read_identity"
+              ]
+            },
+            "description": "Limited admin permissions, named as agents' permission sets, or null for none. Not together with a dashboard role."
+          }
+        }
+      },
+      "SecretReplacement": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "description": "The key's `version` as read."
+          },
+          "old_secret_ends_at": {
+            "type": "string",
+            "description": "When the old secret stops working, with its offset from UTC; at once when not given."
+          }
+        }
+      },
+      "NewTeam": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The team's name."
+          }
+        }
+      },
+      "Key": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`key:<name>`. It never changes."
+          },
+          "name": {
+            "type": "string"
+          },
+          "team": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key's team, or null for none. A team not seen yet is created."
+          },
+          "organization": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key's organization, or null for none."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The role names the key carries, for access policies."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the key stops working, with its offset from UTC, such as `\"2027-01-01T00:00:00Z\"`; in the future. Null for no expiry."
+          },
+          "model_access": {
+            "type": "boolean",
+            "description": "Whether the key may reach models."
+          },
+          "tool_access": {
+            "type": "boolean",
+            "description": "Whether the key may reach MCP tools."
+          },
+          "dashboard_role": {
+            "enum": [
+              "admin",
+              "viewer",
+              "finance_viewer",
+              "team_lead",
+              "developer",
+              null
+            ],
+            "description": "The key's role in the admin interface, if any. Not together with permission sets."
+          },
+          "permission_sets": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "read",
+                "read_access",
+                "read_health",
+                "propose_prices",
+                "manage_budgets",
+                "remove_budgets",
+                "manage_models",
+                "remove_models",
+                "approve_models",
+                "approve_prices",
+                "block_callers",
+                "manage_keys",
+                "review_tool_definitions",
+                "manage_tool_review_modes",
+                "set_prices",
+                "read_spending",
+                "read_prices",
+                "read_own_usage",
+                "read_identity"
+              ]
+            },
+            "description": "Limited admin permissions, named as agents' permission sets. Not together with a dashboard role."
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "blocked": {
+            "type": "boolean",
+            "description": "Changed with `block_user` and `unblock_user`."
+          },
+          "block_version": {
+            "type": "integer",
+            "description": "The version `block_user` and `unblock_user` take."
+          },
+          "version": {
+            "type": "integer",
+            "description": "Counts changes to the key; give it back to change, revoke or replace the secret."
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last four characters of the current secret."
+          },
+          "replaced_secrets": {
+            "type": "array",
+            "description": "Replaced secrets that still work.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "hint": {
+                  "type": "string"
+                },
+                "ends_at": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "budgets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Budget"
+            },
+            "description": "In the answers of `create_key` and `show_key`."
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "Only in answers to a change."
+          }
+        }
+      },
+      "IssuedKey": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Key"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "secret": {
+                "type": "string",
+                "description": "The secret: `agwp_` and 64 hexadecimal digits. Answered once and not stored."
+              },
+              "secret_note": {
+                "type": "string",
+                "description": "In place of `secret` when the answer is repeated: how to get a new one."
+              }
+            }
+          }
+        ]
       }
     },
     "responses": {
@@ -9455,7 +10344,7 @@
         "name": "Idempotency-Key",
         "in": "header",
         "required": false,
-        "description": "Makes the change safe to repeat: any text you choose (1 to 255 printable ASCII characters without spaces), the same for every attempt at one change. A repeat with the same key and the same request (method, path with query, and body) gets the first answer and changes nothing, from either instance; the same key with a different request is refused with 422 `idempotency_key_reused`. A refused change stores nothing, so its repeat is decided again. Keys belong to whoever sent them and are kept for 24 hours.",
+        "description": "Makes the change safe to repeat: any text you choose (1 to 255 printable ASCII characters without spaces, and not the secret of an API key), the same for every attempt at one change. A repeat with the same key and the same request (method, path with query, and body) gets the first answer and changes nothing, from either instance; the same key with a different request is refused with 422 `idempotency_key_reused`. A refused change stores nothing, so its repeat is decided again. Keys belong to whoever sent them and are kept for 24 hours.",
         "schema": {
           "type": "string",
           "minLength": 1,

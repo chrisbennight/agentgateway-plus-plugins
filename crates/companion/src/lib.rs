@@ -15,6 +15,7 @@
 //! - [`mcp`]: the MCP hook, through which Cedar decides every MCP request.
 //! - [`config`]: settings from a TOML file, secrets from the environment.
 //! - [`db`] and [`migrations`]: the Postgres pool and the schema, migrated at startup.
+//! - [`keys`]: API keys as identities: their format, and finding the key a secret belongs to.
 //! - [`http`]: health, readiness, metrics, the model list, KServe's server-level paths, and the
 //!   routes later work fills in.
 //! - [`models`]: the model list, filtered by policy.
@@ -41,6 +42,7 @@ pub mod db;
 pub mod groups;
 pub mod health;
 pub mod http;
+pub mod keys;
 pub mod ledger;
 pub mod mcp;
 pub mod metrics;

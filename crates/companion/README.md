@@ -338,6 +338,9 @@ already use:
   `blocked` in `users` or `teams`) applies from the next request; blocking a team also refuses its
   API keys. The server checks of a request already allowed do not read the records again.
 
+A key managed through the admin API has a user record of its own, which only creating the key
+makes (see [API keys](#api-keys)).
+
 Creating records never changes or removes an existing one. Which team and organization a user's
 spending counts toward still comes from their token on every request (and is recorded in the audit
 log), so the tables hold no membership. Organizations cannot be blocked. Existing records are read
@@ -347,8 +350,8 @@ with another's record not yet committed waits for it and then finds it: every co
 service runs its transactions at read committed, whatever the database's or the role's default.
 
 **Admin rights from claims.** Which token claim values grant a role in the admin interface is data:
-the [role mappings](#role-mappings). No claim grants anything unless a mapping names it, and an API
-key never does. `sign_in.admin_claims` in the settings only fills the role mappings at the first
+the [role mappings](#role-mappings). No claim grants anything unless a mapping names it, and a key
+in the gateway's configuration never does. `sign_in.admin_claims` in the settings only fills the role mappings at the first
 start with an admin interface; after that it is ignored. Every issuer named there must be in
 `admin.issuers`, since only those issuers' tokens are verified.
 
@@ -1139,7 +1142,8 @@ table every half second (one small query) and reads an area again when its numbe
 a change made through any instance applies at every instance within about a second, with no
 restart ([`src/revisions.rs`](src/revisions.rs)). If the database cannot be read, an instance
 keeps what it last read and logs `could not read the data revisions` once until reading works
-again.
+again. [API keys](#api-keys) are not held in memory: each look-up reads the database. Their
+changes raise a number of their own all the same, for anything that does keep them.
 
 ## Restarting and upgrading
 
@@ -1207,8 +1211,9 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
   `read_spending` over its teams only. Every human role holds `read_identity`. The developer also holds
   `read_own_usage`. The admin role holds every permission (`read`, `read_access`, `read_health`, `propose_prices`, `manage_budgets`,
   `remove_budgets`, `manage_models`, `remove_models`, `approve_models`, `approve_prices`,
-  `set_prices`, `block_callers`, `review_tool_definitions`, `manage_tool_review_modes`,
-  `manage_role_mappings`, `manage_agents`, and the read permissions above).
+  `set_prices`, `block_callers`, `manage_keys`, `review_tool_definitions`,
+  `manage_tool_review_modes`, `manage_role_mappings`, `manage_agents`, and the read permissions
+  above).
 - **Team scope.** A permission held over teams only reaches the operations the OpenAPI document
   marks `x-team-scoped` (budgets, requests, decisions and spending), and only the data of those
   teams: a list holds only their rows, and naming another team, another kind of budget owner, or
@@ -1237,9 +1242,16 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /overview` | `read` | How many users, teams, organizations, and budgets there are, and how many are blocked. |
 | `GET /users`, `/teams`, `/organizations` | `read` | List records by id, with `search` (part of the id, ignoring case), `after`, and `limit`. |
 | `GET /users/{id}`, `/teams/{id}`, `/organizations/{id}` | `read` | One record, with its budgets and their spending. Ids are percent-encoded (`issuer#subject` for a user). |
-| `POST /users/{id}/block`, `/unblock`; `POST /teams/{id}/block`, `/unblock` | `block_callers` | Send `{"version": 1}` with the version read from the user or team. A stale version returns 409. A blocked one's next request is refused with 403. |
+| `POST /users/{id}/block`, `/unblock`; `POST /teams/{id}/block`, `/unblock` | `block_callers` | Send `{"version": 1}` with the version read from the user or team. A stale version returns 409. A blocked one's next request is refused with 403. A key is blocked here as a user; one with admin access only by a full admin. |
+| `GET /keys` | `read` | The [API keys](#api-keys), by id, with `search`, `after`, and `limit`. No secret is shown. |
+| `GET /keys/{name}` | `read` | One key, with its budgets and their spending. |
+| `POST /keys` | `manage_keys` | Create a key. The answer holds its `secret`, this once. |
+| `PATCH /keys/{name}` | `manage_keys` | Change the key's team, organization, roles, expiry, model and tool access, dashboard role or permission sets: `{"version": 1, "team": "blue"}`. A field left out stays; `null` clears one that can be empty. |
+| `POST /keys/{name}/secret` | `manage_keys` | Give the key a new secret: `{"version": 1}`, or with `old_secret_ends_at` to let the old one work until then. The answer holds the new `secret`, this once. |
+| `POST /keys/{name}/revoke` | `manage_keys` | Revoke the key for good: `{"version": 1}`. |
+| `POST /teams` | `manage_keys` | Create a team before anyone uses it: `{"id": "blue"}`. It receives the default budgets of a new team; 409 if it exists. |
 | `GET /budgets` | `read` | Budgets with their spending in the current period: `spent`, `remaining`, `period_start`, and `resets_at`; filter by `owner` (`user`, `team`, `organization`) and `owner_id`. A team lead sees its teams' budgets. |
-| `POST /budgets` | `manage_budgets` | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. An owner not seen yet is created as on its first request, with the default budgets of its kind (recorded as `user.create`, `team.create`, or `organization.create`); if one of those has the same periods as the new budget, it takes the new budget's limit instead. Answers with the budget as written, without spending. |
+| `POST /budgets` | `manage_budgets` | Add a budget for a named owner, written as in the settings file (`owner`, `id`, `period`, `limit`, and for a custom period `length` and `start`). One owner may have several budgets with different periods; a second with the same periods is refused with 409. An owner not seen yet is created as on its first request, with the default budgets of its kind (recorded as `user.create`, `team.create`, or `organization.create`); if one of those has the same periods as the new budget, it takes the new budget's limit instead. A key is not created this way: a budget for a key that does not exist is refused with 404. Answers with the budget as written, without spending. |
 | `GET /budgets/{id}` | `read` | One budget with its spending. |
 | `PATCH /budgets/{id}` | `manage_budgets` | Change the limit: `{"version": 1, "limit": "7.50"}`. Answers with the budget as written. |
 | `DELETE /budgets/{id}?version=1` | `remove_budgets` | Remove a budget and its spending. |
@@ -1299,8 +1311,8 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 A caller's request history counts whole requests per page. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision for the whole list, allowed when the list was answered. Filtering decisions by `server` also finds the lists that came from that server. Filtering by `tool` finds calls, because a list does not name its tools; releases up to 1.1 also recorded each listed tool, as `mcp_list`. To load the next page of that history, pass the first decision ID of the oldest request as `before`. In `view=decisions`, each page counts individual decisions instead. Pass its `next_before` as `before`. Records leave out tool arguments and results.
 
 **Changes are safe to repeat.** Every change accepts an `Idempotency-Key` header: any text the
-client chooses (1 to 255 printable ASCII characters without spaces), the same for every attempt
-at one change. The key is claimed, and the answer stored, in the change's own transaction. A
+client chooses (1 to 255 printable ASCII characters without spaces, and not the secret of an API
+key), the same for every attempt at one change. The key is claimed, and the answer stored, in the change's own transaction. A
 repeat with the same key and the same request (method, path with query, and body) gets the first
 answer, from either instance, and changes nothing; one that arrives while the first is still
 running waits for it. The same key with a different request is refused with 422
@@ -1367,7 +1379,57 @@ budgets it lists, and each creation is recorded (`user.create`, `team.create`, o
 `organization.create`). An owner whose first request is being recorded at the same time is
 waited for; a default budget that request gave it, with the same periods as the file's, takes
 the file's limit. Each change is recorded like the same change made by hand. A file with an
-error, or with two budgets of one owner and period, is refused whole.
+error, with two budgets of one owner and period, or with a budget for a key that does not exist,
+is refused whole: create a deployment's keys before importing their budgets.
+
+### API keys
+
+An API key is an identity of its own, kept in `users` with the id `key:<name>` beside people
+([`src/admin/keys.rs`](src/admin/keys.rs), [`src/keys.rs`](src/keys.rs)). The gateway does not
+yet accept these keys on requests: it accepts the keys listed in its own configuration. A
+dashboard role or permission sets given to a key do not yet sign it in to the admin interface.
+
+```sh
+curl -X POST http://127.0.0.1:9200/api/v1/keys \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Idempotency-Key: ci-pipeline-1" \
+  -d '{"name": "ci-pipeline", "team": "blue", "budgets": [{"period": "day", "limit": "5.00"}]}'
+```
+
+| Field | Meaning | When left out |
+|---|---|---|
+| `name` | 1 to 128 ASCII letters, digits, `.`, `_` and `-`, other than `.` and `..`. It never changes and is never used again, also after the key is revoked. | Required |
+| `team`, `organization` | Whose budgets the key's requests also count toward. One not seen yet is created, with the default budgets of its kind. | None |
+| `roles` | Role names for access policies, as a token's claims give them. | None |
+| `expires_at` | When the key stops working, such as `2027-01-01T00:00:00Z`. | Never |
+| `model_access`, `tool_access` | What the key may reach. | Models yes, tools no |
+| `dashboard_role` | `admin`, `viewer`, `finance_viewer`, `team_lead` or `developer`. | None |
+| `permission_sets` | Limited admin permissions, as for [agents](#agents-and-the-mcp-interface). Not with `dashboard_role`. | None |
+| `budgets` | The key's own budgets, at most 500, each a `period` and `limit`, and for a custom period `length` and `start`. Setting them needs `manage_budgets` as well. | The default budgets of a new user |
+
+- **The secret** is `agwp_` followed by 64 hexadecimal digits (256 bits from the operating
+  system's secure generator). Only its SHA-256 digest and its last four characters (`hint`) are
+  stored, so it cannot be shown again. A request repeated with the same `Idempotency-Key` answers
+  as the first did, with `secret_note` in place of the secret; the same name without it is
+  refused with 409. Both say to replace the secret. The secret is in no log, error or change
+  record.
+- **A secret sent by mistake.** An admin request whose body holds a key's secret is refused, on
+  every operation and also as a tool call, so it is not stored.
+- **Replacing a secret** keeps the key's id, budgets and history. Every earlier secret stops at
+  `old_secret_ends_at`, or at once without it, and never later than it was already going to.
+  `replaced_secrets` lists those that still work.
+- **Stopping a key.** Block it, and unblock it later, with `POST /users/{id}/block` and
+  `/unblock` (`key%3Aci-pipeline`), giving the key's `block_version` as `version`. Revoke it to
+  stop it for good: a revoked key cannot be changed or given a secret.
+- **Admin access.** Only a full admin, a caller with the `admin` role, can create a key with a
+  `dashboard_role` or `permission_sets`, or change, block or revoke one in any way. An agent is
+  not a full admin, whatever permission sets it holds. A tool call's record keeps the tool's name
+  and its arguments with every key secret removed, so one sent by mistake is not stored.
+- **Versions.** A change states the key's `version` as read, and is refused with 409 if the key
+  has changed since.
+- **History.** Changes are recorded as `key.create`, `key.change`, `key.secret_replace` and
+  `key.revoke` with the target `user` and the key's id; a block as for any user.
+- **Budgets** of an existing key are read and changed like any user's (`owner` `user`, its id).
+  `budgets.initial` in the settings cannot name a key: a key's budget is set when it is created.
 
 ### Dashboard
 
@@ -1559,6 +1621,7 @@ and HTTP API access. The setting grants no permissions.
 | `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |
 | `approve_prices` | Approve or reject price proposals, its own included | No |
 | `block_callers` | Block and unblock users and teams | No |
+| `manage_keys` | Create and change [API keys](#api-keys) without admin access, replace their secrets and revoke them; create teams | No |
 | `read_health` | Inspect system health, including host names and job results | No |
 | `read_access` | Read the role mappings and the agents with their permission sets | No |
 | `remove_budgets` | Remove budgets and default budgets, and import budgets | No |
@@ -1762,6 +1825,9 @@ chat and KServe models of these settings behind agentgateway.
 
 ## Not built yet
 
+- **Keys created through the admin API on requests**: they are stored and managed (see [API
+  keys](#api-keys)), and are not yet accepted on model or tool requests or as a sign-in to the
+  admin interface.
 - **Linking refusals and timeouts to requests**: a model request refused at the gateway check gets
   an id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.

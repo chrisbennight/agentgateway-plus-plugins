@@ -407,6 +407,7 @@ do, with the same permissions, refusals and history.
   | Manage models | Propose models, change groups | No |
   | Approve prices | Approve or reject price proposals, its own included | No |
   | Block callers | Block and unblock users and teams | No |
+  | Manage keys | Create and change API keys without admin access, replace their secrets and revoke them; create teams ([3.11](#311-identities-and-api-keys)). Setting a new key's own budgets also needs Manage budgets | No |
   | Any other permission (approve models, set prices directly, approve MCP tool definitions, change review modes, ...) | As for people | No |
   | Never available to agents | Change role mappings or agent permissions | — |
 
@@ -414,6 +415,34 @@ do, with the same permissions, refusals and history.
   with needs no human approval; changing access stays with people, so an agent can never widen
   its own access. An agent with "set prices" edits prices directly; one without it proposes them.
 - **AGT-5** Changes are safe to repeat and state the version they read, as in API-2.
+
+### 3.11 Identities and API keys
+
+An identity is a person or an API key. The companion stores both as users, so budgets, blocks,
+spending, the audit log and the change history name them the same way.
+
+- **KEY-1** An identity's id is permanent, is never used again and does not contain its team:
+  `issuer#subject` for a person and `key:<name>` for a key. An identity is in at most one team
+  and may be in none. "Personal" is only what an identity without a team is called on screen.
+- **KEY-2** An admin creates a key with a name and, optionally, a team, an organization, roles
+  for access policies and an expiry, and says what it may reach: models (yes unless turned off)
+  and tools (no unless turned on). A team can be created before anyone uses it.
+- **KEY-3** A key's secret starts with `agwp_` and holds 256 random bits from the operating
+  system. It is shown once, when the key is created or its secret replaced. Only its SHA-256
+  digest and its last four characters are stored.
+- **KEY-4** A key's secret can be replaced while the key keeps its id, budgets and history; the
+  old secret stops at once or at a chosen time. A key can move to another team or to none, be
+  blocked, and be revoked for good.
+- **KEY-5** A key's budgets can be set in the request that creates it, by someone who may also
+  manage budgets. Without any, it gets the default budgets of a new user.
+- **KEY-6** A key can hold a dashboard role or limited admin permissions. Only a full admin can
+  create or change such a key.
+- **KEY-7** Every change to a key or team is recorded with who made it. No secret appears in the
+  history, in logs, in errors or in what is kept to answer a repeated request.
+
+The gateway does not yet accept the keys managed here on model or tool requests: it accepts the
+keys listed in its own configuration. A dashboard role or admin permissions given to a key do not
+yet sign it in to the admin interface.
 
 ## 4. The dashboard
 
