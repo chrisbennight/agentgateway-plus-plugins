@@ -172,7 +172,7 @@ All MCP routes that callers use keep these settings, which the companion's check
 - No `mcpAuthorization`. Every route has a sign-in: `mcpAuthentication`, or a strict `apiKey` on the routes for keys. Those also remove the `authorization` header, so a token sent beside a key never reaches a server.
 - The `directResponse` entries stay complete and in order: they answer every method the companion does not check, so that it never reaches a server.
 - The check relay keeps `bindAddress: 127.0.0.1`, carries only the `check-relay` route, which sends to the companion service and nothing else, has no sign-in, checks, or other policies, and retries only failed connections (`codes: []`). The companion `service` lists only companion instances.
-- Each guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt`, `apiKey: apiKey` and the `tokenType` expression, and sets a `requestTimeout`. Together they send `initialize: request`, `server/discover: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`.
+- Each guardrail processor leaves `failureMode` out or sets `failClosed`, sends metadata `claims: jwt`, `apiKey: apiKey` and the `tokenType` expression, and sets a `requestTimeout`. Together they send `initialize: request`, `tools/list: full` (without `full`, Cedar does not filter the returned list) and `tools/call: request`.
 - Every MCP backend has `prefixMode: always`, and the processors send `namesPrefixed: 'true'`. See [Tool names](#tool-names).
 - `maxBufferSize` is at least 1 MiB below the companion's `mcp.max_message_bytes`. See [Limits for MCP](../../crates/companion/README.md#limits-for-mcp).
 - `mcpAuthentication.audiences` holds the public MCP URL, which equals the companion's `sign_in.mcp_resource` and ends in `/mcp`, and any other audience you list in `mcp_audiences` for the issuer. If you set `resourceMetadata.authorizationServers`, name only the issuer.
@@ -183,22 +183,33 @@ Omit `config.session.key` or set it to `disabled` on the dedicated listener.
 
 ### Which clients and servers work
 
-Point clients at the one address, `/mcp`. A client chooses the protocol version by itself, so nobody needs to set one.
+Point clients at the one address, `/mcp`. A client chooses the protocol version by itself, so nobody needs to set one. What it sees depends on each server:
 
-| Your MCP servers | Client that uses 2026-07-28 and can fall back | Client that uses 2025-11-25, 2025-06-18 or 2025-03-26 |
+| The server supports | Client that uses 2026-07-28 | Client that uses 2025-11-25, 2025-06-18 or 2025-03-26 |
 | --- | --- | --- |
-| All support 2026-07-28 and an older version | Works, on 2026-07-28 | Works |
-| All support only older versions | Works, after falling back to an older version | Works |
-| Some support both, some only older versions | Works, after falling back to an older version | Works |
-| All support only 2026-07-28 | Works, on 2026-07-28 | Does not work: they have no version in common |
-| Some support both, some only 2026-07-28 | Works, on 2026-07-28 | Sees only the servers with older versions |
-| Some support only 2026-07-28, some only older versions | Sees only the servers with older versions | Sees only the servers with older versions |
+| 2026-07-28 and older versions | Sees its tools | Sees its tools |
+| Only 2026-07-28 | Sees its tools | Does not see its tools |
+| Only older versions | **Does not see its tools** | Sees its tools |
 
-Among the older versions, the client uses the oldest that any of the servers answers with. A server that knows only 2025-06-18, for example, sets that version for the whole address. A server that refuses requests of that version, because it knows only a newer one, is then left out. Give it a path of its own, set up like the one for [servers that support only 2026-07-28](#servers-that-support-only-2026-07-28) but with another address than `/mcp/current`.
+**Upgrade servers that support only older versions.** Clients of 2026-07-28 do not see their tools, and nothing tells the person using them. This is also true for clients that could fall back to an older version, because the gateway tells every client that 2026-07-28 works. The other servers are not affected. When no server supports a client's version, a client of 2026-07-28 connects and its tool list fails, and an older client cannot connect. agentgateway does not translate between versions.
+
+**Check your servers before you upgrade an existing deployment to this file.** With the file of v1.2.0, one server that supported only older versions made clients of 2026-07-28 fall back for every server, or fail to connect if they could not. Now these clients stay on 2026-07-28 and lose that server's tools. Ask each server which versions it supports, at its own address and with its credential if it needs one:
+
+```sh
+curl -si https://tickets.example.test/mcp \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: server/discover' \
+  -d '{"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "check", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {}}}}'
+```
+
+A server that supports 2026-07-28 names it under `supportedVersions`. For any other answer, first make sure that the server is running and accepts the credential: 401 and 403 mean that it refused it, and a proxy may answer 404 for a stopped app. If it runs and accepts the credential, upgrade it. If you added the path `/mcp/current` that v1.2.0 described, move its servers to `targets` of `/mcp`, remove its routes and point its clients at `/mcp`.
+
+Older clients use the oldest version that any of the servers answers with. A server that knows only 2025-06-18, for example, sets that version for all of them. A server that refuses requests of that version, because it knows only a newer one, is then left out for older clients until you upgrade the other server.
 
 A server that treats an empty `_meta` object as a sign of 2026-07-28, as the protocol's own reference server does, refuses older clients, because agentgateway adds one to every request. Servers built with the official Python and TypeScript libraries do not.
-
-Where a client sees only some servers, nothing tells the person using it that others are missing. To serve everyone, give [the servers that support only 2026-07-28 a path of their own](#servers-that-support-only-2026-07-28). agentgateway does not translate between versions. A client set to use *only* 2026-07-28, with falling back turned off, works only where the table says "on 2026-07-28". While a server answers 404, it cannot connect there either, unless [the gateway answers discovery itself](#a-server-that-answers-404).
 
 Servers built with the current official Python and TypeScript libraries support both. Servers that hand out session IDs work: agentgateway opens a session with the server for each request and never passes the ID to the client. A server that keeps something in a session between requests, such as a login or an open document, does not keep it here. The older HTTP+SSE transport is not supported.
 
@@ -230,46 +241,32 @@ The other servers keep working, and the failed one is back on the first request 
 | Is stopped, refuses the gateway's credential, or answers with an error, a web page or anything that is not MCP | Lists the other servers' tools at once | Fails at once with an error that names the server |
 | Cannot be given a token by the identity provider | The same | The same |
 | Closes the connection partway through an answer | The same | Fails at once. If the server had begun an event stream, the error is "upstream stream failed", without the server's name. The [gateway's log](../../docs/operating.md#mcp-servers-that-fail) has it |
-| Accepts requests and never answers | Lists the other servers' tools. Connecting and listing take about 16 seconds, or 32 for clients of older versions | Waits until the client gives up, or 10 minutes |
+| Accepts requests and never answers | Lists the other servers' tools after about 8 seconds. For clients of older versions, connecting and listing take about 32 | Waits until the client gives up, or 10 minutes |
 | Lists more than 16 MiB of tools (`maxBufferSize`) | Lists the other servers' tools at once. The gateway's log names the server and says `body exceeded buffer limit` | Works |
 | Lists a tool that breaks the protocol, for example without an `inputSchema` | **Fails for everyone on a route with that server,** with the error "upstream stream failed" ([known problem](https://github.com/chrisbennight/agentgateway-plus-plugins/issues/232)), unless it has [routes of its own](#routes-of-its-own-for-a-server-that-causes-trouble) | Works |
 | Starts an answer and then sends nothing | **Fails for everyone on a route with that server,** after 20 seconds, unless it has [routes of its own](#routes-of-its-own-for-a-server-that-causes-trouble) | Waits until the client gives up |
 
-- **An old server can need a new connection to come back.** If it knows only an older version than the client agreed on while the server was down, the client sees its tools again after it reconnects.
+- **An old server can need a new connection to come back.** If it knows only an older version than a client from 2025 agreed on while the server was down, that client sees its tools again after it reconnects.
 - **To find a server with a tool that breaks the protocol,** ask each server for its tool list directly, or take servers out of `targets` one at a time. agentgateway 1.8.1 does not name the server: its log says only that an upstream returned a result incompatible with `tools/list`. Everyone else's lists work again as soon as that server is out, or has [routes of its own](#routes-of-its-own-for-a-server-that-causes-trouble). Unusual definitions that keep to the protocol cost nobody the other tools.
 - **Only the answer in progress is lost.** When a server fails partway through one call, or goes silent in it, tool lists and all other calls go on.
 - **A server whose machine or network disappears** closes no connection. While it does not answer at all, it is like one that never answers. If it happens partway through its answer to a list, expect that list to fail after 20 seconds, like the silent one. This case was not tested.
 - **A shorter list looks like a complete one.** Callers are not told that a server is missing. Administrators see it in the [metrics and alerts](../../docs/operating.md#mcp-servers-that-fail).
 - **An error names the server** as a failed tool result, so an assistant can say what is wrong and go on with other tools. It says that an administrator needs to check the credential when the server answered 401 or 403. A server that reports a wrong argument with status 400 or 422 gets its own message through to clients of 2026-07-28. Clients of older versions see the server name and the status instead, with a hint that the arguments may be wrong. So does every client when the status is 404, which often comes from a proxy or web framework in place of the server.
-- **When no server answers, connecting fails** with an error, not with a request to sign in. Where [the gateway answers discovery itself](#a-server-that-answers-404), connecting works and the tool list fails with the error.
-- **A server that answers 404 to everything** looks like one that does not know 2026-07-28. That can [stop clients from connecting](#a-server-that-answers-404).
+- **When no server answers, the tool list fails** with an error, not with a request to sign in. Clients of older versions get the error when they connect.
 - **A caller who may not use a failed server** is refused as usual when calling its tools. The exception is a client of an older version that calls a tool there by name: it learns that the server is failing, because agentgateway greets the server before the check. It already sent the server's name, as part of the tool's name.
 - **Nothing gets past the checks.** While the companion, the policy service or the database with the audit log cannot answer, every list and call is refused, whatever the servers do. The setting that leaves out a server is the backend's `failureMode`. The one that refuses is the processor's.
 
 Three limits in `mcp.yaml` decide the waiting times. The routes for API keys take them by reference, so there is one place to change each. Each has a comment on what a higher or lower value costs:
 
-- `requestTimeout: 8s` on `tools` is how long each server has to begin its answer. When a server never answers, connecting takes that long, and a list takes the same again, or three times as long (24 seconds) for clients of older versions. The companion's check of the list comes on top. It is short unless the database is slow: a list of 3,000 tools in 6 MB took about a second or less on a CI machine, with that check and with every definition new. The gateway stops the check after 10 seconds. Common clients give up after 30 seconds, so with an older client and a server that hangs, 6 seconds are left for the checks. Some have shorter limits of their own: `claude mcp list` allows 5 seconds for tools, so it reports a failed fetch while a server hangs, although a session gets the tools. Set 4 seconds if all your servers answer quickly.
+- `requestTimeout: 8s` on `tools` is how long each server has to begin its answer. When a server never answers, a list takes that long. For clients of older versions, connecting takes that long and a list three times as long (24 seconds). The companion's check of the list comes on top. It is short unless the database is slow: a list of 3,000 tools in 6 MB took about a second or less on a CI machine, with that check and with every definition new. The gateway stops the check after 10 seconds. Common clients give up after 30 seconds, so with an older client and a server that hangs, 6 seconds are left for the checks. Some have shorter limits of their own: `claude mcp list` allows 5 seconds for tools, so it reports a failed fetch while a server hangs, although a session gets the tools. Set 4 seconds if all your servers answer quickly.
 - `responseIdleTimeout: 20s` on `tools` is how long a server that began its answer may be silent.
 - `requestTimeout: 600s` on `tool-calls` is how long a tool may run before it begins its answer. After that, only the client's own limit applies. The gateway cannot tell a tool that is still working from one that hangs.
 
 A `requestTimeout` under one target's `policies.http` replaces the first and the third for that server, because the routes share their targets.
 
-### A server that answers 404
+### The gateway answers discovery itself
 
-A reverse proxy often answers 404 for an app that is stopped. When one server answers `server/discover`, the first request of a 2026-07-28 client, with 400, 404 or 405, agentgateway tells the client that the whole path does not know that version. It does not say which server it was, and has no setting to change this. Until that server recovers:
-
-- Clients that can fall back use an older version, and lose the servers that support only 2026-07-28.
-- Clients that use only 2026-07-28 cannot connect. Those that are connected already keep the other servers.
-
-To prevent this, the gateway can answer `server/discover` itself. It always does on `/mcp/current`, the path for [servers that support only 2026-07-28](#servers-that-support-only-2026-07-28). For `/mcp`, add the path to the list in the `directResponse` entry of `mcp.yaml`:
-
-```yaml
-          request.path in ['/mcp', '/mcp/current']
-```
-
-Do this if every server on `/mcp` supports 2026-07-28. Take it out again as soon as one supports only older versions, because clients of 2026-07-28 would no longer fall back, and would not see that server's tools. With such a server on `/mcp`, clients use an older version all the time, so a server that answers 404 takes nothing more from them. That is why `/mcp` is not in the list from the start.
-
-Where the gateway answers itself:
+The first request of a 2026-07-28 client is `server/discover`. If the servers answered it, one that supports only older versions would make agentgateway tell the client that none knows 2026-07-28. So would a reverse proxy that answers 404 for a stopped app. The gateway therefore answers it, in a `directResponse` entry of `mcp.yaml`, and such a server costs these clients only its own tools.
 
 - **Sign-in is needed as before.** The answer is the same for every caller. It names version 2026-07-28 and says that there are tools.
 - **The companion is not asked, and writes no audit record for `server/discover`.** A blocked caller can connect, but learns nothing about servers or tools. Each list and call is checked as before, so theirs are refused and recorded.
@@ -278,7 +275,7 @@ Where the gateway answers itself:
 
 ### A server that goes silent
 
-agentgateway has no limit for one server's silence, only for the whole list. A server that starts an answer and then sends nothing therefore takes everyone's tool list with it until it recovers or is removed. If it does this in its answer to the handshake (`initialize` or `server/discover`), nobody can connect on that route: each attempt fails after 20 seconds, like the list. This is less likely, because the official libraries answer the handshake without waiting for the server's own code. Servers built with version 1 of the official Python and TypeScript libraries start every answer before the work is done, so they fail this way when a list hangs. Servers built with version 2 do so at most for clients of older versions.
+agentgateway has no limit for one server's silence, only for the whole list. A server that starts an answer and then sends nothing therefore takes everyone's tool list with it until it recovers or is removed. If it does this in its answer to the handshake (`initialize`), clients of older versions cannot connect: each attempt fails after 20 seconds, like the list. This is less likely, because the official libraries answer the handshake without waiting for the server's own code. Servers built with version 1 of the official Python and TypeScript libraries start every answer before the work is done, so they fail this way when a list hangs. Servers built with version 2 do so at most for clients of older versions.
 
 [Operating the MCP gateway](../../docs/operating.md#mcp-servers-that-fail) describes how to find the server. If it keeps happening, give the server routes of its own, as below.
 
@@ -324,89 +321,6 @@ and this at the end of `routes`:
 ```
 
 Then change the address of the `docs` target to `http://127.0.0.1:3001/docs`. The target keeps its name and its `backendAuth`. For a server with HTTPS, move `backendTLS` from the `docs` target under `servers` to the one under `docs-server`, as `policies: {backendTLS: ...}`, so that the credential leaves agentgateway only over TLS. Keep `bindAddress`: this listener has no sign-in and no checks. Every request still passes both on its way there, once, on the routes that callers use. Leave `prefixMode` out of `docs-server`, so that tools keep their names, and with them your policies and reviews. Do not share the network of agentgateway's container with other programs.
-
-### Servers that support only 2026-07-28
-
-When you also run servers that support only older versions, add this at the end of `mcp.yaml`, with your own server under `targets`. Clients reach these servers at `https://mcp.example.test/mcp/current`.
-
-```yaml
-- name: current-tools
-  matches:
-  - path: {exact: /mcp/current}
-  - path: {exact: /.well-known/oauth-protected-resource/mcp/current}
-  policies:
-    mcpAuthentication: *sign-in
-    authorization: *transport
-    directResponse: *gateway-answers
-    transformations: *list-answers
-    mcpGuardrails: *checks
-    timeout: *list-silence
-  backends:
-  - policies: *list-limit
-    mcp: &current-servers
-      statefulMode: stateless
-      prefixMode: always
-      failureMode: failOpen
-      targets:
-      - name: notes
-        mcp: {host: https://notes.example.test/mcp}
-        policies:
-          backendTLS: {root: /etc/agentgateway/notes.crt}
-          backendAuth: {key: {file: /etc/agentgateway/notes.key}}
-- name: current-tool-calls
-  matches:
-  - path: {exact: /mcp/current}
-    headers: [{name: x-agw-plus-mcp-method, value: {exact: tools/call}}]
-  policies:
-    mcpAuthentication: *sign-in
-    authorization: *transport
-    directResponse: *gateway-answers
-    transformations: *failed-server
-    mcpGuardrails: *checks
-  backends:
-  - policies: *call-limit
-    mcp: *current-servers
-```
-
-API keys do not work on this path until you add routes for them too:
-
-```yaml
-- name: current-tools-api-key
-  matches:
-  - path: {exact: /mcp/current}
-    headers: [{name: x-api-key, value: {regex: ".*"}}]
-  policies:
-    apiKey: *keys
-    requestHeaderModifier: *no-token
-    authorization: *transport
-    directResponse: *gateway-answers
-    transformations: *list-answers
-    mcpGuardrails: *checks
-    timeout: *list-silence
-  backends:
-  - policies: *list-limit
-    mcp: *current-servers
-- name: current-tool-calls-api-key
-  matches:
-  - path: {exact: /mcp/current}
-    headers:
-    - {name: x-api-key, value: {regex: ".*"}}
-    - {name: x-agw-plus-mcp-method, value: {exact: tools/call}}
-  policies:
-    apiKey: *keys
-    requestHeaderModifier: *no-token
-    authorization: *transport
-    directResponse: *gateway-answers
-    transformations: *failed-server
-    mcpGuardrails: *checks
-  backends:
-  - policies: *call-limit
-    mcp: *current-servers
-```
-
-They offer keys the same servers. If one of them uses token exchange, give these two routes a list without it.
-
-As with any new server, permit it in the [Cedar policies](../cedar/README.md). Its tools need no declaration. The companion's configuration does not change. These routes use the same sign-in, companion and `mcp_resource`, because the address is below `/mcp` and the official client libraries accept a token for the parent address. Forward both new paths through your HTTPS proxy. Give the server a name that no other target uses, since its tools are reviewed and permitted under that name. Clients that use only older versions cannot use this address.
 
 `companion::mcp` in the [behaviour tests](../../crates/behaviour-tests/README.md) runs this file against a local test issuer and two local servers. It covers each version and combination above, the official TypeScript client and server libraries, the exchange and stored key, Cedar decisions, each way a server can fail in the table above, a stopped companion, policy service, database and audit log, and the admin history.
 

@@ -915,7 +915,7 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
         json!([STATELESS_VERSION])
     );
     let dave_first = slice.docs.requests().len();
-    assert_eq!(dave_first, 1);
+    assert_eq!(dave_first, 0, "the gateway answers discovery itself");
     let mut anonymous = McpClient::stateless(&slice.gateway, None);
     for answer in [
         anonymous.request("server/discover", json!({})).await,
@@ -1183,13 +1183,6 @@ async fn cedar_decides_every_mcp_tool_call_through_the_companion() {
             &dave_user,
             &alice_user
         ]
-    );
-    assert!(
-        records
-            .iter()
-            .any(|row| row.action.as_deref() == Some("server/discover")
-                && row.allowed
-                && row.user.as_deref() == Some(&dave_user))
     );
     let lists: Vec<&AuditRow> = records
         .iter()
