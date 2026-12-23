@@ -185,8 +185,7 @@ To confirm an edit is in use, send a request and check agentgateway's access log
 The companion's own price catalog starts empty. On a new deployment, once the provider routes
 are added, import agentgateway's built-in price list (and the deployment's own `modelCatalog`
 entries) as proposals for review with `POST /api/v1/price-proposal-imports`, and approve them
-(see [Price proposals](../crates/companion/README.md#price-proposals)); nobody approves a price
-they proposed themselves.
+(see [Price proposals](../crates/companion/README.md#price-proposals)).
 Routes served through OpenRouter can instead take their prices from OpenRouter's model listing
 automatically, by naming it in the companion's settings (`[price_sources.openrouter]`, see
 [Trusted price sources](../crates/companion/README.md#trusted-price-sources)); watch

@@ -92,7 +92,7 @@ pub enum Permission {
     RemoveModels,
     /// Approve models so they are served, and disable them.
     ApproveModels,
-    /// Approve or reject others' price proposals (nobody decides their own).
+    /// Approve or reject price proposals.
     ApprovePrices,
     /// Block and unblock users and teams.
     BlockCallers,

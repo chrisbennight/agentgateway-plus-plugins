@@ -4386,7 +4386,7 @@
         }
       },
       "post": {
-        "summary": "Propose a provider route's price, with its source and evidence. It is not in effect until someone else approves it",
+        "summary": "Propose a provider route's price, with its source and evidence. It is not in effect until it is approved",
         "operationId": "propose_price",
         "x-permission": "propose_prices",
         "security": [
@@ -4513,7 +4513,7 @@
         }
       ],
       "post": {
-        "summary": "Approve another's price proposal, if it is still pending at the version read: its price is saved as a version, at the time given, the proposal's time, or two seconds from now, and is listed as scheduled until then. Nobody approves their own proposal (403, type `own_proposal`)",
+        "summary": "Approve a price proposal, if it is still pending at the version read: its price is saved as a version, at the time given, the proposal's time, or two seconds from now, and is listed as scheduled until then",
         "operationId": "approve_price_proposal",
         "x-permission": "approve_prices",
         "security": [
@@ -4587,7 +4587,7 @@
         }
       ],
       "post": {
-        "summary": "Reject another's price proposal, if it is still pending at the version read. Nobody rejects their own proposal (403, type `own_proposal`)",
+        "summary": "Reject a price proposal, if it is still pending at the version read",
         "operationId": "reject_price_proposal",
         "x-permission": "approve_prices",
         "security": [
@@ -4650,7 +4650,7 @@
     },
     "/api/v1/price-proposal-approvals": {
       "post": {
-        "summary": "Approve several price proposals at once, all or none, in id order. Nobody approves their own proposal (403, type `own_proposal`); two proposals of one route cannot both be approved, since approving one supersedes the other (409)",
+        "summary": "Approve several price proposals at once, all or none, in id order; two proposals of one route cannot both be approved, since approving one supersedes the other (409)",
         "operationId": "approve_price_proposals",
         "x-permission": "approve_prices",
         "security": [
@@ -4860,7 +4860,7 @@
     },
     "/api/v1/price-proposal-imports": {
       "post": {
-        "summary": "Import agentgateway's price lists as proposals: for each provider route with no price and no pending proposal, the entries for its upstream provider and upstream model in the pinned agentgateway release's built-in list and in the deployment's own entries, if given, the deployment's laid over the built-in one as agentgateway does: base rates field by field, and tiers by service tier, the deployment's tiers for a service tier replacing the built-in ones for it. Proposals from the built-in list alone are proposed by the list, so anyone else with `approve_prices` may approve them; those with any rate from the deployment's entries are proposed by the caller",
+        "summary": "Import agentgateway's price lists as proposals: for each provider route with no price and no pending proposal, the entries for its upstream provider and upstream model in the pinned agentgateway release's built-in list and in the deployment's own entries, if given, the deployment's laid over the built-in one as agentgateway does: base rates field by field, and tiers by service tier, the deployment's tiers for a service tier replacing the built-in ones for it. Proposals from the built-in list alone are proposed by the list; those with any rate from the deployment's entries are proposed by the caller",
         "operationId": "import_price_proposals",
         "x-permission": "propose_prices",
         "security": [
@@ -7997,7 +7997,7 @@
       },
       "PriceProposal": {
         "type": "object",
-        "description": "A complete price proposed for a provider route, waiting for, or given, a decision by someone other than its proposer. A proposal is never in effect; approving it saves it as a price version.",
+        "description": "A complete price proposed for a provider route, waiting for, or given, a decision. A proposal is never in effect; approving it saves it as a price version.",
         "required": [
           "id",
           "route_id",
@@ -8100,7 +8100,7 @@
               "string",
               "null"
             ],
-            "description": "Who approved or rejected it; never its proposer."
+            "description": "Who approved or rejected it."
           },
           "decided_by_kind": {
             "enum": [
@@ -8276,7 +8276,7 @@
               "string",
               "null"
             ],
-            "description": "Who approved or rejected it; never its proposer."
+            "description": "Who approved or rejected it."
           },
           "decided_by_kind": {
             "enum": [
@@ -9400,7 +9400,7 @@
         }
       },
       "Forbidden": {
-        "description": "The role, or the agent's permission sets, do not hold the permission this needs (an action reserved for people is refused to every agent), or (type `csrf`) a change made with a browser session lacks the session's CSRF token or comes from another address, or (type `own_proposal`) the caller proposed the price proposal they are deciding.",
+        "description": "The role, or the agent's permission sets, do not hold the permission this needs (an action reserved for people is refused to every agent), or (type `csrf`) a change made with a browser session lacks the session's CSRF token or comes from another address.",
         "content": {
           "application/json": {
             "schema": {

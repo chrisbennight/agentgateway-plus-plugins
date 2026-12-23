@@ -331,7 +331,7 @@ window.SAMPLE = (() => {
     { key: 'propose', label: 'Propose prices', tools: 'Submit price proposals with evidence', default: true },
     { key: 'budgets', label: 'Manage budgets', tools: 'Create and change budgets and defaults', default: false },
     { key: 'models', label: 'Manage models', tools: 'Propose models, change groups', default: false },
-    { key: 'approve', label: 'Approve prices', tools: 'Approve or reject others\' price proposals', default: false },
+    { key: 'approve', label: 'Approve prices', tools: 'Approve or reject price proposals, its own included', default: false },
     { key: 'block', label: 'Block callers', tools: 'Block and unblock users and teams', default: false },
   ];
 

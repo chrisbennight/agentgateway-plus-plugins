@@ -313,8 +313,7 @@ proposal number and route, who proposed it (with a person or agent icon) through
 and "Pending approval". Left: the rate-by-rate table, Now, Proposed and Change ("Down 20%", "New
 rate"), with "No rate" when a rate is new. Right: source, address, time read, fingerprint, and the
 evidence as plain text. Footer: one sentence saying what approval does, then Reject, "Approve for
-a later time" and "Approve now" (or "Approve as scheduled"). On your own proposal the buttons are
-disabled and the footer says "You proposed this, so someone else must approve it."
+a later time" and "Approve now" (or "Approve as scheduled").
 
 **Scheduled-change timeline** (route page, request trail). A vertical line with one dot per
 version, newest first. The version in effect has a filled indigo dot and "In effect"; a scheduled

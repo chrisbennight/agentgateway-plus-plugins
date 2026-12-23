@@ -123,7 +123,7 @@
       field('url','Pricing page URL (optional)','','type="url"') +
       field('read_at','Page read at UTC (required with URL)','','type="datetime-local"');
     const modal = dialog((propose ? 'Propose price for ' : 'Set price for ') + route(r),
-      (propose ? '<p>Another reviewer must approve the complete set of rates.</p>' + evidence :
+      (propose ? '<p>The complete set of rates takes effect only once approved.</p>' + evidence :
         '<p>Save a complete set of rates. Leave the start blank to apply it in a few seconds. Existing future changes still apply as scheduled.</p>') +
       original.map((rate,i) => editor(i,rate)).join('') + (extra ? editor(index++,{kind:missing}) : '') +
       button('add','Add rate') + schedule, propose ? 'Submit proposal' : 'Save price', async data => {
@@ -227,7 +227,7 @@
 
 
   function canDecide(me,p) {
-    return admin(me) && me.admin !== p.proposed_by && p.status === 'pending';
+    return admin(me) && p.status === 'pending';
   }
 
   async function review(id,me) {
@@ -239,8 +239,7 @@
       actions, '<a href="#/proposals">Price proposals</a>') +
       `<section class="panel catalog-evidence"><h2>Source and evidence</h2>${source(p.source)}
       <p>${esc(p.evidence || 'No additional evidence.')}</p>
-      <p>Proposed start: ${p.effective_at ? time(p.effective_at) : 'After approval'}</p>
-      ${p.proposed_by === me.admin ? '<p>Another administrator must decide your proposal.</p>' : ''}</section>` +
+      <p>Proposed start: ${p.effective_at ? time(p.effective_at) : 'After approval'}</p></section>` +
       table('Rate changes', ['Usage','Unit','Current','Proposed','Change'],p.differences.map(d => [
         stack(words(d.kind),condition(d)),unit(kinds.find(k => k.name === d.kind)),
         amount(d.current),amount(d.proposed),words(d.change)

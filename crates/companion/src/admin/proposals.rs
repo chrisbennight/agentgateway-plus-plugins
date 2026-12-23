@@ -1,5 +1,5 @@
-//! Price proposals through the admin API: a price for a provider route that someone proposes and
-//! someone else approves or rejects.
+//! Price proposals through the admin API: a price for a provider route that is proposed and then
+//! approved or rejected.
 //!
 //! - **Proposing** (`propose_prices`): a person or an agent submits a complete price for a route,
 //!   with its source and evidence, compared with the route's latest version. A proposal is never
@@ -7,17 +7,15 @@
 //! - **Deciding** (`approve_prices`): approving saves the proposal as a price version, in the
 //!   same transaction, effective at the time the approver or the proposal gives, or two seconds
 //!   from now; the version records who proposed it, who approved it and the proposal. Several
-//!   proposals can be approved at once, all or none. Nobody approves or rejects their own
-//!   proposal: the service refuses it, and a check in the database too. Any new version of a
-//!   route marks its other pending proposals superseded, since they were compared with an older
-//!   price.
+//!   proposals can be approved at once, all or none. Whoever proposed a price may decide it. Any
+//!   new version of a route marks its other pending proposals superseded, since they were
+//!   compared with an older price.
 //! - **Importing**: agentgateway's built-in price list of the pinned release (kept compressed in
 //!   `catalog/agentgateway-model-catalog.json.gz`, its checksum pinned in `deploy/`) and the
 //!   deployment's own `modelCatalog` entries become proposals for the routes that have no price
 //!   and no pending proposal, matched by the route's upstream provider and upstream model. The
 //!   deployment's entries come first. Proposals from the built-in list are proposed by the list
-//!   itself, so whoever imports them may approve them; those from the deployment's entries are
-//!   proposed by whoever sent them.
+//!   itself; those from the deployment's entries are proposed by whoever sent them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
@@ -293,8 +291,7 @@ struct StoredRate {
     rate: String,
 }
 
-/// Decides proposal `id`, if it is still at `version` and pending, and was not proposed by
-/// `actor`. Returns the proposal as decided and, when approved, the version it saved.
+/// Decides proposal `id`, if it is still at `version` and pending. Returns the proposal as decided and, when approved, the version it saved.
 async fn decide(
     transaction: &Transaction<'_>,
     actor: &Actor,
@@ -342,13 +339,6 @@ async fn decide(
         ));
     }
     let proposed_by: String = row.try_get(9)?;
-    if proposed_by == actor.id {
-        return Err(StoreError::Refused(
-            "own_proposal",
-            "Nobody approves or rejects their own price proposal: another platform admin, or \
-             an agent with the approve_prices permission, must decide it.",
-        ));
-    }
     let (action, version_json) = match decision {
         Decision::Approve(effective_at) => {
             let stored: Vec<StoredRate> = serde_json::from_value(before["rates"].clone())
