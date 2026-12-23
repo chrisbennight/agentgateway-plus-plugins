@@ -155,7 +155,7 @@ Keep `mcpAuthentication` in `strict` mode (or leave the mode out): MCP clients r
 
 For MCP sign-in, fetch public signing keys over HTTPS without credentials in the URL or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Keep `client_secret`, `client_assertion` and `actor_token` out of `additionalParams`: other local users can read the configuration file. This exchange profile uses no separate actor token.
 
-Upgrade the companion before you use this file: version 1.0.0 refuses `initialize`, so clients of older versions could not connect, and it does not know `namesPrefixed`, so callers would miss tools on a route with one server.
+Upgrade the companion before you use this file: releases up to 1.1.0 refuse `initialize`, so clients of older versions could not connect, and they do not know `namesPrefixed`, so callers would miss tools on a route with one server.
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 

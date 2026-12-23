@@ -8,10 +8,10 @@ You need Git, Docker with Docker Compose, and Python 3.10 or later for the first
 
 ## 1. Start it
 
-Releases up to v1.1.0 do not contain this demo, so get the current state of the project:
+Get v1.2.0, the first release that contains this demo:
 
 ```sh
-git clone https://github.com/chrisbennight/agentgateway-plus-plugins.git
+git clone --branch v1.2.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
 cd agentgateway-plus-plugins
 ```
 
@@ -26,7 +26,7 @@ docker compose --profile mcp up --wait
 
 The command returns when everything is ready. **The first start is slow:** it took six and a half minutes on a GitHub test machine with four processor cores. Five of those minutes went into compiling this project's own services. Later starts reuse what was built.
 
-If you have checked out a release that contains this demo, its published images save the compiling. Copy the two image names with their digests from that release's own page under [Releases](https://github.com/chrisbennight/agentgateway-plus-plugins/releases):
+The release's published images save the compiling. Copy the two image names with their digests from the [v1.2.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v1.2.0):
 
 ```sh
 export AGW_PLUS_COMPANION_IMAGE=<companion image>@<digest>
