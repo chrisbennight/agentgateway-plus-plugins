@@ -9,7 +9,7 @@ name: Publish
 # provenance and SBOM attestations, and tagged.
 #
 # Runs have no concurrency group, because GitHub cancels a waiting run when a newer one joins its
-# group. A manual run retries a publication that failed.
+# group. A manual run on main publishes the newest commit, unless its images already have their tags.
 on:
   push:
     branches: [main]
@@ -27,9 +27,47 @@ on:
 permissions: {}
 
 jobs:
+  # A commit is published once. The tags are assigned last, so images that have them are complete.
+  find:
+    name: Look for published images
+    if: github.repository == 'chrisbennight/agentgateway-plus-plugins' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: read
+    outputs:
+      published: ${{ steps.images.outputs.published }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Look for the commit tags
+        id: images
+        run: |
+          found=0
+          for service in companion cedar-pdp; do
+            tag="ghcr.io/chrisbennight/agentgateway-plus-plugins/${service}:sha-${GITHUB_SHA}"
+            if docker buildx imagetools inspect "$tag" 2> inspect.err; then
+              found=$((found + 1))
+            elif [ "$(cat inspect.err)" != "ERROR: ${tag}: not found" ]; then
+              cat inspect.err >&2
+              exit 1
+            fi
+          done
+          if [ "$found" -eq 1 ]; then
+            echo "only one image has its tag; re-run the failed jobs of the run that set it" >&2
+            exit 1
+          fi
+          if [ "$found" -eq 2 ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+
   prepare:
     name: Verify agentgateway's signature
-    if: github.repository == 'chrisbennight/agentgateway-plus-plugins' && github.ref == 'refs/heads/main'
+    needs: find
+    if: needs.find.outputs.published != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -398,17 +436,9 @@ jobs:
         run: |
           deploy/verify-release-image.sh "${COMPANION}@${COMPANION_DIGEST}" "$GITHUB_SHA"
           deploy/verify-release-image.sh "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}" "$GITHUB_SHA"
-      # Setting a tag again to the same digest changes nothing, so re-running this job finishes
-      # the work if only one image was tagged.
+      # Re-running this job finishes the work if only one image was tagged.
       - name: Tag the images
-        run: |
-          for pair in "${COMPANION}@${COMPANION_DIGEST}" "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}"; do
-            tag="${pair%@*}:sha-${GITHUB_SHA}"
-            # Copy the verified index unchanged.
-            docker buildx imagetools create --prefer-index=false --tag "$tag" "$pair"
-            tagged="$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq --raw-output .digest)"
-            if [ "$tagged" != "${pair##*@}" ]; then
-              echo "${tag} points to ${tagged}, not the tested ${pair##*@}" >&2
-              exit 1
-            fi
-          done
+        run: >-
+          deploy/tag-images.sh
+          "${COMPANION}@${COMPANION_DIGEST}" "sha-${GITHUB_SHA}"
+          "${CEDAR_PDP}@${CEDAR_PDP_DIGEST}" "sha-${GITHUB_SHA}"

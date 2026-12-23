@@ -127,49 +127,51 @@ jobs:
             exit 1
           fi
       # Vulnerabilities can become known, and exceptions can expire, after the images were
-      # published. Run the scanner only if Trivy's own release workflow signed it.
-      - run: deploy/verify-trivy-image.sh
+      # published, so scan with the scanner and exceptions main has now. Run the scanner only if
+      # Trivy's own release workflow signed it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: current
+          persist-credentials: false
+      - run: current/deploy/verify-trivy-image.sh
       - name: Scan the images again
         env:
           COMPANION_DIGEST: ${{ steps.images.outputs.companion-digest }}
           CEDAR_PDP_DIGEST: ${{ steps.images.outputs.cedar-pdp-digest }}
         run: |
           failed=0
-          deploy/scan-platforms.sh "${PREFIX}/companion@${COMPANION_DIGEST}" scan/companion || failed=1
-          deploy/scan-platforms.sh "${PREFIX}/cedar-pdp@${CEDAR_PDP_DIGEST}" scan/cedar-pdp || failed=1
-          cat scan/*/blocking.md >> "$GITHUB_STEP_SUMMARY" 2> /dev/null || true
+          for service in companion cedar-pdp; do
+            case "$service" in
+              companion) digest="$COMPANION_DIGEST" ;;
+              cedar-pdp) digest="$CEDAR_PDP_DIGEST" ;;
+            esac
+            if ! current/deploy/scan-platforms.sh "${PREFIX}/${service}@${digest}" "scan/${service}"; then
+              failed=1
+            fi
+            if [ -s "scan/${service}/blocking.md" ]; then
+              {
+                echo "### Blocking findings in ${service}"
+                echo
+                cat "scan/${service}/blocking.md"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
           exit "$failed"
       # The release version, and the release version with the agentgateway version it was tested
-      # against. A registry cannot set several tags at once, so a failure here can leave some tags
-      # set; setting a tag again to the same digest changes nothing, so re-running this job
-      # finishes the work. A version never moves to another image.
+      # against. Re-running this job finishes the work if only some tags were set.
       - name: Tag the images
         env:
           COMPANION_DIGEST: ${{ steps.images.outputs.companion-digest }}
           CEDAR_PDP_DIGEST: ${{ steps.images.outputs.cedar-pdp-digest }}
           VERSION: ${{ needs.prepare.outputs.version }}
           AGENTGATEWAY_VERSION: ${{ needs.prepare.outputs.agentgateway-version }}
-        run: |
-          for pair in "${PREFIX}/companion@${COMPANION_DIGEST}" "${PREFIX}/cedar-pdp@${CEDAR_PDP_DIGEST}"; do
-            for tag in "${pair%@*}:${VERSION}" "${pair%@*}:${VERSION}-agentgateway-${AGENTGATEWAY_VERSION}"; do
-              if existing="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}' 2> inspect.err)"; then
-                if [ "$existing" != "${pair##*@}" ]; then
-                  echo "${tag} already names another image" >&2
-                  exit 1
-                fi
-              elif ! grep -qF "${tag}: not found" inspect.err; then
-                cat inspect.err >&2
-                exit 1
-              fi
-            done
-          done
-          for pair in "${PREFIX}/companion@${COMPANION_DIGEST}" "${PREFIX}/cedar-pdp@${CEDAR_PDP_DIGEST}"; do
-            # Copy the verified index unchanged.
-            docker buildx imagetools create --prefer-index=false \
-              --tag "${pair%@*}:${VERSION}" \
-              --tag "${pair%@*}:${VERSION}-agentgateway-${AGENTGATEWAY_VERSION}" \
-              "$pair"
-          done
+        run: >-
+          deploy/tag-images.sh
+          "${PREFIX}/companion@${COMPANION_DIGEST}" "${VERSION}"
+          "${PREFIX}/companion@${COMPANION_DIGEST}" "${VERSION}-agentgateway-${AGENTGATEWAY_VERSION}"
+          "${PREFIX}/cedar-pdp@${CEDAR_PDP_DIGEST}" "${VERSION}"
+          "${PREFIX}/cedar-pdp@${CEDAR_PDP_DIGEST}" "${VERSION}-agentgateway-${AGENTGATEWAY_VERSION}"
 
   release:
     name: Create the GitHub release

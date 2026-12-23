@@ -115,7 +115,8 @@ No image gets a tag until every check has passed:
    digest.
 
 If a run fails for a reason outside the code, such as a registry outage, use "Re-run failed jobs",
-which keeps the digests the build job recorded, or start the workflow by hand on `main`. Otherwise
+which keeps the digests the build job recorded. Starting the workflow by hand on `main` publishes
+the newest commit in the same way; a commit whose images already have their tags keeps them. Otherwise
 fix the cause on `main`; that merge publishes its own images.
 
 ## What the release workflow does, in order
@@ -126,9 +127,10 @@ fix the cause on `main`; that merge publishes its own images.
 2. **Finds and verifies the images** `main` published for that commit, with
    `deploy/verify-release-image.sh`, as described below. It stops if there are none, a check fails, or
    the newest "Publish" run of the commit did not succeed. It then scans both images again, because
-   a vulnerability can become known after they were published.
+   a vulnerability can become known after they were published. This scan uses the exceptions `main`
+   has at that moment.
 3. **Tags** those images with the version, without rebuilding them. It refuses to move a version to
-   another image.
+   another image, and reads every tag back afterwards.
 4. **Creates the GitHub release**, with `images.json` attached (the tag, the commit, and the
    references of both images and of agentgateway's by digest), and notes listing the image digests,
    the agentgateway image and its digest, and the fact that agentgateway publishes no SBOM
