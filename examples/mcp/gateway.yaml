@@ -105,18 +105,17 @@ routes:
       # identifier in its tokens, such as a client ID, add it here and to `mcp_audiences` of the
       # issuer in companion.toml.
       audiences: [*resource]
-    # Every request here has passed sign-in, and `matches` decides which paths get here, such as
-    # one below /mcp for a second route. agentgateway answers GET and DELETE on an MCP path with
-    # 405, because there are no sessions, and `directResponse` below answers every POST that no
-    # server should see. A refusal here is a 403, which clients take for a failed sign-in.
+    # Every request here has passed sign-in. agentgateway answers GET and DELETE on /mcp with 405,
+    # because there are no sessions, and `directResponse` below answers every POST that no server
+    # should see. A refusal here is a 403, which clients take for a failed sign-in.
     authorization: &transport
       rules:
       - allow: |-
           request.method == 'GET' ||
-          (request.method in ['DELETE', 'POST'] && (request.path == '/mcp' || request.path.startsWith('/mcp/')))
-    # What the gateway answers itself. Only `initialize`, `server/discover`, `tools/list` and
-    # `tools/call` go on to a server. The first matching entry answers, and the last two match
-    # every other method, so a method that is not listed never reaches a server.
+          (request.method in ['DELETE', 'POST'] && request.path == '/mcp')
+    # What the gateway answers itself. Only `initialize`, `tools/list` and `tools/call` go on to a
+    # server. The first matching entry answers, and the last two match every other method, so a
+    # method that is not listed never reaches a server.
     directResponse: &gateway-answers
       conditional:
       # Larger than `maxBufferSize`, so the entries below could not read it.
@@ -140,14 +139,10 @@ routes:
         status: 400
         headers: *json
         bodyExpression: "toJson({'jsonrpc': '2.0', 'id': null, 'error': {'code': -32600, 'message': 'The request needs an id'}})"
-      # The paths where every server supports 2026-07-28. The gateway answers `server/discover` for
-      # them itself. Elsewhere one server that answers it with 404, as a proxy does for a stopped
-      # app, makes agentgateway tell clients that the whole path does not know 2026-07-28. Add
-      # '/mcp' if all its servers support 2026-07-28. Leave it out as soon as one supports only
-      # older versions, or clients of 2026-07-28 no longer see that server's tools.
-      - condition: |-
-          request.method == 'POST' && json(request.body).method == 'server/discover' &&
-          request.path in ['/mcp/current']
+      # The first request of a 2026-07-28 client. If the servers answered it, one that supports only
+      # older versions, or answers 404 as a proxy does for a stopped app, would make agentgateway
+      # tell the client that no server here knows 2026-07-28.
+      - condition: request.method == 'POST' && json(request.body).method == 'server/discover'
         status: 200
         headers: *json
         bodyExpression: |-
@@ -178,14 +173,14 @@ routes:
       # the same error with status 200.
       - condition: |-
           request.method == 'POST' &&
-          !(json(request.body).method in ['initialize', 'server/discover', 'tools/list', 'tools/call']) &&
+          !(json(request.body).method in ['initialize', 'tools/list', 'tools/call']) &&
           coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28'
         status: 404
         headers: *json
         bodyExpression: &method-not-found "toJson({'jsonrpc': '2.0', 'id': json(request.body).id, 'error': {'code': -32601, 'message': 'Method not found'}})"
       - condition: |-
           request.method == 'POST' &&
-          !(json(request.body).method in ['initialize', 'server/discover', 'tools/list', 'tools/call'])
+          !(json(request.body).method in ['initialize', 'tools/list', 'tools/call'])
         status: 200
         headers: *json
         bodyExpression: *method-not-found
@@ -241,7 +236,7 @@ routes:
       - kind: remote
         host: 127.0.0.1:9001
         failureMode: failClosed
-        methods: {initialize: request, server/discover: request, tools/list: full}
+        methods: {initialize: request, tools/list: full}
         metadata: *metadata
         policies:
           http: {requestTimeout: 10s}

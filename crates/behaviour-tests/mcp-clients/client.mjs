@@ -29,9 +29,14 @@ if (kind === 'older') {
   client.setRequestHandler('elicitation/create', async () => ({ action: 'accept', content: { word: 'answered' } }));
   transport = new StreamableHTTPClientTransport(new URL(url), http);
 }
+// A call that ends in an error of the library is reported too, so the calls after it still run.
 const call = async (name, args) => {
-  const result = await client.callTool({ name, arguments: args });
-  return { text: result.content[0].text, refused: result.isError === true };
+  try {
+    const result = await client.callTool({ name, arguments: args });
+    return { text: result.content[0].text, refused: result.isError === true };
+  } catch (error) {
+    return { error: error.message };
+  }
 };
 
 await client.connect(transport);

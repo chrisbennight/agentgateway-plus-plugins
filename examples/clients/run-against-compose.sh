@@ -91,6 +91,8 @@ answer_has() {
 }
 # The client says so when a server's tool is missing from the list.
 if grep "not in your list" "${scratch}/mcp.txt" >&2; then exit 1; fi
+grep --fixed-strings "Connected with protocol 2026-07-28." "${scratch}/mcp.txt" > /dev/null \
+  || { echo "the MCP demo's client did not connect with protocol 2026-07-28" >&2; exit 1; }
 answer_has demo-memory_read_graph "likes tea"
 answer_has demo-mongodb_find "resulted in 3 documents"
 for item in desk chair shelf; do
