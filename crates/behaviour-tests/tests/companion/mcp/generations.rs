@@ -215,11 +215,11 @@ async fn an_older_server_costs_newer_clients_only_its_own_tools() {
                 connected.result()["supportedVersions"],
                 json!([STATELESS_VERSION])
             );
-            assert_eq!(
-                newer.list_tools().await.tool_names(),
-                ["tickets_close", "tickets_read"]
-            );
             for _ in 0..2 {
+                assert_eq!(
+                    newer.list_tools().await.tool_names(),
+                    ["tickets_close", "tickets_read"]
+                );
                 let read = newer.call_tool("tickets_read", json!({"id": "T-1"})).await;
                 assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
                 // The caller gets the server's own error or one that names the server.
