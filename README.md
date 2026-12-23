@@ -183,9 +183,10 @@ its one address.
 - **See only your own tools.** A list holds what the caller may use. Every call that reaches a
   server, and every call that a policy refuses, is recorded with the person or key that made it,
   without arguments or results.
-- **Learn why a call was refused.** The agent gets
-  [a reason, what to do next and a request ID](crates/companion/README.md#why-an-mcp-request-was-refused).
-  An administrator finds the refusal in the audit log by that ID.
+- **Learn why a call was refused.** The agent is told
+  [the reason and what to do next](crates/companion/README.md#why-an-mcp-request-was-refused). It
+  also gets a request ID, by which an administrator finds the refusal in the audit log, unless the
+  log could not be written.
 - **Keep working when a server fails.** It is left out, the others stay, and it is back when it
   recovers. An error names the server.
 - **Add a server** with one gateway entry and one policy. When a server's release changes a tool,

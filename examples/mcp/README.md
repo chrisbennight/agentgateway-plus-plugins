@@ -132,7 +132,7 @@ A refused agent is told why and what to do next. For example, `bob` may not use 
 unknown_tool: You have no tool with this name. List the tools again and use a name from that list. Request ID: 0123456789abcdef0123456789abcdef
 ```
 
-The answer is the same for a tool that does not exist, so `bob` does not learn that there is a database. An administrator finds out more with the request ID:
+For a tool that this server does not have, `bob` gets the same answer, so it does not tell him which tools the server has. An administrator finds out more with the request ID:
 
 ```sh
 docker compose exec postgres psql -U companion -d companion -c "
