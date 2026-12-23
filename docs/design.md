@@ -211,6 +211,91 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
    successful call, which is how KServe inference is charged) come from the companion's own
    gateway check (tested end to end).
 
+## Passing an API key's identity through the gateway
+
+Today the gateway checks API keys itself (step 1 above). This section is the tested way to let the
+companion service check them instead. The example configuration and the companion service do not
+use it yet. It was tested against the pinned agentgateway image with a fake check service.
+
+The gateway verifies access tokens as before and passes an API key to the first check unverified.
+The first check finds the caller and returns the identity as metadata. agentgateway keeps that
+metadata on the request as `extauthz`, and every later check reads the identity from there. No
+later check reads a key, and none needs a request id and a stored record to learn who is calling.
+
+**Settings.**
+
+- On the listener, keep `jwtAuth` in `mode: optional` and have no `apiKey` policy.
+- On model routes the first check is the listener's `extAuthz` check. On MCP routes it is an
+  `extAuthz` check on the route, which runs after `mcpAuthentication`; `mode: optional` there lets
+  one route serve tokens and keys.
+- The first check still needs the verified token's claims and type, sent with
+  `protocol.grpc.metadata` as `examples/agentgateway/config.yaml` does (`agw-plus-token` and
+  `agw-plus-token-type`). A new check on an MCP route needs both entries too; without the claims
+  it cannot tell who holds a token. The tests send `agw-plus-token: "{'claims': jwt}"`.
+- Every answer of the first check that allows a request carries
+  `dynamic_metadata: {"identity": {...}}` and `headers_to_remove: ["x-api-key"]`.
+- Each server check receives the identity with:
+
+  ```yaml
+  extAuthz:
+    host: <companion service>
+    protocol:
+      grpc:
+        metadata:
+          agw-plus-identity: "extauthz.identity"
+  ```
+
+- Each `mcpGuardrails` processor receives it with:
+
+  ```yaml
+  metadata:
+    identity: "extauthz.identity"
+  ```
+
+- Conditions that read `apiKey != null` must ask for the header instead, as in
+  `jwt != null || 'x-api-key' in request.headers`. They decide whether the first check receives
+  upload bodies and speech and image details.
+
+**What the tests showed.**
+
+- The identity reaches the check before every attempt, on chat and on KServe: each retry on the
+  same server and a fallback to another. The first check is asked once for the request, not again
+  for an attempt. The identity also reaches the server check of a live voice upgrade. The object
+  arrives unchanged, empty values and lists included.
+- A server check that returns metadata of its own replaces `extauthz` for the rest of its own
+  attempt only. The next attempt starts again from the first check's answer.
+- On MCP routes the identity reaches the hook for `initialize` or `server/discover`,
+  `tools/list` (request and result) and `tools/call`, with protocol versions 2025-03-26,
+  2025-06-18, 2025-11-25 and 2026-07-28. For the versions before 2026-07-28 the hook is also asked
+  about the `initialize` the gateway sends to the servers before it lists their tools. The route
+  check is asked once for each request of the caller, and not about the route's protected resource
+  metadata path, which sign-in answers. No other `.well-known` path was tried.
+- A caller cannot supply or replace the identity through headers, the body or the URL.
+- A key is removed only if the first check says so. Otherwise model servers and MCP servers
+  receive it.
+- A key in `Authorization: Bearer` reaches the check where token sign-in is off. Where it is on,
+  even as optional, the gateway refuses it with 401 before any check, so keys go in `x-api-key`.
+- The gateway no longer refuses an unknown key sent beside a valid token; both reach the check,
+  which must refuse the request. On MCP routes a request with no credential also reaches the
+  route check, which must refuse it.
+- With the example's condition as it is, and no `apiKey` policy, the body of a
+  `/v1/audio/transcriptions` or `/v1/images/edits` request from a key caller is not sent to the
+  check, so the check cannot read the model from it. With the header condition it is sent, and so
+  is the body from anyone who puts any value in `x-api-key`: the gateway sends it, up to the
+  example's 16 MiB, to the check before an unknown key is refused.
+
+**Added time.** On MCP routes, a `tools/call` with the route check took 0.26 to 0.6 ms longer at
+the median, and 0.5 to 0.9 ms longer at the 95th percentile, than today's setup for key callers
+(the gateway checks the key, then the hook receives the key's metadata), in three runs. Measured
+with a release build on a busy laptop (Docker in a virtual machine with 8 CPUs), with fake
+services that answer at once, the check going through the check relay, one request at a time and
+500 calls on each side. It does not include the companion's key lookup. The test is
+`identity_handoff_mcp::the_time_the_route_check_adds_to_an_mcp_call`, run by hand.
+
+**Not tested.** The access log fields `agw_plus.api_key.name` and `agw_plus.api_key.team` are read
+from `apiKey`, so they need another source. A 401 from the route check that tells an MCP client
+where to sign in (`WWW-Authenticate`) was not tried.
+
 ## Budgets
 
 - **Periods.** Each budget has a dollar amount, an owner (a user, team, or organization, or the

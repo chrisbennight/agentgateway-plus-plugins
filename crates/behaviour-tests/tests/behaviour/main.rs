@@ -14,6 +14,8 @@ mod egress;
 mod embeddings;
 mod examples;
 mod ext_authz_failure;
+mod identity_handoff;
+mod identity_handoff_mcp;
 mod kserve;
 // Shared with the companion tests, which also use the parts these tests do not.
 #[allow(dead_code)]
