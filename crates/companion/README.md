@@ -546,7 +546,7 @@ or unreachable. The [listener configuration](../../examples/agentgateway/config.
 has two forms of this policy, chosen by a condition. For transcription and image editing by a
 signed-in caller, the first sends the whole upload to the companion; without it, neither works. The
 second serves every other request and sends only metadata. Blocked callers are refused before the
-upload is read, so their audit record can lack the model and group. The metadata of a speech
+upload is parsed, so their audit record can lack the model and group. The metadata of a speech
 request holds its text, so that the companion can count the characters. Neither the text nor
 uploaded audio goes into the audit log. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
 message limit is 17 MiB including metadata. Each check service admits up to 64 MiB of decoded upload bytes across active checks. It drops excess upload bytes immediately and records a capacity refusal (503) for eligible callers. This bound excludes transport buffers and messages being decoded.

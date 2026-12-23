@@ -208,12 +208,17 @@ healthy and then about 10 seconds more before the next. This is meant to refuse 
 except an upload larger than the check relay's retry buffer that lands on the instance being
 stopped. In one automated test run, 3 requests of about 9,800 were refused all the same, for a
 reason not found. MCP requests can be refused meanwhile, because an MCP gateway sends its checks to
-one address and not through the relay:
+one address and not through the relay.
+
+The loop below keeps released images. Set `AGW_PLUS_COMPANION_IMAGE` and `AGW_PLUS_CEDAR_PDP_IMAGE`
+first, as when you started the stack, or to the new release's images for an upgrade. If you build
+the services from source, leave out both `--file` arguments and the two variables:
 
 ```sh
 for instance in companion-1 companion-2; do
   # Stop at once if this instance does not become healthy: the other must keep answering.
-  docker compose up --detach --wait --no-deps --force-recreate "$instance" \
+  docker compose --file compose.yaml --file deploy/compose/published-images.yaml \
+    up --detach --wait --no-deps --force-recreate "$instance" \
     || { echo "$instance is not healthy; not touching the others" >&2; break; }
   sleep 10
 done
