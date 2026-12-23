@@ -1397,14 +1397,14 @@ curl -X POST http://127.0.0.1:9200/api/v1/keys \
 
 | Field | Meaning | When left out |
 |---|---|---|
-| `name` | 1 to 128 ASCII letters, digits, `.`, `_` and `-`. It never changes and is never used again, also after the key is revoked. | Required |
+| `name` | 1 to 128 ASCII letters, digits, `.`, `_` and `-`, other than `.` and `..`. It never changes and is never used again, also after the key is revoked. | Required |
 | `team`, `organization` | Whose budgets the key's requests also count toward. One not seen yet is created, with the default budgets of its kind. | None |
 | `roles` | Role names for access policies, as a token's claims give them. | None |
 | `expires_at` | When the key stops working, such as `2027-01-01T00:00:00Z`. | Never |
 | `model_access`, `tool_access` | What the key may reach. | Models yes, tools no |
 | `dashboard_role` | `admin`, `viewer`, `finance_viewer`, `team_lead` or `developer`. | None |
 | `permission_sets` | Limited admin permissions, as for [agents](#agents-and-the-mcp-interface). Not with `dashboard_role`. | None |
-| `budgets` | The key's own budgets, each a `period` and `limit`, and for a custom period `length` and `start`. | The default budgets of a new user |
+| `budgets` | The key's own budgets, at most 500, each a `period` and `limit`, and for a custom period `length` and `start`. Setting them needs `manage_budgets` as well. | The default budgets of a new user |
 
 - **The secret** is `agwp_` followed by 64 hexadecimal digits (256 bits from the operating
   system's secure generator). Only its SHA-256 digest and its last four characters (`hint`) are
@@ -1420,7 +1420,8 @@ curl -X POST http://127.0.0.1:9200/api/v1/keys \
   stop it for good: a revoked key cannot be changed or given a secret.
 - **Admin access.** Only a full admin, a caller with the `admin` role, can create a key with a
   `dashboard_role` or `permission_sets`, or change, block or revoke one in any way. An agent is
-  not a full admin, whatever permission sets it holds.
+  not a full admin, whatever permission sets it holds. A tool call's record keeps its arguments
+  with every key secret removed, so one sent by mistake is not stored.
 - **Versions.** A change states the key's `version` as read, and is refused with 409 if the key
   has changed since.
 - **History.** Changes are recorded as `key.create`, `key.change`, `key.secret_replace` and

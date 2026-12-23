@@ -824,6 +824,8 @@ async fn a_key_that_does_not_fit_the_rules_is_not_created() {
         json!({}),
         json!({"name": "a b"}),
         json!({"name": "blue#ci"}),
+        json!({"name": "."}),
+        json!({"name": ".."}),
         json!({"name": "k", "secret": "chosen-by-the-caller"}),
         json!({"name": "k", "id": "key:other"}),
         json!({"name": "k", "team": ""}),
@@ -849,6 +851,21 @@ async fn a_key_that_does_not_fit_the_rules_is_not_created() {
         )
         .await;
     }
+    let many = vec![json!({"period": "day", "limit": "1"}); 501];
+    let refused = api(
+        &pair,
+        0,
+        &admin,
+        "POST",
+        "/keys",
+        Some(json!({"name": "k", "budgets": many})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        refused["error"]["message"], "budgets must be at most 500",
+        "{refused}"
+    );
     for sql in [
         "SELECT count(*) FROM users",
         "SELECT count(*) FROM key_secrets",
@@ -901,9 +918,10 @@ async fn agent_with(pair: &Pair, admin: &str, subject: &str, sets: Value) -> Str
     agent
 }
 
-/// Managing keys can be granted to an agent, which then creates and changes ordinary keys. It can
-/// neither create a key with a dashboard role or permission sets nor change one in any way, even
-/// holding every permission an agent may hold. A full admin can.
+/// Managing keys can be granted to an agent, which then creates and changes ordinary keys, and
+/// sets a new key's budgets only if it may also manage budgets. It can neither create a key with
+/// a dashboard role or permission sets nor change or read one through a change, even holding every
+/// permission an agent may hold. A full admin can. No tool call's record keeps a secret.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_full_admin_creates_or_changes_a_key_with_admin_access() {
     let pair = Pair::start().await;
@@ -944,6 +962,30 @@ async fn only_a_full_admin_creates_or_changes_a_key_with_admin_access() {
         .await;
     }
     create(&pair, &manager, json!({"name": "plain"})).await;
+    let with_budgets = json!({"name": "rich", "budgets": [{"period": "month", "limit": "900"}]});
+    let refused = api(
+        &pair,
+        0,
+        &manager,
+        "POST",
+        "/keys",
+        Some(with_budgets.clone()),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("a message")
+            .contains("manage_budgets"),
+        "{refused}"
+    );
+    assert_eq!(
+        count(&pair, "SELECT count(*) FROM users WHERE id = 'key:rich'").await,
+        0
+    );
+    let rich = create(&pair, &trusted, with_budgets).await;
+    assert_eq!(rich["budgets"][0]["limit"], "900.00");
 
     let admin_key = create(
         &pair,
@@ -1043,6 +1085,17 @@ async fn only_a_full_admin_creates_or_changes_a_key_with_admin_access() {
                     format!("/keys/{name}/revoke"),
                     json!({"version": 1}),
                 ),
+                // A version it does not have answers nothing of the key either.
+                (
+                    "PATCH",
+                    format!("/keys/{name}"),
+                    json!({"version": 9, "team": "mine"}),
+                ),
+                (
+                    "POST",
+                    format!("/keys/{name}/revoke"),
+                    json!({"version": 9}),
+                ),
             ]
         });
         for (method, path, body) in attempts.into_iter().chain(on_admin_keys) {
@@ -1063,7 +1116,21 @@ async fn only_a_full_admin_creates_or_changes_a_key_with_admin_access() {
                     .contains("full admin"),
                 "{method} {path}: {refused}"
             );
+            assert!(refused["error"].get("current").is_none(), "{refused}");
         }
+        // Taking an existing name answers nothing of the key that has it.
+        let refused = api(
+            &pair,
+            0,
+            agent,
+            "POST",
+            "/keys",
+            Some(json!({"name": "boss"})),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert!(refused["error"].get("current").is_none(), "{refused}");
+        assert!(!refused.to_string().contains("dashboard_role"), "{refused}");
     }
     // Blocking such a key is a change too, whoever may block users.
     for agent in [&reader, &trusted] {
@@ -1145,6 +1212,25 @@ async fn only_a_full_admin_creates_or_changes_a_key_with_admin_access() {
         repeated.body
     );
     assert_absent(&repeated.body.to_string(), &secret, "a repeated call");
+    // A secret sent where none belongs is refused or finds nothing, and the call's record does
+    // not keep it.
+    let sent = mcp
+        .call_tool(
+            "replace_key_secret",
+            json!({"name": "tool-made", "body": {"version": 1, "secret": secret}}),
+        )
+        .await;
+    assert_eq!(sent.result()["isError"], true, "{}", sent.body);
+    let searched = mcp.call_tool("list_keys", json!({"search": secret})).await;
+    assert_eq!(searched.result()["isError"], false, "{}", searched.body);
+    assert_eq!(
+        count(
+            &pair,
+            "SELECT count(*) FROM agent_calls WHERE arguments::text LIKE '%agwp\\_[removed]%'"
+        )
+        .await,
+        2
+    );
     assert_absent(&whole_database(&pair).await, &secret, "the database");
 
     // A full admin changes a key with admin access.

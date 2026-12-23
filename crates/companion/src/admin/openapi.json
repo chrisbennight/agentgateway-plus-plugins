@@ -494,7 +494,7 @@
         ]
       },
       "post": {
-        "summary": "Create an API key; its secret is in this answer only. A repeat of the request with the same Idempotency-Key makes no second key and has `secret_note` instead of the secret. A team or organization not seen yet is created. A key with a dashboard role or permission sets needs a full admin",
+        "summary": "Create an API key; its secret is in this answer only. A repeat of the request with the same Idempotency-Key makes no second key and has `secret_note` instead of the secret. A team or organization not seen yet is created. A key with a dashboard role or permission sets needs a full admin, and budgets of its own need `manage_budgets`",
         "operationId": "create_key",
         "x-permission": "manage_keys",
         "security": [
@@ -9848,6 +9848,12 @@
           "name": {
             "type": "string",
             "pattern": "^[A-Za-z0-9._-]{1,128}$",
+            "not": {
+              "enum": [
+                ".",
+                ".."
+              ]
+            },
             "description": "The key's id is `key:<name>`. A name is never used again."
           },
           "team": {
@@ -9931,7 +9937,8 @@
             "items": {
               "$ref": "#/components/schemas/KeyBudget"
             },
-            "description": "The key's own budgets. Without any it receives the default budgets of a new user."
+            "maxItems": 500,
+            "description": "The key's own budgets; setting any needs `manage_budgets`. Without any it receives the default budgets of a new user."
           }
         }
       },

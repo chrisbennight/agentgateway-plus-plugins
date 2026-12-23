@@ -576,8 +576,9 @@ fn takes(tool: &Tool, name: &str) -> bool {
 }
 
 /// The arguments a call's record keeps: only those its tool takes, so a value sent by mistake
-/// under another name (a credential, say) is not kept, and none for a call naming no tool. NUL
-/// characters, which the database cannot store, are replaced.
+/// under another name (a credential, say) is not kept, and none for a call naming no tool. An
+/// API key's secret is removed wherever it stands, and NUL characters, which the database cannot
+/// store, are replaced.
 fn recorded_arguments(tool: Option<&Tool>, arguments: &Value) -> Value {
     let (Some(tool), Value::Object(arguments)) = (tool, arguments) else {
         return json!({});
@@ -585,21 +586,22 @@ fn recorded_arguments(tool: Option<&Tool>, arguments: &Value) -> Value {
     let kept: Map<String, Value> = arguments
         .iter()
         .filter(|(name, _)| takes(tool, name))
-        .map(|(name, value)| (name.clone(), without_nul(value)))
+        .map(|(name, value)| (name.clone(), cleaned(value)))
         .collect();
     Value::Object(kept)
 }
 
-/// `value` with every NUL character in its text replaced by U+FFFD.
-fn without_nul(value: &Value) -> Value {
-    let clean = |text: &str| text.replace('\0', "\u{fffd}");
+/// `value` with the secrets of API keys removed from its text, and every NUL character replaced
+/// by U+FFFD.
+fn cleaned(value: &Value) -> Value {
+    let clean = |text: &str| crate::keys::without_secrets(text).replace('\0', "\u{fffd}");
     match value {
         Value::String(text) => Value::String(clean(text)),
-        Value::Array(items) => Value::Array(items.iter().map(without_nul).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(cleaned).collect()),
         Value::Object(fields) => Value::Object(
             fields
                 .iter()
-                .map(|(name, value)| (clean(name), without_nul(value)))
+                .map(|(name, value)| (clean(name), cleaned(value)))
                 .collect(),
         ),
         other => other.clone(),

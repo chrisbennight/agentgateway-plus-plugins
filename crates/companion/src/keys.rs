@@ -24,9 +24,10 @@ pub const KEY_PREFIX: &str = "agwp_";
 pub const MAX_NAME_BYTES: usize = 128;
 
 /// Whether `name` can name a key: 1 to [`MAX_NAME_BYTES`] ASCII letters, digits, `.`, `_` and
-/// `-`, so an id is safe to write in a URL, a policy and a log.
+/// `-`, so an id is safe to write in a URL, a policy and a log. `.` and `..` are not names: in a
+/// URL's path they mean a place, not a name, and clients rewrite them away.
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
+    !matches!(name, "" | "." | "..")
         && name.len() <= MAX_NAME_BYTES
         && name
             .bytes()
@@ -50,6 +51,28 @@ pub fn is_key_id(id: &str) -> bool {
 /// The digest a secret is stored and looked up by.
 pub fn hash(secret: &str) -> Vec<u8> {
     Sha256::digest(secret.as_bytes()).to_vec()
+}
+
+/// `text` with the random part of everything in it that looks like a key's secret removed, for
+/// text that is kept as a caller sent it.
+pub fn without_secrets(text: &str) -> String {
+    let mut parts = text.split(KEY_PREFIX);
+    let mut clean = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        clean.push_str(KEY_PREFIX);
+        let random = part.len()
+            - part
+                .trim_start_matches(|c: char| c.is_ascii_hexdigit())
+                .len();
+        // Also most of a secret, pasted short, is not kept.
+        if random >= 16 {
+            clean.push_str("[removed]");
+            clean.push_str(&part[random..]);
+        } else {
+            clean.push_str(part);
+        }
+    }
+    clean
 }
 
 /// The characters of a secret that are stored as they are, to tell secrets apart.
@@ -136,6 +159,8 @@ mod tests {
         }
         for name in [
             "",
+            ".",
+            "..",
             "a b",
             "a/b",
             "team#ci",
@@ -149,6 +174,20 @@ mod tests {
         // A key listed in the gateway's configuration, and a person.
         assert!(!is_key_id("key:blue#ci"));
         assert!(!is_key_id("https://issuer#key:ci"));
+    }
+
+    #[test]
+    fn text_kept_as_sent_holds_no_secret() {
+        let random = "0123456789abcdef".repeat(4);
+        let secret = format!("{KEY_PREFIX}{random}");
+        assert_eq!(without_secrets(&secret), "agwp_[removed]");
+        assert_eq!(
+            without_secrets(&format!("a {secret} and {secret}, {}", &secret[..30])),
+            "a agwp_[removed] and agwp_[removed], agwp_[removed]"
+        );
+        for text in ["", "agwp_", "agwp_ keys", "agwp_cafe", "caf\u{e9}"] {
+            assert_eq!(without_secrets(text), text);
+        }
     }
 
     #[test]

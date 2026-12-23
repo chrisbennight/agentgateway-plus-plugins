@@ -8,7 +8,8 @@
 //!   stored, not even with the answer kept for a repeated request (see [`super::idempotency`]).
 //! - A key may hold a dashboard role or limited admin permissions. Only a full admin, a caller
 //!   with the admin role, may create such a key or change one in any way, so that managing keys
-//!   never gives anyone more access than they have.
+//!   never gives anyone more access than they have. For the same reason a new key's own budgets
+//!   need the permission to manage budgets.
 //!
 //! Every change runs in one transaction, is recorded in `admin_changes` with the target `user`,
 //! and is made only at the version the admin read. It locks the key's record first, so two
@@ -25,6 +26,7 @@ use serde_json::{Value, json};
 use tokio_postgres::Transaction;
 
 use super::auth::Admin;
+use super::operations::Permission;
 use super::store::{self, Actor, MAX_PAGE, StoreError};
 use super::{AdminState, Answer, Once, agents, body, change, failed, now, number, ok, query};
 use crate::budgets::{ADD_BUDGET_UNLESS_SAME_PERIODS, budget_parameters};
@@ -40,6 +42,10 @@ type Result<T> = std::result::Result<T, StoreError>;
 /// The refusal of a change to a key with admin access by someone who is not a full admin.
 const NEEDS_FULL_ADMIN: &str = "Only a full admin can create or change a key that has a dashboard \
                                 role or admin permissions.";
+
+/// The refusal of a new key's own budgets by someone who may not manage budgets.
+const NEEDS_MANAGE_BUDGETS: &str = "Setting a key's budgets needs the permission manage_budgets; \
+                                    leave budgets out to give the key the default budgets.";
 
 /// A budget of a new key's own, written as other budgets are, without an owner.
 #[derive(Debug, Deserialize)]
@@ -274,8 +280,14 @@ struct Locked {
 }
 
 /// Locks the key called `name`, for a change at `version`. The row is locked first and read
-/// after, so what is read includes whatever a change that held the lock before committed.
-async fn locked(transaction: &Transaction<'_>, name: &str, version: i64) -> Result<Locked> {
+/// after, so what is read includes whatever a change that held the lock before committed. A
+/// key with admin access is refused to anyone but a full admin before anything of it is answered.
+async fn locked(
+    transaction: &Transaction<'_>,
+    name: &str,
+    version: i64,
+    full_admin: bool,
+) -> Result<Locked> {
     let missing = StoreError::NotFound("no key has this name");
     if !valid_name(name) {
         return Err(missing);
@@ -290,13 +302,6 @@ async fn locked(transaction: &Transaction<'_>, name: &str, version: i64) -> Resu
     if found.is_none() {
         return Err(missing);
     }
-    let shown = key_in(transaction, &id).await?;
-    if shown["version"] != version {
-        return Err(StoreError::Conflict(
-            "the key has changed since it was read; read it again",
-            shown,
-        ));
-    }
     let row = transaction
         .query_one(
             "SELECT u.team_id, u.org_id, u.roles, u.model_access, u.tool_access,
@@ -306,18 +311,27 @@ async fn locked(transaction: &Transaction<'_>, name: &str, version: i64) -> Resu
             &[&id],
         )
         .await?;
+    let settings = Settings {
+        team: row.try_get(0)?,
+        org: row.try_get(1)?,
+        roles: row.try_get(2)?,
+        model_access: row.try_get(3)?,
+        tool_access: row.try_get(4)?,
+        dashboard_role: row.try_get(5)?,
+        permission_sets: row.try_get(6)?,
+        expires_at: row.try_get(7)?,
+    };
+    require(full_admin, settings.admin_access())?;
+    let shown = key_in(transaction, &id).await?;
+    if shown["version"] != version {
+        return Err(StoreError::Conflict(
+            "the key has changed since it was read; read it again",
+            shown,
+        ));
+    }
     Ok(Locked {
         id,
-        settings: Settings {
-            team: row.try_get(0)?,
-            org: row.try_get(1)?,
-            roles: row.try_get(2)?,
-            model_access: row.try_get(3)?,
-            tool_access: row.try_get(4)?,
-            dashboard_role: row.try_get(5)?,
-            permission_sets: row.try_get(6)?,
-            expires_at: row.try_get(7)?,
-        },
+        settings,
         revoked: row.try_get(8)?,
         shown,
     })
@@ -459,7 +473,7 @@ pub async fn create(
     zone: &Zone,
     actor: &Actor,
     new: NewKey,
-    full_admin: bool,
+    admin: &Admin,
 ) -> Result<Issued> {
     if !valid_name(&new.name) {
         return Err(invalid(format!(
@@ -478,7 +492,14 @@ pub async fn create(
         expires_at: expiry(new.expires_at)?,
     };
     one_kind_of_access(&settings)?;
-    require(full_admin, settings.admin_access())?;
+    require(admin.is_full_admin(), settings.admin_access())?;
+    if !new.budgets.is_empty() && !admin.permits(Permission::ManageBudgets) {
+        return Err(StoreError::Forbidden(NEEDS_MANAGE_BUDGETS));
+    }
+    // Reading a key shows at most one page of budgets, which also bounds the work of one request.
+    if new.budgets.len() > MAX_PAGE as usize {
+        return Err(invalid(format!("budgets must be at most {MAX_PAGE}")));
+    }
     let entries: Vec<BudgetEntry> = new
         .budgets
         .into_iter()
@@ -556,12 +577,7 @@ async fn taken(transaction: &Transaction<'_>, id: &str) -> Result<StoreError> {
         }
         (false, _) => "this name is taken; choose another",
     };
-    let current = if key {
-        key_in(transaction, id).await?
-    } else {
-        Value::Null
-    };
-    Ok(StoreError::Conflict(message, current))
+    Ok(StoreError::Conflict(message, Value::Null))
 }
 
 /// Changes a key's settings. Returns the key as it is now, and whether anything changed.
@@ -574,7 +590,7 @@ pub async fn change_key(
     full_admin: bool,
 ) -> Result<(Value, bool)> {
     store::lock_budgets(transaction).await?;
-    let key = locked(transaction, name, change.version).await?;
+    let key = locked(transaction, name, change.version, full_admin).await?;
     if key.revoked {
         return Err(StoreError::Conflict(
             "the key is revoked, so it cannot be changed",
@@ -603,10 +619,7 @@ pub async fn change_key(
         settings.permission_sets = checked_sets(&sets)?;
     }
     one_kind_of_access(&settings)?;
-    require(
-        full_admin,
-        key.settings.admin_access() || settings.admin_access(),
-    )?;
+    require(full_admin, settings.admin_access())?;
     if settings == key.settings {
         return Ok((key.shown, false));
     }
@@ -658,8 +671,7 @@ pub async fn replace_secret(
         .as_deref()
         .map(|text| time("old_secret_ends_at", text))
         .transpose()?;
-    let key = locked(transaction, name, replacement.version).await?;
-    require(full_admin, key.settings.admin_access())?;
+    let key = locked(transaction, name, replacement.version, full_admin).await?;
     if key.revoked {
         return Err(StoreError::Conflict(
             "the key is revoked, so it gets no new secret",
@@ -688,8 +700,7 @@ pub async fn revoke(
     version: i64,
     full_admin: bool,
 ) -> Result<(Value, bool)> {
-    let key = locked(transaction, name, version).await?;
-    require(full_admin, key.settings.admin_access())?;
+    let key = locked(transaction, name, version, full_admin).await?;
     if key.revoked {
         return Ok((key.shown, false));
     }
@@ -836,7 +847,7 @@ pub(super) async fn create_key(
 ) -> Response {
     let new: NewKey = answer!(body(&bytes));
     change(&state, &actor, async |transaction| {
-        let issued = create(transaction, &state.zone, &actor, new, admin.is_full_admin()).await?;
+        let issued = create(transaction, &state.zone, &actor, new, &admin).await?;
         Ok(issued.answer(StatusCode::CREATED))
     })
     .await
