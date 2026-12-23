@@ -421,11 +421,15 @@ async fn identity_reaches_every_attempt_on_chat_and_kserve() {
     let lone = ModelServer::start().await.expect("start lone server");
     let primary = ModelServer::start().await.expect("start primary server");
     let fallback = ModelServer::start().await.expect("start fallback server");
+    let kserve_lone = KServeServer::start()
+        .await
+        .expect("start lone KServe server");
     let kserve_primary = KServeServer::start().await.expect("start KServe primary");
     let kserve_fallback = KServeServer::start().await.expect("start KServe fallback");
     lone.fail_with(StatusCode::SERVICE_UNAVAILABLE);
     primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
     kserve_primary.fail_with(StatusCode::SERVICE_UNAVAILABLE);
+    kserve_lone.fail_with(StatusCode::SERVICE_UNAVAILABLE);
     let (chat_gate, kserve_gate) = (Gate::default(), Gate::default());
     primary.hold_after_first(chat_gate.clone());
     kserve_primary.hold_after_first(kserve_gate.clone());
@@ -470,6 +474,11 @@ async fn identity_reaches_every_attempt_on_chat_and_kserve() {
                 ])
             ),
             retrying_route(
+                "kserve-retry",
+                "/v2/models/credit-scorer/infer",
+                json!([{"providers": [kserve("kserve-lone", &kserve_lone)]}])
+            ),
+            retrying_route(
                 "kserve",
                 "/v2/models/fraud-detector/infer",
                 json!([
@@ -489,6 +498,12 @@ async fn identity_reaches_every_attempt_on_chat_and_kserve() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(lone.request_count(), 3, "two retries on the same server");
     assert_attempts_checked(&companion, "lone", &lone.requests(), &identity, &key);
+
+    let (status, body) = chat_at(&gateway, "/v2/models/credit-scorer/infer", &with_key).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let attempts = kserve_lone.requests();
+    assert_eq!(attempts.len(), 3, "two retries on the same KServe server");
+    assert_attempts_checked(&companion, "kserve-lone", &attempts, &identity, &key);
 
     let ((status, body), ()) = tokio::join!(
         chat_at(&gateway, "/failover", &with_key),

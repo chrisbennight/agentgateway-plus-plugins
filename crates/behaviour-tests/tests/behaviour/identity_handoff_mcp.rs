@@ -37,13 +37,18 @@ fn route_check(address: &str) -> Value {
 
 /// The policy hook as `mcp.yaml` sets it, reading the identity from the route check's answer.
 fn guardrails(address: &str) -> Value {
+    guardrails_sending(address, json!({"identity": IDENTITY_EXPRESSION}))
+}
+
+/// The policy hook as `mcp.yaml` sets it, sending `metadata`.
+fn guardrails_sending(address: &str, metadata: Value) -> Value {
     let processor = |methods: Value| {
         json!({
             "kind": "remote",
             "host": address,
             "failureMode": "failClosed",
             "methods": methods,
-            "metadata": {"identity": IDENTITY_EXPRESSION},
+            "metadata": metadata,
         })
     };
     json!({"processors": [
@@ -354,10 +359,10 @@ const SAMPLES: usize = 500;
 const WARM_UP: usize = 50;
 
 /// Measures what the route check adds to an MCP tool call, against today's setup for key callers:
-/// the key checked by the gateway, then the policy hook. The new setup has no key list at the
-/// gateway, and a route check that goes through the check relay as in the deployment. The fake
-/// services answer at once, so this is the gateway's own added time and one more gRPC call; it
-/// does not include the companion's key lookup. Run by hand:
+/// the key checked by the gateway, then the policy hook, which receives the key's metadata. The
+/// new setup has no key list at the gateway, and a route check that goes through the check relay
+/// as in the deployment. The fake services answer at once, so this is the gateway's own added time
+/// and one more gRPC call; it does not include the companion's key lookup. Run by hand:
 ///
 /// ```sh
 /// cargo test --release -p behaviour-tests --locked --test behaviour \
@@ -372,8 +377,6 @@ async fn the_time_the_route_check_adds_to_an_mcp_call() {
     let key = new_key();
     let check = start_check(&key).await;
     let hook = ExtMcpServer::start().await.expect("start policy service");
-    let hooks = guardrails(&hook.address_from_gateway());
-
     let digest = crate::api_key_metadata::sha256_reference(&key);
     let today = mcp_config(
         &[&server],
@@ -383,14 +386,17 @@ async fn the_time_the_route_check_adds_to_an_mcp_call() {
                 "location": {"header": {"name": API_KEY_HEADER}},
                 "keys": [{"keyHash": digest, "metadata": {"team": "blue", "name": "ci"}}],
             },
-            "mcpGuardrails": hooks,
+            "mcpGuardrails": guardrails_sending(
+                &hook.address_from_gateway(),
+                json!({"claims": "jwt", "apiKey": "apiKey"}),
+            ),
         }),
     );
     let mut checked = mcp_config(
         &[&server],
         json!({
             "extAuthz": route_check("127.0.0.1:9001"),
-            "mcpGuardrails": hooks,
+            "mcpGuardrails": guardrails(&hook.address_from_gateway()),
         }),
     );
     checked["gateways"]["checks"] = json!({"port": 9001, "bindAddress": "127.0.0.1"});
@@ -443,4 +449,20 @@ async fn the_time_the_route_check_adds_to_an_mcp_call() {
         );
     }
     assert!(check.check_count() >= 2 * (WARM_UP + SAMPLES));
+    // Each side told the hook who was calling: the last two calls are one of each.
+    let last: Vec<Value> = hook
+        .requests()
+        .iter()
+        .rev()
+        .take(2)
+        .map(|call| call.metadata())
+        .collect();
+    assert!(
+        last.iter().any(|sent| sent["apiKey"]["team"] == "blue"),
+        "{last:?}"
+    );
+    assert!(
+        last.iter().any(|sent| sent["identity"] == key_identity()),
+        "{last:?}"
+    );
 }

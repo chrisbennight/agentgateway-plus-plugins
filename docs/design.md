@@ -228,6 +228,10 @@ later check reads a key, and none needs a request id and a stored record to lear
 - On model routes the first check is the listener's `extAuthz` check. On MCP routes it is an
   `extAuthz` check on the route, which runs after `mcpAuthentication`; `mode: optional` there lets
   one route serve tokens and keys.
+- The first check still needs the verified token's claims and type, sent with
+  `protocol.grpc.metadata` as `examples/agentgateway/config.yaml` does (`agw-plus-token` and
+  `agw-plus-token-type`). A new check on an MCP route needs both entries too; without the claims
+  it cannot tell who holds a token. The tests send `agw-plus-token: "{'claims': jwt}"`.
 - Every answer of the first check that allows a request carries
   `dynamic_metadata: {"identity": {...}}` and `headers_to_remove: ["x-api-key"]`.
 - Each server check receives the identity with:
@@ -279,12 +283,12 @@ later check reads a key, and none needs a request id and a stored record to lear
   is the body from anyone who puts any value in `x-api-key`: the gateway sends it, up to the
   example's 16 MiB, to the check before an unknown key is refused.
 
-**Added time.** On MCP routes, a `tools/call` with the route check took 0.25 to 0.8 ms longer at
-the median, and 0.3 to 0.9 ms longer at the 95th percentile, than today's setup for key callers
-(the gateway checks the key, then the hook), in three runs. Measured with a release build on a
-busy laptop (Docker in a virtual machine with 8 CPUs), with fake services that answer at once, the
-check going through the check relay, one request at a time and 500 calls on each side. It does not
-include the companion's key lookup. The test is
+**Added time.** On MCP routes, a `tools/call` with the route check took 0.26 to 0.6 ms longer at
+the median, and 0.5 to 0.9 ms longer at the 95th percentile, than today's setup for key callers
+(the gateway checks the key, then the hook receives the key's metadata), in three runs. Measured
+with a release build on a busy laptop (Docker in a virtual machine with 8 CPUs), with fake
+services that answer at once, the check going through the check relay, one request at a time and
+500 calls on each side. It does not include the companion's key lookup. The test is
 `identity_handoff_mcp::the_time_the_route_check_adds_to_an_mcp_call`, run by hand.
 
 **Not tested.** The access log fields `agw_plus.api_key.name` and `agw_plus.api_key.team` are read
