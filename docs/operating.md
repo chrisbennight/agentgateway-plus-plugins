@@ -129,7 +129,7 @@ The second half of `McpToolListsFail` is for the first failed list after agentga
 A server that goes silent in the handshake keeps clients from connecting in the same way, and the rule does not see that, because it counts only lists. The steps below find it too, while a client tries to connect. When no server answered, agentgateway's log names each one. When one went silent, the log says `body inspection failed or was cancelled` and nothing records which server it was. Find it while a list waits for it:
 
 1. List the tools with any client. The list waits 20 seconds before it fails.
-2. After about 10 seconds, read agentgateway's metrics (port 15020 in the example):
+2. After about 10 seconds, read agentgateway's metrics (port 15020 in the example). The MCP demo does not publish this port. There, replace `curl -s` with `docker compose --profile mcp exec agentgateway-mcp /probe/busybox wget -q -O -`:
 
    ```sh
    curl -s http://127.0.0.1:15020/metrics | grep -E 'requests_active.*tools(-api-key)?/backend0/.* [1-9][0-9]*$'
@@ -235,7 +235,7 @@ with the old rules while the other uses the new ones.
 ## Restarting the policy service
 
 The stack runs two copies of the Cedar policy service. Either can stop without a refused request;
-while both are down, every request is refused. `docker compose restart cedar-pdp` restarts both
+while both are down, every request that needs a decision is refused. `docker compose restart cedar-pdp` restarts both
 together. So first make sure that both are healthy, then restart one container at a time:
 
 ```sh

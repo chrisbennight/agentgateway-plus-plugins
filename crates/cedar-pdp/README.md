@@ -82,8 +82,8 @@ fails, the service keeps answering from the set it had, and logs an error that n
 the same way a refused startup does. Nothing else changes: the companion service and agentgateway
 need no restart and no new configuration, because they only ask questions and do not keep
 decisions. A restart also loads the current files; with two copies, [restart one at a
-time](../../docs/operating.md#restarting-the-policy-service), because every request is refused while
-none is running.
+time](../../docs/operating.md#restarting-the-policy-service), because every request that needs a
+decision is refused while none is running.
 
 In a container, mount the directory holding the schema and policies rather than single files,
 as the examples below and the Compose stack do: a file mounted on its own stays the old file

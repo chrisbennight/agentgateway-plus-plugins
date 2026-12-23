@@ -442,7 +442,7 @@ record holds:
 | `model`, `model_group` | The model and its server group. |
 | `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. An MCP refusal has the status a model request would get (401, 403 or 503); the caller receives [something else](#why-an-mcp-request-was-refused). For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
 | `policy_version`, `policy_reason` | The version of the Cedar policies that decided and the policy service's reason, when it was asked. |
-| `budget_ids` | The budgets a server check read. The request's cost is added to these. |
+| `budget_ids` | The budgets a server check read. The request's cost is added to those of its last allowed server check. |
 | `service_tier` | The service tier the request asked for. Used for pricing when the usage report gives none. |
 | `input_characters` | The number of characters (Unicode code points) of a speech request. |
 | `image_count`, `image_size`, `image_quality` | Requested image count, size, and quality. |
