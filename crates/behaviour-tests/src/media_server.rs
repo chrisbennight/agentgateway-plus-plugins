@@ -199,6 +199,7 @@ pub const REALTIME_RESPONSES: [RealtimeUsage; 2] = [(5, 3), (8, 6)];
 pub struct RealtimeServer {
     port: u16,
     targets: Recorder<String>,
+    handshake_headers: Recorder<HeaderMap>,
     _task: AbortOnDrop,
 }
 
@@ -208,18 +209,22 @@ impl RealtimeServer {
         let (listener, port) = bind_any_port().await?;
         let targets = Recorder::default();
         let recorded = targets.clone();
+        let handshake_headers = Recorder::default();
+        let recorded_headers = handshake_headers.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let recorded = recorded.clone();
+                let recorded_headers = recorded_headers.clone();
                 tokio::spawn(async move {
                     // A failed connection only fails the test's own WebSocket, which it reports.
-                    let _ = serve_connection(stream, recorded).await;
+                    let _ = serve_connection(stream, recorded, recorded_headers).await;
                 });
             }
         });
         Ok(Self {
             port,
             targets,
+            handshake_headers,
             _task: AbortOnDrop(task),
         })
     }
@@ -238,12 +243,22 @@ impl RealtimeServer {
     pub fn targets(&self) -> Vec<String> {
         self.targets.all()
     }
+
+    /// The request headers of every handshake so far, oldest first.
+    pub fn handshake_headers(&self) -> Vec<HeaderMap> {
+        self.handshake_headers.all()
+    }
 }
 
-async fn serve_connection(stream: tokio::net::TcpStream, targets: Recorder<String>) -> Result<()> {
-    let record = Arc::new(targets);
+async fn serve_connection(
+    stream: tokio::net::TcpStream,
+    targets: Recorder<String>,
+    handshake_headers: Recorder<HeaderMap>,
+) -> Result<()> {
+    let record = Arc::new((targets, handshake_headers));
     let callback = |request: &Request, response: HandshakeResponse| {
-        record.push(request.uri().to_string());
+        record.0.push(request.uri().to_string());
+        record.1.push(request.headers().clone());
         Ok(response)
     };
     let mut socket = tokio_tungstenite::accept_hdr_async(stream, callback).await?;

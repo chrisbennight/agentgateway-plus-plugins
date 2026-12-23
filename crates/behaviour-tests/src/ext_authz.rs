@@ -17,7 +17,7 @@ use envoy_types::ext_authz::v3::pb::{
 use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
 use envoy_types::pb::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
 use envoy_types::pb::google::protobuf::value::Kind;
-use envoy_types::pb::google::protobuf::{Struct, Value as ProtoValue};
+use envoy_types::pb::google::protobuf::{ListValue, Struct, Value as ProtoValue};
 use envoy_types::pb::google::rpc;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
@@ -44,6 +44,12 @@ pub enum Decision {
     AllowWithHeaders(Vec<(String, String)>),
     /// Allow the request and remove these headers from it, whatever the caller sent.
     AllowRemovingHeaders(Vec<String>),
+    /// Allow the request, remove these headers from it, and answer with `metadata`, a JSON
+    /// object, which the gateway keeps on the request as `extauthz`.
+    AllowWithMetadata {
+        metadata: serde_json::Value,
+        remove_headers: Vec<String>,
+    },
     /// Allow the request and set the header named here to a new random id for each check,
     /// replacing any value the caller sent. [`ExtAuthzServer::issued_ids`] lists the ids.
     AllowWithNewId { header: String },
@@ -135,11 +141,13 @@ fn check_response(decision: &Decision) -> CheckResponse {
     match decision {
         Decision::Allow => allowed(&[]),
         Decision::AllowWithHeaders(headers) => allowed(headers),
-        Decision::AllowRemovingHeaders(names) => {
-            let mut response = allowed(&[]);
-            if let Some(HttpResponse::OkResponse(ok)) = response.http_response.as_mut() {
-                ok.headers_to_remove = names.clone();
-            }
+        Decision::AllowRemovingHeaders(names) => removing(names),
+        Decision::AllowWithMetadata {
+            metadata,
+            remove_headers,
+        } => {
+            let mut response = removing(remove_headers);
+            response.dynamic_metadata = metadata.as_object().map(json_to_struct);
             response
         }
         // Answered in `check`, which generates the id; an empty value never matches one.
@@ -166,6 +174,15 @@ fn allowed(headers: &[(String, String)]) -> CheckResponse {
     status.code = tonic::Code::Ok.into();
     response.status = Some(status);
     response.http_response = Some(HttpResponse::OkResponse(ok));
+    response
+}
+
+/// An answer that allows the request and removes these headers from it.
+fn removing(names: &[String]) -> CheckResponse {
+    let mut response = allowed(&[]);
+    if let Some(HttpResponse::OkResponse(ok)) = response.http_response.as_mut() {
+        ok.headers_to_remove = names.to_vec();
+    }
     response
 }
 
@@ -383,6 +400,34 @@ pub(crate) fn struct_to_json(fields: &Struct) -> serde_json::Value {
             .map(|(key, value)| (key.clone(), value_to_json(value)))
             .collect(),
     )
+}
+
+fn json_to_struct(fields: &serde_json::Map<String, serde_json::Value>) -> Struct {
+    let mut result = Struct::default();
+    result.fields = fields
+        .iter()
+        .map(|(key, value)| (key.clone(), json_to_value(value)))
+        .collect();
+    result
+}
+
+fn json_to_value(value: &serde_json::Value) -> ProtoValue {
+    let kind = match value {
+        serde_json::Value::Null => Kind::NullValue(0),
+        serde_json::Value::Bool(flag) => Kind::BoolValue(*flag),
+        // Every protobuf number is a double, which holds any number a test writes.
+        serde_json::Value::Number(number) => Kind::NumberValue(number.as_f64().unwrap_or_default()),
+        serde_json::Value::String(text) => Kind::StringValue(text.clone()),
+        serde_json::Value::Array(items) => {
+            let mut list = ListValue::default();
+            list.values = items.iter().map(json_to_value).collect();
+            Kind::ListValue(list)
+        }
+        serde_json::Value::Object(fields) => Kind::StructValue(json_to_struct(fields)),
+    };
+    let mut result = ProtoValue::default();
+    result.kind = Some(kind);
+    result
 }
 
 fn value_to_json(value: &ProtoValue) -> serde_json::Value {
