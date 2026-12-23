@@ -67,7 +67,7 @@ services:
   # agentgateway and the collector, whose images have no shell or HTTP client, and gives the
   # collector's queue volume to the collector's user (10001).
   volume-setup:
-    image: docker.io/library/busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
+    image: docker.io/library/busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
     network_mode: none
     command:
       - sh
