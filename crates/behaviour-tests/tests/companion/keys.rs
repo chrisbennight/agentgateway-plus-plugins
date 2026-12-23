@@ -921,15 +921,36 @@ async fn a_key_that_does_not_fit_the_rules_is_not_created() {
     }
 }
 
-/// A team, organization or role is kept for good, in its record and in the change history, so a
-/// key's secret is not accepted as one.
+/// What a change names is kept for good, in its record and in the change history, so no request
+/// body may hold a key's secret.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_secret_is_not_accepted_as_a_team_organization_or_role() {
+async fn a_secret_is_not_accepted_in_a_request_body() {
     let pair = Pair::start().await;
     let admin = pair.token("ada", &["gateway-admin"]);
     let secret = secret_of(&create(&pair, &admin, json!({"name": "bot"})).await);
+    api(
+        &pair,
+        0,
+        &admin,
+        "POST",
+        "/model-groups",
+        Some(json!({"name": "chat"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let mut file = api(&pair, 0, &admin, "GET", "/export", None, StatusCode::OK).await;
+    file["budgets"] = json!([{"owner": "team", "id": secret, "period": "day", "limit": "1"}]);
     let changes = count(&pair, "SELECT count(*) FROM admin_changes").await;
-    let mut requests = vec![("POST", "/teams", json!({"id": secret}))];
+    let mut requests = vec![
+        ("POST", "/teams", json!({"id": secret})),
+        (
+            "POST",
+            "/budgets",
+            json!({"owner": "user", "id": secret, "period": "day", "limit": "1"}),
+        ),
+        ("POST", "/import", file),
+        ("POST", "/models", json!({"name": secret, "group": "chat"})),
+    ];
     for setting in [
         json!({"team": secret}),
         json!({"organization": secret}),
@@ -960,6 +981,79 @@ async fn a_secret_is_not_accepted_as_a_team_organization_or_role() {
         changes
     );
     assert_absent(&whole_database(&pair).await, &secret, "the database");
+}
+
+/// `null` empties a key's roles and permission sets, as it clears its team, and the key then has
+/// no admin access left. What cannot be empty refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn null_empties_a_keys_roles_and_permission_sets() {
+    let pair = Pair::start().await;
+    let admin = pair.token("ada", &["gateway-admin"]);
+    api(
+        &pair,
+        0,
+        &admin,
+        "POST",
+        "/role-mappings",
+        Some(
+            json!({"issuer": pair.issuer.issuer(), "claim": "roles", "value": AGENT_ROLE,
+                    "role": "agent"}),
+        ),
+        StatusCode::CREATED,
+    )
+    .await;
+    let manager = agent_with(&pair, &admin, "manager", json!(["read", "manage_keys"])).await;
+    let key = create(
+        &pair,
+        &admin,
+        json!({"name": "bot", "roles": ["reader"], "permission_sets": ["read"]}),
+    )
+    .await;
+    let secret = secret_of(&key);
+    let version = key["version"].clone();
+    let change = |token, version: &Value, fields: Value, expected| {
+        let mut body = fields;
+        body["version"] = version.clone();
+        api(&pair, 0, token, "PATCH", "/keys/bot", Some(body), expected)
+    };
+
+    for fields in [json!({"model_access": null}), json!({"tool_access": null})] {
+        change(&admin, &version, fields, StatusCode::BAD_REQUEST).await;
+    }
+    change(
+        &manager,
+        &version,
+        json!({"team": "blue"}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+
+    let emptied = change(
+        &admin,
+        &version,
+        json!({"roles": null, "permission_sets": null}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(emptied["roles"], json!([]));
+    assert_eq!(emptied["permission_sets"], json!([]));
+    let found = find(&pair, &secret).await.expect("known");
+    assert!(found.roles.is_empty() && found.permission_sets.is_empty());
+    assert_eq!(
+        count(
+            &pair,
+            "SELECT count(*) FROM agents WHERE key_id = 'key:bot'"
+        )
+        .await,
+        0
+    );
+    change(
+        &manager,
+        &emptied["version"],
+        json!({"team": "blue"}),
+        StatusCode::OK,
+    )
+    .await;
 }
 
 /// An agent's token, its permission sets set to `sets` by `admin`.

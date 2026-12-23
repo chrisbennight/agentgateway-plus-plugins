@@ -32,7 +32,7 @@ use super::{AdminState, Answer, Once, agents, body, change, failed, now, number,
 use crate::budgets::{ADD_BUDGET_UNLESS_SAME_PERIODS, budget_parameters};
 use crate::check::identity::{MAX_IDENTITY_BYTES, MAX_ROLES};
 use crate::config::{AdminRole, BudgetEntry};
-use crate::keys::{KEY_PREFIX, hash, hint, holds_secret, key_id, valid_name};
+use crate::keys::{KEY_PREFIX, hash, hint, key_id, valid_name};
 use crate::ledger::OwnerKind;
 use crate::period::Zone;
 use crate::revisions::{Area, bump};
@@ -84,10 +84,17 @@ pub struct NewKey {
 }
 
 /// Tells a field given as null, which clears it, from a field left out, which stays.
-fn given<'de, D: Deserializer<'de>>(
+fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> std::result::Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(deserializer).map(Some)
+) -> std::result::Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Reads a field that cannot be empty, so that null is refused and not taken as left out.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// A change to a key: each field given replaces the key's, and each left out stays.
@@ -99,14 +106,18 @@ pub struct KeyChange {
     pub team: Option<Option<String>>,
     #[serde(default, deserialize_with = "given")]
     pub organization: Option<Option<String>>,
-    pub roles: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "given")]
+    pub roles: Option<Option<Vec<String>>>,
     #[serde(default, deserialize_with = "given")]
     pub expires_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
     pub model_access: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
     pub tool_access: Option<bool>,
     #[serde(default, deserialize_with = "given")]
     pub dashboard_role: Option<Option<String>>,
-    pub permission_sets: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "given")]
+    pub permission_sets: Option<Option<Vec<String>>>,
 }
 
 /// A replacement of a key's secret.
@@ -150,19 +161,8 @@ fn invalid(message: impl Into<String>) -> StoreError {
 }
 
 fn owner_id(id: Option<String>) -> Result<Option<String>> {
-    id.map(|id| checked_owner(&id).map(str::to_owned))
+    id.map(|id| store::checked_id(&id).map(str::to_owned))
         .transpose()
-}
-
-/// A team or organization id that a request names. It is kept for good, so it must not be a
-/// key's secret; the refusal does not repeat it.
-fn checked_owner(id: &str) -> Result<&str> {
-    if holds_secret(id) {
-        return Err(invalid(
-            "a team or organization id must not hold a key's secret",
-        ));
-    }
-    store::checked_id(id)
 }
 
 fn checked_roles(roles: Vec<String>) -> Result<Vec<String>> {
@@ -175,10 +175,6 @@ fn checked_roles(roles: Vec<String>) -> Result<Vec<String>> {
             "roles must be at most {MAX_ROLES} names of 1 to {MAX_IDENTITY_BYTES} bytes without \
              NUL characters"
         )));
-    }
-    // A role is kept for good too.
-    if roles.iter().any(|role| holds_secret(role)) {
-        return Err(invalid("a role name must not hold a key's secret"));
     }
     Ok(roles)
 }
@@ -633,7 +629,7 @@ pub async fn change_key(
         settings.org = owner_id(org)?;
     }
     if let Some(roles) = change.roles {
-        settings.roles = checked_roles(roles)?;
+        settings.roles = checked_roles(roles.unwrap_or_default())?;
     }
     if let Some(expires_at) = change.expires_at {
         settings.expires_at = expiry(expires_at)?;
@@ -644,7 +640,7 @@ pub async fn change_key(
         settings.dashboard_role = checked_dashboard_role(role)?;
     }
     if let Some(sets) = change.permission_sets {
-        settings.permission_sets = checked_sets(&sets)?;
+        settings.permission_sets = checked_sets(&sets.unwrap_or_default())?;
     }
     one_kind_of_access(&settings)?;
     require(full_admin, settings.admin_access())?;
@@ -749,7 +745,7 @@ pub async fn create_team(
     actor: &Actor,
     id: &str,
 ) -> Result<Value> {
-    let id = checked_owner(id)?;
+    let id = store::checked_id(id)?;
     store::lock_budgets(transaction).await?;
     if store::create_owner_seen_first(transaction, actor, OwnerKind::Team, id, zone)
         .await?
