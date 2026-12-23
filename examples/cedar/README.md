@@ -7,13 +7,12 @@ They are for the Cedar policy service ([`crates/cedar-pdp`](../../crates/cedar-p
 which loads [`schema.cedarschema`](schema.cedarschema) and every `*.cedar` file in
 [`policies/`](policies) and refuses to start if any policy fails validation against the schema.
 In the Compose stack, run `docker compose kill --signal SIGHUP cedar-pdp` after changing a file
-here (the schema or a policy) to put the change in use without a restart; the stack mounts this
-whole directory, so a file an editor replaces is seen too; a set that fails validation is refused and the
-previous one kept.
+here to put the change in use without a restart (see [Changing policies while the service
+runs](../../crates/cedar-pdp/README.md#changing-policies-while-the-service-runs)).
 
 | File | Policy id | Rule |
 |---|---|---|
-| [`policies/general.cedar`](policies/general.cedar) | `general-models` | Everyone may chat with (chat completions, the Responses API, or Anthropic messages), embed with, generate and edit images, synthesize speech, transcribe audio, and list the models in the `general` group. |
+| [`policies/general.cedar`](policies/general.cedar) | `general-models` | Everyone may chat with (chat completions, the Responses API, or Anthropic messages), embed with, generate and edit images, synthesize speech, transcribe audio, use live voice with, and list the models in the `general` group. |
 | [`policies/expensive.cedar`](policies/expensive.cedar) | `expensive-model-ml-platform` | Only the `ml-platform` team may use `frontier-large`. |
 | [`policies/kserve.cedar`](policies/kserve.cedar) | `kserve-fraud-detector-researchers` | Only users with the `researcher` role may run (`infer`) or list the KServe model `fraud-detector`. |
 | [`policies/mcp.cedar`](policies/mcp.cedar) | `mcp-docs-everyone` | Everyone may use every tool of the MCP server `docs`. |
@@ -51,5 +50,5 @@ version, and exits 0. CI runs it, and the test `crates/cedar-pdp/tests/examples.
 that the rules decide as the table says for the demo users. The end-to-end test
 `cedar_policies_decide_who_uses_which_model_and_server` in
 [`crates/behaviour-tests`](../../crates/behaviour-tests/README.md) checks each model decision
-again through the running Compose stack, with real Keycloak tokens; the MCP rules are checked
-only by `tests/examples.rs`.
+again through the running Compose stack, with real Keycloak tokens, and CI runs the MCP demo with
+its API key.

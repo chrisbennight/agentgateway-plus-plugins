@@ -2,8 +2,8 @@
 
 Answers access questions such as "may this user chat with this model?" or "may this user call
 this MCP tool with these arguments?" by evaluating [Cedar](https://www.cedarpolicy.com/) policies.
-The companion service asks it before every model call and again before each server attempt, using
-the
+The companion service asks it before every model call and again before each server attempt, and
+for every MCP tool call and tool list, using the
 [OpenID AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0.html), so the
 policy engine can be swapped later without changing the companion service.
 
@@ -45,8 +45,7 @@ policy id:
   `permit` with one permits nothing, so tools that only it permits are not listed;
 - a schema that does not declare the entity types `User`, `Team`, `Organization`, and `Model`, or
   any of the actions `chat`, `responses`, `speech`, `realtime`, `transcribe`, `generate_image`, `edit_image`, `embeddings`, `messages`, `infer`, `list` applying to
-  `User` and `Model` (a schema written before the audio actions existed must add them, even if no policy
-  allows it, or the service does not start);
+  `User` and `Model` (declare every action, even if no policy permits it);
 - a schema that does not accept the entities the service builds from requests, for example one
   that requires a `Model` attribute the mapping never sets (checked for every action, with and
   without the optional team, organization, roles, and server);
@@ -82,8 +81,9 @@ version; a request already being answered finishes with the set it started with.
 fails, the service keeps answering from the set it had, and logs an error that names the problem
 the same way a refused startup does. Nothing else changes: the companion service and agentgateway
 need no restart and no new configuration, because they only ask questions and do not keep
-decisions. A restart also loads the current files, but the service refuses every check while it is
-down.
+decisions. A restart also loads the current files; with two copies, [restart one at a
+time](../../docs/operating.md#restarting-the-policy-service), because every request that needs a
+decision is refused while none is running.
 
 In a container, mount the directory holding the schema and policies rather than single files,
 as the examples below and the Compose stack do: a file mounted on its own stays the old file
@@ -98,7 +98,7 @@ cut off between two policies would pass with the later policies missing.)
 | Method and path | Purpose |
 |---|---|
 | `POST /access/v1/evaluation` | One access question. |
-| `POST /access/v1/evaluations` | Several questions in one call, used to filter the model list. |
+| `POST /access/v1/evaluations` | Several questions in one call, used to filter the model list and MCP tool lists. |
 | `GET /.well-known/authzen-configuration` | AuthZEN metadata: `policy_decision_point`, `access_evaluation_endpoint`, `access_evaluations_endpoint`. |
 | `GET /healthz` | `{"status": "ok", "policy_version": "..."}` once the policies are loaded. |
 
@@ -341,13 +341,11 @@ versions refused every tool, argument and type that the schema does not declare.
 - The [example policies](../../examples/cedar/policies/mcp.cedar) now require a reason for closing a
   ticket. If you use them as they are and do not want that, remove `mcp-tickets-close-with-reason`.
 
-[`tests/fixtures/schema.cedarschema`](tests/fixtures/schema.cedarschema) is the schema for this
-model. The policies in [`tests/fixtures/policies`](tests/fixtures/policies) are test examples:
-everyone may use the general models, only the `ml-platform` team may use an expensive model, and
-only users with the `researcher` role may run inference on a KServe model.
+### Example policies
 
-The examples in [`examples/cedar`](../../examples/cedar/README.md) are a fuller version, written
-for the example Keycloak users and with two example MCP servers; `tests/examples.rs` checks them.
+[`examples/cedar`](../../examples/cedar/README.md) has a schema and policies for the example
+Keycloak users, with MCP servers; `tests/examples.rs` checks them. The smaller set in
+[`tests/fixtures`](tests/fixtures), used in the commands on this page, has rules for models only.
 
 ### Example
 
@@ -367,7 +365,8 @@ curl -s 127.0.0.1:8180/access/v1/evaluation -H 'content-type: application/json' 
 
 ## Logs
 
-Logs go to standard error. At `info` the service logs startup, the policy version, and shutdown.
+Logs go to standard error. At `info` the service logs startup, each reload with its policy version,
+warnings about policies, requests over the size limit, and shutdown.
 At `debug` it logs one line per request (method, route name, status, time taken) and one line per
 decision (decision and reason). Methods and routes that are not this service's own are logged as
 `other`. Logs never contain request bodies, tokens, request IDs, or any other value from the
@@ -400,7 +399,8 @@ on the loopback address only, for local testing.
 
 ## Latency
 
-`cargo run --release -p cedar-pdp --example latency` times checks against the example policies.
+`cargo run --release -p cedar-pdp --example latency` times checks against the policies in
+`tests/fixtures`.
 Measured on an Apple M6 (12 cores, 24 GB, macOS 27.0.1), Rust 1.99.0, release build:
 
 | Case | Median | p99 |

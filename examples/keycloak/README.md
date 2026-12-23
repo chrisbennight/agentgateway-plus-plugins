@@ -1,7 +1,7 @@
 # Example identity provider: Keycloak
 
 **Not for production.** This runs Keycloak 26.8.2 in development mode with its built-in file
-database, and imports a realm whose user passwords and client secret are published in this
+database, and imports two realms whose user passwords and client secrets are published in this
 repository. Change every password and secret before using any part of it elsewhere.
 
 It gives the examples an OAuth identity provider that needs no external account: demo users sign
@@ -89,17 +89,11 @@ Checked on 2026-12-08 against this image: alice's token had header
 
 ### Separate API audiences
 
-Use `agw-plus-demo-cli` for model calls. For the admin page or API, change the sign-in
-command above to use `client_id=agw-plus-admin-cli`. A role alone cannot make a model
+Use `agw-plus-demo-cli` for model calls. The admin page has [its own
+sign-in](../../docs/operating.md#ports-and-access) in the browser. For the admin API, change the
+sign-in command above to use `client_id=agw-plus-admin-cli` and sign in as erin or frank. A role alone cannot make a model
 token valid for admin. The example admin client uses the same demo-only password grant.
 
-To upgrade an existing realm, add the `agw-plus-admin-audience` client scope with an
-Audience mapper whose **Included Custom Audience** is the public admin URL
-(`http://127.0.0.1:9200` locally). Give the new admin client that default scope and
-`agw-plus-identity`. Enable the `at+jwt` header. Keep the gateway audience scope only
-on the model client. Remove the old shared audience from the companion's admin issuer
-and configure the [resource URLs and aliases](../../docs/design.md#token-audiences).
-Request fresh tokens. Existing model tokens will no longer work for admin.
 
 Keycloak requires the requesting client ID for exchange, so the model API also accepts
 `agw-plus-gateway`. Keep using `audience` for the downstream client IDs. Both `audience`

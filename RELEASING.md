@@ -15,7 +15,7 @@ signed release image, pinned in [`deploy/agentgateway.image`](deploy/agentgatewa
 The release workflow is [`.github/workflows/release.yml`](.github/workflows/release.yml). Pushing
 a tag that starts with `v` starts it.
 
-## Before the first release: protect release tags
+## Protect release tags
 
 A pushed tag runs the release workflow as it is written in the tagged commit. Anyone who can push
 a `v*` tag could therefore tag a commit that is not on `main`, with a workflow edited to skip the
@@ -38,7 +38,7 @@ Rulesets:
 | "Release tags are permanent" | Restrict updates, Restrict deletions, Block force pushes | Nobody, not even admins |
 | "Only the owner and the project app create release tags" | Restrict creations | The Repository admin role and the project's GitHub App (app ID 4398273) |
 
-Check them before the first release, and recreate them with the same settings if they are ever
+Check them before each release, and recreate them with the same settings if they are ever
 removed: a person without bypass must be refused when pushing a `v*` tag, and nobody can move or
 delete one.
 
@@ -78,7 +78,7 @@ Nothing becomes the release until every check has passed:
 
 1. **The tag.** It must be a version (`v0.2.0` or `v0.2.0-rc.1`), match `Cargo.toml`, and point
    to a commit on `main`. (A guard against mistakes only; see
-   [Before the first release](#before-the-first-release-protect-release-tags).)
+   [Protect release tags](#protect-release-tags).)
 2. **agentgateway's signature.** The image in `deploy/agentgateway.image` must carry a cosign
    signature from agentgateway's own release workflow for that exact version (identity
    `https://github.com/agentgateway/agentgateway/.github/workflows/release.yml@refs/tags/<version>`,
@@ -86,7 +86,8 @@ Nothing becomes the release until every check has passed:
 3. **Build once.** Both services are compiled and run on native x86-64 and ARM64 runners.
    Buildx assembles the binaries into two multi-platform indexes. Both indexes are pushed to GHCR by digest only, without a tag, so
    nobody can find them by version yet. Every later step uses these exact digests.
-4. **Vulnerability scan** ([`deploy/scan-image.sh`](deploy/scan-image.sh)), after
+4. **Vulnerability scan** ([`deploy/scan-platforms.sh`](deploy/scan-platforms.sh), which runs
+   [`deploy/scan-image.sh`](deploy/scan-image.sh) for each platform), after
    [`deploy/verify-trivy-image.sh`](deploy/verify-trivy-image.sh) has checked that the pinned
    Trivy image carries the signature of Trivy's own release workflow. It checks that each index names exactly one Linux image for each architecture, then writes each platform image's
    SBOM (a list of everything inside the image, in CycloneDX format) and scans it with Trivy. Any
@@ -101,15 +102,18 @@ Nothing becomes the release until every check has passed:
    The workflow first checks that the stack resolves to those digests and to the verified
    agentgateway image. It repeats the authenticated request scenario with the same images
    and the local Navikt provider in place of Keycloak.
-   The [MCP sign-in test](crates/behaviour-tests/tests/compose/mcp.rs) uses Compose for the identity provider and the browser when needed. It runs the companion and Cedar from the test build. It checks the grants through the pinned gateway and does not test the release images for those two services.
+   One of the [MCP tests](crates/behaviour-tests/tests/compose/mcp.rs),
+   `human_and_service_grants_reach_the_same_tool`, runs the companion service and the Cedar policy
+   service from the test build, so it does not test the release images. The other container tests in
+   that file do.
 6. **Sign and attest.** Only after steps 4 and 5 pass: each image is signed with keyless cosign,
    and gets a signed SLSA build provenance attestation and a signed SBOM attestation per platform (GitHub
    artifact attestations, also stored next to the image in GHCR). The workflow then runs
    `deploy/verify-release-image.sh` on each image, as described below, and stops if it fails.
 7. **Tag.** The images get their version tags; the workflow checks that each tag points to the
    tested digest.
-8. **GitHub release**, with `images.json` attached (the tag, the commit, and both image
-   references by digest), and notes listing the image digests, the agentgateway image and its
+8. **GitHub release**, with `images.json` attached (the tag, the commit, and the references of both
+   images and of agentgateway's by digest), and notes listing the image digests, the agentgateway image and its
    digest, and the fact that agentgateway publishes no SBOM
    ([agentgateway issue 4287](https://github.com/agentgateway/agentgateway/issues/4287)).
 
@@ -120,8 +124,8 @@ under Actions, "Release". "Re-run failed jobs" re-runs only the failed jobs and 
 and keeps the image digests the build job recorded; never use "Re-run all jobs", which would build
 new images with new digests.
 
-- **"Check the tag and verify agentgateway's signature", "Build the images and push them by
-  digest", "Scan the images for known vulnerabilities", or "End-to-end tests against the images
+- **"Check the tag and verify agentgateway's signature", "Compile and run both services on" either
+  processor type, "Build the images and push them by digest", "Scan the images for known vulnerabilities", or "End-to-end tests against the images
   being released".** Nothing was published: at most, untagged and unsigned images sit in GHCR, and
   nobody can find them by version. Fix the cause on `main` and release a new version (or a new
   pre-release, such as `v0.2.0-rc.2`). The untagged images can be deleted from each package's

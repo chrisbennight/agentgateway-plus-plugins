@@ -1,8 +1,7 @@
 # Example companion service settings
 
 **Not for production.** Host names are the placeholders of the other examples, every connection
-is plain HTTP on the examples' private networks, and the budgets and prices are made up for the
-demo.
+is plain HTTP on the examples' private networks, and the budget is made up for the demo.
 
 These are the settings the Compose stack ([`compose.yaml`](../../compose.yaml)) gives the
 companion service ([`crates/companion`](../../crates/companion/README.md)):
@@ -12,14 +11,14 @@ companion service ([`crates/companion`](../../crates/companion/README.md)):
   with their models pending until an admin approves them; see
   [Model groups](../../crates/companion/README.md#model-groups)), asks the Cedar policy service
   loaded with [the example policies](../cedar/README.md), turns on the admin interface for the
-  demo admins of [the example Keycloak realm](../keycloak/README.md), and gives the `ml-platform`
-  team its demo budget.
+  demo admins of [the example Keycloak realm](../keycloak/README.md), accepts sign-in and API keys
+  for the [MCP demo](../mcp/README.md), and gives the `ml-platform` team its demo budget.
 
 The settings hold no prices: the companion service charges every request from its usage counts
 at the prices saved in its own price catalog through the admin interface (see
 [Prices](../../crates/companion/README.md#prices)). Until a model's provider route has a price,
 its usage is served and recorded as unpriced.
 
-[The first slice](../../crates/companion/README.md#the-first-slice) in the companion service's
-README explains how the settings fit together, and its [Settings](../../crates/companion/README.md#settings)
-section describes every setting.
+[The example settings](../../crates/companion/README.md#the-example-settings) in the companion
+service's README says what the demo users may do with them, and its
+[Settings](../../crates/companion/README.md#settings) section describes every setting.

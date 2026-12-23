@@ -1,6 +1,5 @@
-// Everyone who is signed in may chat with (through chat completions, the Responses API, or
-// Anthropic messages), embed with, and list the general models, such as general-chat and
-// general-embed.
+// Everyone who is signed in may use the general models, such as general-chat and general-embed, for
+// everything but KServe inference, and see them in the model list.
 @id("general-models")
 permit (
   principal,

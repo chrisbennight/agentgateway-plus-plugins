@@ -1,5 +1,9 @@
 # Ledger prototype: setup, results, and verdict
 
+**This is the record of an early experiment.** The service that ships is
+[`crates/companion`](../crates/companion/README.md); limits here, such as the 300 ms check timeout,
+are the experiment's.
+
 Before building the companion service, a throwaway prototype of its spending ledger and audit log
 was measured under load to check that the [budget design](design.md#budgets) works: check every
 budget that applies in Postgres and write an audit record before each answer, then charge each

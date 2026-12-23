@@ -12,7 +12,7 @@ This project is an LLM gateway made of three parts:
   policies. The companion service calls it over AuthZEN (the OpenID Authorization API 1.0), so the
   policy engine can be replaced later without changing the companion service.
 
-Both services will be written in Rust (see [Language](#language)).
+Both services are written in Rust (see [Language](#language)).
 
 agentgateway calls the companion service using Envoy's external authorization protocol (gRPC
 `ext_authz`). Because that protocol is widely used and stable, the companion service can later run
@@ -21,8 +21,7 @@ behind Envoy or another gateway that supports it.
 Items marked **tested** were verified on agentgateway v1.8.1, the image pinned in
 [`deploy/agentgateway.image`](../deploy/agentgateway.image), on 2026-12-04, 2026-12-05, and 2026-12-07. The
 behaviour tests in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) recheck the items
-listed in that README against the pinned image; the remaining behaviour-test issues add tests for
-the other items, such as token exchange and custom prices.
+listed in that README against the pinned image.
 
 ## Outcomes
 
@@ -82,7 +81,7 @@ the other items, such as token exchange and custom prices.
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges each request afterward from the usage counts in agentgateway's report (see [Budgets](#budgets)). |
 | Prices | The companion service keeps the price catalog requests are charged by: a price per provider route (a model through one server label), with versions, history and scheduled changes, changed through its admin API and applied at every instance without a restart (tested). agentgateway's own model catalog (`config.modelCatalog`) shapes only its own cost metric. |
-| Admin interface | The companion service serves an HTTP JSON API (described in OpenAPI) and a small web page for budgets, users, teams, and organizations (and, in the API, the model registry and the price catalog), on a dedicated listener separate from model requests. Admins sign in with separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims on an allow list grant the admin role, which can make changes, or the viewer role, which can only read. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
+| Admin interface | The companion service serves a dashboard, an HTTP JSON API (described in OpenAPI) and an MCP interface for agents, on a dedicated listener separate from model requests. People sign in to the dashboard in a browser. Programs send separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims that a [role mapping](../crates/companion/README.md#role-mappings) names grant a role. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | Model registry | Models, their groups and their provider routes are data in the companion's database, changed through the admin API. A model is served only once an admin approves it; every instance applies an approval within about a second, without a restart or a change to agentgateway's configuration when the model's group already has its route (tested). A new deployment imports the settings file's groups once, with their models pending approval. Models callers asked for that the registry lacks, and server labels with no provider route, are listed so the registry and agentgateway's configuration cannot drift apart silently. |
 | Cedar decisions for MCP tools | The companion service checks each request through `mcpGuardrails`, for clients of current and older protocol versions. Cedar decides every `tools/call` and filters each `tools/list` for the signed-in caller. The companion records each call and each list. See [How Cedar decides MCP requests](#how-cedar-decides-mcp-requests). |
@@ -441,8 +440,8 @@ The [checked MCP listener](../examples/agentgateway/README.md#mcp-listener) uses
   `/.well-known/oauth-protected-resource/<path>`, where the metadata (RFC 9728) names the
   resource and the issuer as its authorization server. Without `resourceMetadata.resource`, the
   resource and the metadata URL are built from the request's `Host` header, so a deployment must
-  always set the resource. The metadata also carries a fixed `mcp_protocol_version: 2025-06-18`,
-  which is not part of RFC 9728. The caller's token does not reach the MCP servers.
+  always set the resource. The metadata also carries an `mcp_protocol_version`, which is not part of
+  RFC 9728: `2025-06-18` by default, and 2026-07-28 in the example. The caller's token does not reach the MCP servers.
 - **Direct sign-in.** Setting `mcpAuthentication.clientId` causes the pinned image to advertise the gateway as the authorization server, whether or not `provider` is set. Omit both fields and register clients directly with the identity provider. Any metadata overrides must still specify the configured issuer and resource. The tested route uses `/mcp` and serves metadata at `/.well-known/oauth-protected-resource/mcp`. Match the public resource path to this route because the gateway constructs its challenge URL from the configured authority and the request path.
 - **The policy hook sees every tool call** (tested). An `mcpGuardrails` processor of kind
   `remote` calls the `ExtMcp` gRPC service (`ext_mcp.proto`) before each `tools/call`, with the
@@ -460,8 +459,8 @@ The [checked MCP listener](../examples/agentgateway/README.md#mcp-listener) uses
   `policies.http.requestTimeout` refuses a tool call with JSON-RPC error -32603
   `guardrail check failed` before any server is called; a failing tool-list hook, which runs on
   the servers' answers, gets the client the same error instead of the list. Without
-  that setting agentgateway waits up to 10 seconds (its source sets this default), so the
-  deployment sets a short timeout. On this processor, `failOpen` lets requests through and must
+  that setting agentgateway waits up to 10 seconds (its source sets this default). The example sets
+  2 seconds for calls and 10 for everything else. On this processor, `failOpen` lets requests through and must
   not be used. The MCP backend has a setting of the same name, which only leaves out servers that
   fail; the example sets that one to `failOpen`.
 - **Each server can get its own credential** (tested). A target's `policies.backendAuth.key`
@@ -493,8 +492,8 @@ The [checked MCP listener](../examples/agentgateway/README.md#mcp-listener) uses
 
 ## How Cedar decides MCP requests
 
-The companion service is the `ExtMcp` service of an `mcpGuardrails` processor that runs on
-every MCP request and again on each tool list (tested end to end against the pinned image, the
+The companion service is the `ExtMcp` service of the `mcpGuardrails` processors that run on
+every MCP request that can reach a server, and again on each tool list (tested end to end against the pinned image, the
 companion service, and the example Cedar policies: `companion::mcp`).
 
 - **Vocabulary.** Each tool is a Cedar action `<server>/<tool>` on resource
@@ -592,8 +591,8 @@ ever come from the route check, because the group routes match any path under `/
 - A request that names a model in no group is refused, whatever header it carries (tested).
 - A request that names no model is allowed only on a fixed list of exact paths: `/v1/models` and
   `/models`, and KServe's server-level `/v2`, `/v2/health/live`, and `/v2/health/ready`. Their
-  exact-path routes go to the companion service. The check removes any group and request id
-  header the caller sent (`headers_to_remove` in the allowing answer), so only those routes can
+  exact-path routes go to the companion service. The check sets a new request id and removes any
+  group and routed-model header the caller sent (`headers_to_remove` in the allowing answer), so only those routes can
   match (tested). Any other request that names no model is refused (tested, with a forged group
   header, for `GET /v1/foo`, `GET /v2/repository/index`, `GET /v2/models/`, and a chat request
   without a model).
@@ -766,8 +765,9 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
 - **The companion service's ports** (checks on 9000, cost reports on 4317, HTTP on 9100) have no
   sign-in of their own: a check request carries the identity agentgateway verified, and a cost
   report charges budgets. In the Compose stack they listen on every interface of the companion's
-  container, and the containers sharing a network with it are agentgateway, the collector and
-  Keycloak (`gateway-private`) and Postgres and the Cedar policy service (`companion-private`).
+  container, and the containers sharing a network with it are agentgateway, the collector,
+  Keycloak and, with the `mcp` profile, the tools gateway `agentgateway-mcp`
+  (`gateway-private`), and Postgres and the Cedar policy service (`companion-private`).
   The ordinary model servers cannot reach them (`compose::` stack test). Anything that can reach them
   must be trusted like the gateway itself.
 - **The admin interface from the containers beside the companion service.** In the Compose
@@ -801,8 +801,9 @@ blocks users and teams, so it is closed to everyone but admins:
   with the algorithms that key is for; the issuer, audience, expiry, and start of validity; and
   the accepted token types per issuer, as for callers. Keys are cached and fetched again after 15
   minutes or for an unknown key (at most once a minute); when they cannot be had, it refuses with
-  503 rather than guess. Only a claim value on the allow list (`sign_in.admin_claims`) grants a
-  role: admin (every permission) or viewer (only the permission to read). Every API operation
+  503 rather than guess. Only a claim value that a [role
+  mapping](../crates/companion/README.md#role-mappings) names grants a role; the mappings are in the
+  database, filled from `sign_in.admin_claims` at the first start. Every API operation
   names the permission it needs. Every API endpoint refuses a request without a
   valid token with 401, a valid token without a listed claim with 403, and a viewer on every
   changing endpoint with 403 (tested for every endpoint the OpenAPI document lists, against
@@ -816,7 +817,8 @@ blocks users and teams, so it is closed to everyone but admins:
   the target the admin read, so the record says exactly what it replaced.
 - **Changes apply at once, or within about a second.** Blocked flags are read at every gateway
   check and budgets at every server check, so those changes apply at every instance from the
-  first check that starts after the API answers. Lifted refusals are held in memory by each
+  first check that starts after the API answers. The model registry, prices and role mappings are
+  held in memory by each
   instance and read again when their data revision moves (each instance reads the revisions twice
   a second), so they apply at every instance within about a second; a request checked in that
   second may still see the previous state.
@@ -831,7 +833,7 @@ remain Enterprise-only and builds what it needs in its own services.
 
 ## Language
 
-Both services will be written in Rust.
+Both services are written in Rust.
 
 - Cedar's main implementation is the Rust `cedar-policy` crate, including its policy validator. The
   Cedar policy service validates policies against a schema at startup. In Go's `cedar-go`, schema
@@ -868,8 +870,7 @@ its database writes (group commit) and needs storage with low, steady flush time
 Cedar policy service, the two checks added 1.3 to 1.6 ms at the median and 2.7 to 13.8 ms for
 the slowest 1% with one request at a time, and 7.2 to 7.3 ms and 15 to 29 ms at 64 concurrent
 requests (7,015 and 7,340 requests per second), in two runs ten minutes apart. One of the two
-runs had 143 refusals by agentgateway's 300 ms check timeout, in bursts; see
-[the companion service's README](../crates/companion/README.md#with-the-cedar-policy-service).
+runs had 143 refusals, in bursts, by the benchmark's 300 ms check timeout.
 
 **Target.** The gateway check and the server check together add at most 10 ms at the median and
 50 ms for the slowest 1% of requests at 64 concurrent requests, with at least 5,000 requests per
@@ -889,8 +890,7 @@ Matching the size of the companion's audit rows reduced prototype throughput by 
 Adding the five corresponding indexes cost a further 16–19%. Keep the indexes for decision
 IDs, charging and administrator lookups. Reading the model from the request and passing
 identity information did not explain the whole gap. See the
-[benchmark conditions and results](../crates/companion/README.md#measurements-on-a-quieter-host)
-and [comparison experiments](../crates/companion/README.md#why-the-prototype-is-faster).
+[benchmark conditions and results](../crates/companion/README.md#speed).
 
 ## Order of work
 

@@ -21,7 +21,7 @@ You need:
 
 ## Run the checks
 
-These are the same checks CI runs on every pull request. For a branch without one, start the CI
+CI runs these checks, and more, on every pull request. For a branch without one, start the CI
 workflow by hand from the Actions tab:
 
 ```sh
@@ -34,14 +34,15 @@ cargo deny check
 To fix formatting, run `cargo fmt --all`.
 
 The behaviour tests check the agentgateway features this project relies on, using the image
-pinned in `deploy/agentgateway.image` against fake servers, so they need no accounts and, once the
-image has been pulled on the first run, no internet access. They need Docker:
+pinned in `deploy/agentgateway.image` against fake servers, and the companion service with a real
+Postgres. They need Docker but no accounts and, once the images have been pulled on the first run,
+no internet access:
 
 ```sh
 cargo test -p behaviour-tests --locked
 ```
 
-See [crates/behaviour-tests/README.md](crates/behaviour-tests/README.md) for what each test covers.
+See [crates/behaviour-tests/README.md](crates/behaviour-tests/README.md) for what the tests cover.
 
 ### End-to-end tests
 

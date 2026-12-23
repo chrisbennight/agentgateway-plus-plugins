@@ -1,6 +1,7 @@
 # System design, version 1
 
-**Status: for the owner's design review.** This document says how the companion will deliver the
+**Status: built.** This was the plan. Where the service differs from it, the code and the
+[companion service's README](../../crates/companion/README.md) are right. It says how the companion delivers the
 approved product specification (`docs/spec/product.md`, pull request
 [#162](https://github.com/chrisbennight/agentgateway-plus-plugins/pull/162)); requirement
 identifiers such as PRC-5 refer to it, and its Decisions section is binding. The visual design of

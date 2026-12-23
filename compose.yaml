@@ -1,4 +1,4 @@
-# The first working slice as one Docker Compose stack. NOT FOR PRODUCTION as it stands: it runs
+# The example stack for Docker Compose. NOT FOR PRODUCTION as it stands: it runs
 # the example identity provider with published demo passwords, the mock model servers, and plain
 # HTTP everywhere. Start it from the repository root:
 #
@@ -6,7 +6,8 @@
 #   docker compose up --wait
 #
 # (`docker compose --profile mcp up --wait` adds MCP servers for agents, see examples/mcp/README.md)
-# and stop it, removing every container, network, and volume, with `docker compose down -v`.
+# and stop it, removing every container, network, and volume, with `docker compose down -v`
+# (`docker compose --profile mcp down -v` if the MCP servers run too).
 # The README's "Quick start" section shows how to sign in and send requests.
 #
 # What runs, in start order:
@@ -28,8 +29,9 @@
 #                         three public MCP servers, one with a small database
 #   agentgateway-mcp      a second agentgateway, which serves their tools on 127.0.0.1:3100
 #
-# Networks: only agentgateway (3000 for models, 9200 for the companion admin interface)
-# and Keycloak (8080 for demo sign-in) are published, and only on 127.0.0.1.
+# Networks: only agentgateway (3000 for models, 9200 for the companion admin interface),
+# agentgateway-mcp (3100 for tools) and Keycloak (8080 for demo sign-in) are published, and only
+# on 127.0.0.1.
 # The companions keep outgoing access to identity and price providers on admin-edge.
 # Only the gateway publishes their shared listener. Internal networks connect the stack:
 # `gateway-private` joins agentgateway to the companion service, the collector, and Keycloak;
@@ -47,7 +49,7 @@
 # digests as pull requests. The agentgateway image is the one in
 # deploy/agentgateway.image, the single place the project pins it. Compose cannot read an image
 # reference from a file, so it is repeated below, and a test
-# (`compose::compose_runs_the_pinned_agentgateway_image` in crates/behaviour-tests) fails if the
+# (`compose_runs_the_pinned_agentgateway_image` in crates/behaviour-tests) fails if the
 # two ever differ. It is not in the environment file, because a copied .env would silently keep
 # an old image after the pin changes.
 name: agw-plus

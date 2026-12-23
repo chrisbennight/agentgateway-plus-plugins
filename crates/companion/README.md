@@ -10,7 +10,10 @@ The service agentgateway calls before each request and before each server attemp
 - its Postgres schema and migrations, applied at startup;
 - the model list, showing each caller only the models the policies let them use (see
   [The model list](#the-model-list));
-- health, readiness, and Prometheus metrics over HTTP, and the HTTP routes later work fills in;
+- health, readiness, and Prometheus metrics over HTTP;
+- checks of MCP tool calls and tool lists (see [The MCP hook](#the-mcp-hook));
+- an admin interface: a dashboard, an HTTP API and an MCP interface (see
+  [The admin interface](#the-admin-interface));
 - a container image.
 
 ## Running
@@ -25,6 +28,7 @@ cargo run --release -p companion -- --config companion.toml
 | `--check` | | Check the settings file and exit. |
 | `--ready` | | Ask the running service (at the HTTP address in the settings) whether it is ready, and exit with success only if it is. The container image uses this as its health check. |
 | | `COMPANION_DATABASE_PASSWORD` | The database password, if Postgres needs one. Passwords are never read from the settings file; a database URL there that contains one is refused. |
+| | `COMPANION_SIGN_IN_CLIENT_SECRET` | The client secret for [browser sign-in](#browser-sign-in). Required when that is configured. |
 
 ## Settings
 
@@ -75,7 +79,7 @@ roles = "roles"               # Only a flat list of strings grants roles, includ
 issuer = "https://issuer.example"
 claim = "roles"
 value = "gateway-admin"
-role = "admin"                # "admin" may make changes, "viewer" may only read
+role = "admin"                # or another role, see "Role mappings" below
 
 [[sign_in.issuers]]           # optional: an issuer whose tokens have other types
 issuer = "https://legacy.example"
@@ -117,6 +121,7 @@ interval_seconds = 3600       # optional: how often to read it, 1 to 604800; hou
 [admin]                       # optional: the admin interface; left out, there is none
 resource = "https://admin.example"
 listen = "127.0.0.1:9200"     # optional; this machine only by default
+mcp_agents_only = false       # optional: true accepts only agents' tokens at /mcp
 
 [[admin.issuers]]             # whose access tokens admins sign in with
 issuer = "https://issuer.example"
@@ -129,6 +134,7 @@ public_url = "https://gateway-admin.example"   # the one address people open the
 issuer = "https://issuer.example"   # the identity provider; must also be in admin.issuers
 client_id = "gateway-admin"   # the companion's client at the identity provider
 display_name = "Example ID"   # shown on the sign-in page as "Sign in with Example ID"
+# additional_scopes = ["profile"]   # optional: scopes to request beside openid
 idle_minutes = 30             # optional: a session ends after this long without use
 max_hours = 12                # optional: and this long after signing in, at most 720
 # The client secret is read from COMPANION_SIGN_IN_CLIENT_SECRET, never from this file.
@@ -149,14 +155,15 @@ mode = "record"               # off, record (the default) or require
 [mcp.tool_reviews.servers]    # optional: MCP servers with a mode of their own
 payments = "require"
 
+# [live_voice]                # optional; see "Live voice" below
+
 [log]
 level = "info"                # optional: error, warn, info, debug, or trace
 ```
 
-Unknown settings are refused, so a misspelt setting cannot silently fall back to a default. An error names the file, the line and column, and one of
-these categories: invalid syntax, wrong type, unknown
-setting, missing setting, or invalid value (or, for the checks the service adds, the rule
-broken). It never repeats the file's text, the parser's message, or a configured value.
+Unknown settings are refused, so a misspelt setting cannot silently fall back to a default. An
+error names the file, the line and column, and what kind of mistake it is. It never repeats the
+file's text or a configured value.
 
 ## Live voice
 
@@ -246,21 +253,20 @@ agentgateway calls the same service at two points, told apart by the policy's
 and `server: <label>` for the check before each attempt at that server. Both run the same steps,
 in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 
-| Step | Interface | What runs now | Completed by |
-|---|---|---|---|
-| Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. | |
-| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). | |
-| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group in the model registry and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model the registry lacks, one pending approval, and a disabled one get 403 (`model_not_registered`, `model_pending_approval`, `model_disabled`) with the model recorded (see [Model groups](#model-groups)). Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. Protocol switches are refused except for [live voice](#live-voice). The server check requires the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). | |
-| Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. | |
-| Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). | |
-| Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). | reconciling the audit log with agentgateway's access log |
+| Step | Interface | What runs |
+|---|---|---|
+| Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. |
+| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). |
+| Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group in the model registry and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model the registry lacks, one pending approval, and a disabled one get 403 (`model_not_registered`, `model_pending_approval`, `model_disabled`) with the model recorded (see [Model groups](#model-groups)). Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. Protocol switches are refused except for [live voice](#live-voice). The server check requires the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). |
+| Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. |
+| Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). |
+| Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). |
 
 The first step that refuses decides, and later steps do not run; the decision is always
 recorded. If any step fails (returns an error), the request is refused with 503 and a
 `retry-after: 1` header; if the audit record cannot be written, even an allow is refused with
-503, so nothing is allowed without a durable record. Each stage is a trait with one method, so
-later work replaces one implementation without touching the others; the tests wrap the
-service's own stages to break each one.
+503, so nothing is allowed without a durable record. A check message that cannot be read at all is
+also refused with 503, but only logged.
 
 ### Model groups
 
@@ -303,16 +309,13 @@ names no server labels, so provider routes are added through the API. The regist
 The `[model_groups]` section must still list at least one group, but changing it after the first
 start has no effect.
 
-**Existing deployments are not upgraded.** A deployment from before the registry that starts
-this version imports its settings file's models pending, like a new one, and serves none of them
-until an admin approves each; the steps below do not change that.
-
-**Upgrading to this version.** Prices come only from the companion's price catalog (see
-[Prices](#prices)); agentgateway's `modelCatalog` no longer decides what is charged. Before
-upgrading, save a price for each provider route you want charged: usage without one is served and
-recorded as unpriced, never charged later. This version starts with a `[prices]` or `[realtime]`
-section in the settings, ignores it, and logs a warning naming it; remove both. The migration adds
-columns and tables only.
+**Upgrading from a release before 1.0.0.** Such a deployment has no model registry yet. Its first
+start with 1.0.0 or later imports the models of its settings file as pending, and serves none of
+them until an admin approves each. Requests are charged from the companion's price catalog (see
+[Prices](#prices)), not from agentgateway's `modelCatalog`. Right after the upgrade, save a price
+for each provider route you want charged: usage without one is served and recorded as unpriced,
+never charged later. Remove the `[prices]` and `[realtime]` sections from the settings: they are
+ignored, with a warning in the log.
 
 ### Users, teams, and organizations
 
@@ -343,28 +346,11 @@ already seen costs one round trip to Postgres that writes nothing. A first reque
 with another's record not yet committed waits for it and then finds it: every connection of the
 service runs its transactions at read committed, whatever the database's or the role's default.
 
-**Admin rights from claims.** Which token claim values grant a role in the admin interface,
-`admin` or `viewer`, is data: the role mappings, changed through the admin API (see [Role
-mappings](#role-mappings)). Each mapping names the issuer, the claim, and the value; a claim
-matches when it is that text or a list containing it. A role is a set of permissions, and every
-operation of the admin API needs one permission, listed with it in the operation table
-(`OPERATIONS` in [`src/admin/mod.rs`](src/admin/mod.rs), and `x-permission` in the OpenAPI
-document): the viewer role holds only the read permissions, the finance viewer, team lead and
-developer narrower reads (a team lead's limited to its teams), and the admin role holds every
-permission (see
-[The admin interface](#the-admin-interface)). No claim grants anything unless a mapping names it,
-and an API key never does. `sign_in.admin_claims` in the settings only seeds the role mappings, at
-the first start with an admin interface; after that it is ignored. With an admin interface
-configured, every issuer named there must be in `admin.issuers`, since only those issuers' tokens
-are verified.
-
-```toml
-[[sign_in.admin_claims]]
-issuer = "http://keycloak:8080/realms/agw-plus"
-claim = "roles"
-value = "gateway-admin"
-role = "admin"                # or "viewer"
-```
+**Admin rights from claims.** Which token claim values grant a role in the admin interface is data:
+the [role mappings](#role-mappings). No claim grants anything unless a mapping names it, and an API
+key never does. `sign_in.admin_claims` in the settings only fills the role mappings at the first
+start with an admin interface; after that it is ignored. Every issuer named there must be in
+`admin.issuers`, since only those issuers' tokens are verified.
 
 ### The policy check
 
@@ -375,7 +361,7 @@ role = "admin"                # or "viewer"
 | AuthZEN | Sent |
 |---|---|
 | subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. On an MCP request, a key whose metadata has a `name` has the id `key:<team>#<name>`, so policies can also allow one key. Properties `team` and `organization` when known, and `roles` (possibly empty). |
-| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
+| action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v1/realtime` is `realtime`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
 | resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
 
 Requests that name no model (the model list and KServe's server-level paths) reach no model
@@ -433,11 +419,14 @@ enough that a lock held on the audit log refuses checks rather than letting them
 ### The audit log
 
 Every decision is one row of the `audit_log` table in the service's Postgres database, written
-before the decision is returned (see [The audit writer](#the-audit-writer)). A request has a
+before the decision is returned (see [The audit writer](#the-audit-writer)). A model request has a
 record for its gateway check and one for each server attempt (every retry and fallback), and
 all of them carry the request id the gateway check handed out. A model list adds, under the same
 id, one record per model it asked about, or one record saying why the list was refused (see
-[The model list](#the-model-list)). Each record holds:
+[The model list](#the-model-list)). An MCP request that agentgateway asks the companion about has
+one record with an id of its own, and the filtering of a tool list another. A request that fails
+before that, for example because a server does not answer, is only in agentgateway's log. Each
+record holds:
 
 | Column | What it says |
 |---|---|
@@ -448,12 +437,14 @@ id, one record per model it asked about, or one record saying why the list was r
 | `server_label` | The server about to be tried, at a server check; the MCP server, for a tool call. |
 | `tool` | The MCP tool called, as its server names it. |
 | `tool_counts` | For an MCP tool list, a JSON array with one object for each server the list came from: how many tools it offered (`offered`), and how many of them were shown (`shown`), hidden because the policy does not allow them (`hidden_by_policy`), waiting for approval in review (`awaiting_review`) or rejected in review (`rejected`). A tool hidden by policy is counted there, whatever its review says. An object without a server counts tools whose name fits no server. |
-| `action` | What the request asked to do: the policy action (`chat`, `responses`, `embeddings`, `messages`, `speech`, `transcribe`, `generate_image`, `edit_image`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
+| `action` | What the request asked to do: the policy action (`chat`, `responses`, `embeddings`, `messages`, `speech`, `transcribe`, `generate_image`, `edit_image`, `realtime`, `infer`, `list`), `list_models` for a model list path at the gateway check, `server_status` for KServe's server-level paths; empty for any other path. For MCP, the method, such as `tools/call` or `tools/list`. |
 | `caller_kind`, `user_id`, `team_id`, `org_id`, `roles` | Who asked: `token` or `api_key`, the user (`issuer#subject`), team, organization, and roles (a JSON array), once a caller is identified. |
 | `model`, `model_group` | The model and its server group. |
-| `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
+| `allowed`, `status`, `reason` | The decision, the HTTP status answered (200 for an allow), and why, in fixed words. An MCP refusal has the status a model request would get (401, 403 or 503); the caller receives [something else](#why-an-mcp-request-was-refused). For a model in a served model list: whether it was shown, 200, and `shown in the model list` or `hidden from the model list`. |
 | `policy_version`, `policy_reason` | The version of the Cedar policies that decided and the policy service's reason, when it was asked. |
-| `input_characters` | Unicode scalar count for speech at the gateway. |
+| `budget_ids` | The budgets a server check read. The request's cost is added to those of its last allowed server check. |
+| `service_tier` | The service tier the request asked for. Used for pricing when the usage report gives none. |
+| `input_characters` | The number of characters (Unicode code points) of a speech request. |
 | `image_count`, `image_size`, `image_quality` | Requested image count, size, and quality. |
 | `audio_rate_nanos`, `image_rate_nanos` | Historical rates. New approvals leave these empty. |
 | `price_version` | No longer written (each charge records the companion price version it used); older records keep the version of the price list the service used then. A later migration can drop the column. |
@@ -552,11 +543,12 @@ hiding a model does not replace checking it.
 Each check's `extAuthz` policy sends the model and the verified identity in four metadata entries
 and keeps agentgateway's default failure mode, which refuses the request when the service is slow
 or unreachable. The [listener configuration](../../examples/agentgateway/config.yaml)
-uses conditional authorization. Legacy metadata-only configurations cannot serve audio or images.
-Authenticated multipart transcription and image editing send the complete upload as raw bytes
-to the companion. Blocked callers are refused before parsing the upload, so their audit record can omit the model and group. The fallback sends no raw body. Authenticated speech metadata contains the input string
-so the companion can count its Unicode scalar values. Neither the text nor uploaded audio goes
-into the audit log. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
+has two forms of this policy, chosen by a condition. For transcription and image editing by a
+signed-in caller, the first sends the whole upload to the companion; without it, neither works. The
+second serves every other request and sends only metadata. Blocked callers are refused before the
+upload is read, so their audit record can lack the model and group. The metadata of a speech
+request holds its text, so that the companion can count the characters. Neither the text nor
+uploaded audio goes into the audit log. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
 message limit is 17 MiB including metadata. Each check service admits up to 64 MiB of decoded upload bytes across active checks. It drops excess upload bytes immediately and records a capacity refusal (503) for eligible callers. This bound excludes transport buffers and messages being decoded.
 
 Each server of a group's `ai` backend has the same policy with `context: {server: <label>}` and
@@ -574,34 +566,7 @@ The service answers agentgateway's `ExtMcp` hook on the check address. Use the r
 - **Calls.** On each `tools/call`, the companion asks Cedar to evaluate the caller, server, tool, and arguments, and then checks that review does not withhold the tool. A policy that permits the server is enough: neither tools nor arguments need a declaration. The tool need not be listed first, unless its server requires approval. A refused caller is told [why and what to do next](#why-an-mcp-request-was-refused). If the policy refuses a tool that review withholds too, the audit log gives the policy's reason. See [MCP tools](../cedar-pdp/README.md#mcp-tools).
 - **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per tool list, omitting arguments and results. The record of a list counts the tools of each server and does not name them. To find out why a caller does not see a certain tool, ask [`GET /tool-access`](#the-admin-interface) or open **Tool access** in the dashboard. Earlier releases wrote one `mcp_list` record per listed tool; these stay as they are. The reason of a refused call names a policy that could not be decided and an argument that is missing or has another type, and a call can be recorded as `allowed; policies skipped because an argument has another type than they expect: ...` (see [Missing arguments and other types](../cedar-pdp/README.md#missing-arguments-and-other-types)). A person's own history (`GET /my/requests`) does not show these reasons, or which tools a list left out. Tool calls and lists require Cedar. If the policy service, the database or the audit log fails, the companion refuses the request as `temporarily_unavailable`. If the companion itself cannot be reached or takes longer than the processor's `requestTimeout`, the default `failClosed` setting refuses it with JSON-RPC error -32603, `guardrail check failed`.
 
-One processor checks each tool call. The other checks everything else and filters the returned tool list, which can take longer.
-
-```yaml
-mcpGuardrails:
-  processors:
-  - kind: remote
-    host: companion:9000
-    methods:
-      tools/call: request
-    metadata: &metadata
-      claims: jwt
-      apiKey: apiKey
-      tokenType: >-
-        unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ
-      namesPrefixed: 'true'  # with `prefixMode: always` on the MCP backends
-    policies: {http: {requestTimeout: 2s}}
-  - kind: remote
-    host: companion:9000
-    methods:
-      initialize: request
-      server/discover: request
-      tools/list: full
-    metadata: *metadata
-    policies: {http: {requestTimeout: 10s}}
-```
-
-The tested configuration is in
-[`crates/behaviour-tests/tests/companion/mcp.rs`](../behaviour-tests/tests/companion/mcp.rs).
+The `mcpGuardrails` section of the example has two processors. One checks each tool call. The other checks everything else and filters the returned tool list, which can take longer.
 
 ### Why an MCP request was refused
 
@@ -694,7 +659,7 @@ Use the dashboard's Tool reviews page, the [admin API](#the-admin-interface), th
 | `modes` | Shows the modes, how many tools of each server are pending, approved and rejected, and the `version` that `mode` needs. |
 | `mode MODE VERSION [--server NAME]` | Changes a mode. Refused if any mode changed since `modes` showed that version. |
 
-`/changes?target_kind=mcp_tool` and `/changes?target_kind=mcp_review_mode` show who made each decision or changed a mode, when, and through which interface. The `target_id` of a mode is `server:NAME`, or `deployment` for the whole deployment. Approving together records one change for each tool.
+`GET /api/v1/changes?target_kind=mcp_tool` and `GET /api/v1/changes?target_kind=mcp_review_mode` show who made each decision or changed a mode, when, and through which interface. The `target_id` of a mode is `server:NAME`, or `deployment` for the whole deployment. Approving together records one change for each tool.
 
 **When recording fails.** If new and changed definitions cannot be recorded, the log says so, the caller still gets the list, and the next list tries again. With `record`, the tools are shown as listed. With `require`, the list leaves out the new and changed tools, even if only an icon changed, and the others stay usable. No note is kept of a change that could not be recorded, so until a list is recorded a call by name to a changed tool is checked against the definition recorded before. If the database is down, the audit log cannot be written either, and the list is refused for that reason.
 
@@ -763,8 +728,7 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
   `budget_settings_written`, whatever the settings list (even nothing). Every later start ignores
   the settings' budgets entirely: it never replaces or adds to what admins have changed (which
   the admin interface records), and when the settings differ from what is stored it logs a
-  warning that they are ignored. A database used before this rule existed already had the
-  settings written at every start, so it counts as written. To load budgets from a file after the
+  warning that they are ignored. To load budgets from a file after the
   first start, import a budget file through the admin interface.
 
 ## Usage reports
@@ -773,8 +737,9 @@ The receiver is an OpenTelemetry (OTLP) log receiver over gRPC ([`src/charging.r
 for agentgateway's access log records, which reach it through an OpenTelemetry Collector with a
 disk-backed queue and unlimited retries (agentgateway itself does not resend a failed export).
 Each record carries the request id (`agw_plus.request_id`, copied by the access log from
-`x-agw-plus-request-id`) and the usage counts agentgateway reports. Three of the counts are not
-written by default, so the access log adds them:
+`x-agw-plus-request-id`) and the usage counts agentgateway reports. It does not write the image
+input tokens or the service tier by default, so the access log adds them. It also adds the text input
+tokens, which only show in the log: the service computes them itself.
 
 ```yaml
 frontendPolicies:
@@ -920,7 +885,7 @@ proposal is never in effect; only its approval saves it as a price version.
 - **Deciding** (`approve_prices`): `POST /api/v1/price-proposals/{id}/approve` with
   `{"version": 1}` saves it as a version in the same transaction, effective at `effective_at` if
   the approver gives one, else the proposal's time, else two seconds from now (the same
-  two-second rule as a direct save); until then it is listed in `/scheduled-prices`.
+  two-second rule as a direct save); until then it is listed at `GET /api/v1/scheduled-prices`.
   `POST /api/v1/price-proposals/{id}/reject` rejects it. `POST /api/v1/price-proposal-approvals`
   with `{"proposals": [{"id": 1, "version": 1}, ...], "effective_at": "..."}` approves up to 100
   at once, all or none; a batch that takes so long that its first prices would apply before it
@@ -1183,17 +1148,15 @@ Compose stack does (`companion-1` and `companion-2`), and follow three rules:
 
 1. **Restart or update one instance at a time.** Wait until it is healthy (`/readyz` answers 200)
    and about 10 seconds more before the next: the relay leaves out an instance whose connection
-   failed for 2 seconds. In the Compose stack:
+   failed for 2 seconds. [Operating the
+   stack](../../docs/operating.md#restarting-or-upgrading-the-companion-service) has the commands
+   for the Compose stack.
 
-   ```sh
-   for instance in companion-1 companion-2; do
-     docker compose up --detach --wait --no-deps --force-recreate "$instance" || break
-     sleep 10
-   done
-   ```
-
-   A rolling restart refuses no request except an upload larger than the relay's retry buffer
-   that lands on the instance being stopped (`compose::rolling::a_rolling_restart_refuses_no_request` tests this under steady traffic).
+   A rolling restart is meant to refuse no model request except an upload larger than the relay's
+   retry buffer that lands on the instance being stopped
+   (`compose::rolling::a_rolling_restart_refuses_no_request` tests this under steady traffic).
+   MCP requests can be refused for a moment: agentgateway sends those checks to one address
+   (`companion:9000`), not through the relay.
 2. **Migrations only add tables or columns.** An older instance still running keeps working, and
    a restarted older instance refuses to start against the newer schema, so finish the roll.
 3. **A release whose migration changes or removes something says "stop all instances" in its
@@ -1206,10 +1169,6 @@ review, add it before the roll that brings review modes, or pending tools become
 Upgrade from 1.1 or earlier while nobody is reading admin reports. Otherwise MCP requests, and under
 heavy load model requests too, can be refused until the report ends, after 10 seconds at most.
 
-The first move from a single `companion` service to two instances changes agentgateway's
-configuration too: run `docker compose up --detach --wait --remove-orphans`, then
-`docker compose up --detach --wait --no-deps --force-recreate agentgateway`.
-
 ## HTTP endpoints
 
 | Path | Answer |
@@ -1219,7 +1178,7 @@ configuration too: run `docker compose up --detach --wait --remove-orphans`, the
 | `GET /metrics` | Prometheus metrics. |
 | `GET /v1/models`, `GET /models` | The model list (see [The model list](#the-model-list)); other methods get 405 and use up their request id. |
 | `GET /v2`, `GET /v2/health/live`, `GET /v2/health/ready` | KServe's server-level paths, for the whole deployment, once the request's gateway check is found by its request id (claimed once, within 10 seconds, as for the model list; 403 otherwise): the server metadata (`{"name": "agentgateway-plus-plugins", "version": ..., "extensions": []}`), `{"live": true}`, and `{"ready": true}` while the service is ready to check requests (503 and `{"ready": false}` otherwise). Other methods get 405 and use up their request id. Whether one model's servers are ready is `/v2/models/{name}/ready`, which goes to the model's server group. |
-| `/budgets/...` | 501 until budget reading is built. |
+| `/budgets/...` | 501: not built. Read budgets through [the admin interface](#the-admin-interface). |
 
 The admin interface is on a port of its own; see [The admin interface](#the-admin-interface).
 
@@ -1227,8 +1186,8 @@ The admin interface is on a port of its own; see [The admin interface](#the-admi
 
 With an `[admin]` section in the settings, the service serves an HTTP JSON API for budgets,
 users, teams, organizations, the model registry, and the price catalog on `admin.listen` (127.0.0.1:9200 by default), described in
-OpenAPI at `/api/v1/openapi.json` ([`src/admin/openapi.json`](src/admin/openapi.json)), a small
-web page on it at `/` ([`src/admin`](src/admin/mod.rs)), and the same operations as tools of an
+OpenAPI at `/api/v1/openapi.json` ([`src/admin/openapi.json`](src/admin/openapi.json)), the
+[dashboard](#dashboard) at `/`, and the same operations as tools of an
 MCP interface for agents at `/mcp` (see [Agents and the MCP interface](#agents-and-the-mcp-interface)). It is not agentgateway's admin port
 (15000, kept on localhost). The example uses a dedicated listener on port 9200 to forward
 requests to both companion instances. The companion verifies sessions and tokens itself.
@@ -1310,6 +1269,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /scheduled-prices` | `read_prices` | Price versions whose effective time has not come yet, soonest first. |
 | `GET /provider-routes/{id}/prices` | `read_prices` | A route's price history: every version, latest effective time first, each `scheduled`, `in_effect` or `superseded`. |
 | `POST /provider-routes/{id}/prices` | `set_prices` | Save a new price version directly: `{"based_on": 12, "effective_at": "2027-01-01T00:00:00Z", "rates": [{"kind": "input_text", "rate": "2.50"}, {"kind": "input_text", "rate": "5.00", "condition": {"service_tier": "priority"}}, {"kind": "output", "rate": "10.00"}], "source": {"kind": "pricing_page", "url": "https://...", "read_at": "...", "evidence_sha256": "..."}}`. `based_on` is the id of the route's most recently saved version as read (left out when it has none); a stale one is refused with 409. Leave out `effective_at` to apply in two seconds, and `source` for a person. |
+| `/price-proposals...`, `/price-proposal-approvals`, `/price-proposal-imports` | `read`, `propose_prices`, `approve_prices` | Propose, review and decide prices, and import price lists (see [Price proposals](#price-proposals)). |
 | `GET /unpriced-usage` | `read` | Usage that could not be priced, newest first, with its reason, route and model (see [Usage without a price](#usage-without-a-price)); filter by `reason`, `model`, `route_id` and `usage_kind`, page with `cursor` (the previous page's `next_cursor`) and `limit`. |
 | `GET /health` | `read_health` | The [system health](#system-health): every companion instance, how late usage reports arrive, the reconciliation of report counts, and background jobs. |
 | `GET /price-sources` | `read_prices` | The [trusted price sources](#trusted-price-sources), each with its settings, health and last finished run. |
@@ -1464,7 +1424,8 @@ changed before that, so removing detail leaves every kept total as it was. A req
 added to the totals is kept until it is.
 
 After removing detail the service retains only the gateway decision's number until the audit
-record expires, so a delayed retry cannot charge it again. Existing totals already made keep their periods if the time zone changes.
+record expires, so a delayed retry cannot charge it again. If the time zone changes, totals
+already made keep their old periods.
 
 ### Browser sign-in
 
@@ -1542,10 +1503,6 @@ UPDATE data_revisions SET revision = revision + 1 WHERE area = 'role_mappings';
 COMMIT;
 ```
 
-**Looking up requests** by caller and by request id uses three indexes on the audit log: one
-on the request id of every record, and one each on the user and the team of gateway check
-records. Each audit record written therefore updates up to three more indexes. See the
-[measurement of the index cost](#why-the-prototype-is-faster).
 
 **Where to run it.** Keep the admin port separate from model traffic and on a network only admins
 reach. The example stack publishes it on 127.0.0.1 only (see `compose.yaml`); the admin interface
@@ -1589,11 +1546,11 @@ and HTTP API access. The setting grants no permissions.
 
 | Set | Lets the agent | New agents |
 |---|---|---|
-| `read` | Read budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry, prices and the change history; holds `read_spending`, `read_prices` and `read_own_usage` too | Yes |
+| `read` | Read budgets and spending, users, teams, requests and audit decisions, tool reviews, refusals, the model registry, prices and the change history; holds `read_spending`, `read_prices`, `read_identity` and `read_own_usage` too | Yes |
 | `read_spending` | Read spending reports, their CSV export and the charged requests behind them | No |
 | `read_prices` | Read the rate kinds, prices, sources and source runs | No |
 | `read_identity` | Read its identity and roles | No |
-| `read_own_usage` | Read its own spending, requests and budgets | No |
+| `read_own_usage` | Read its own spending, requests and budgets, and the models it may use | No |
 | `propose_prices` | Submit price proposals, and import agentgateway's price lists as proposals | Yes |
 | `manage_budgets` | Create and change budgets and default budgets | No |
 | `manage_models` | Propose models, change them, add provider routes, and add and change model groups | No |
@@ -1648,9 +1605,6 @@ same token and the same permissions.
 - Text that came from outside the service (names, tool definitions, the record of changes) is
   returned as data, and every tool's description says so.
 
-**Upgrading.** A release from before agents does not know the role `agent`: an instance still on
-it fails to read the role mappings once one has that role. Finish upgrading every instance before
-adding an agent role mapping.
 
 The example stack registers a demo agent at its Keycloak, `agw-plus-demo-agent` (see
 [examples/keycloak](../../examples/keycloak/README.md#demo-agent)):
@@ -1733,9 +1687,9 @@ private network: the service has no authentication of its own on these ports.
 ## Logs
 
 Logs go to standard error. They carry the request id the service handed out, the check point,
-the failing stage, and SQLSTATE codes with a fixed category, but never Postgres's own message
-(which can quote the bytes it refused), a token, a claim, an API
-key's metadata, a model name, or Postgres's error detail, which can quote a row's values.
+the failing stage, and SQLSTATE codes with a fixed category. The warning about usage that could not
+be priced also names the model and the server label. The logs never hold a token, a claim, an API
+key's metadata, or Postgres's own message or error detail, which can quote stored values.
 
 ## Tests
 
@@ -1743,7 +1697,7 @@ Unit tests need no database: `cargo test -p companion`. Tests against a real Pos
 pinned agentgateway image are in
 [`crates/behaviour-tests/tests/companion/`](../behaviour-tests/tests/companion/), because they
 need Docker: `cargo test -p behaviour-tests --test companion`. The behaviour tests'
-[README](../behaviour-tests/README.md#companion-service-tests) lists what each one shows.
+[README](../behaviour-tests/README.md#companion-service-tests) says what each file covers.
 
 ## Speed
 
@@ -1752,280 +1706,63 @@ need Docker: `cargo test -p behaviour-tests --test companion`. The behaviour tes
 5,000 requests per second across two gateway instances on comparable hardware; and it causes no
 refusals in steady state.
 
-**The first standard run on 2026-12-16 met the target, including with Cedar.**
-At 64 concurrent requests on [cb589ea](https://github.com/chrisbennight/agentgateway-plus-plugins/commit/cb589ea787f1bea954b9571d08492e6743d92bab2b957eb991bf4fad7498dec9),
-the two gateways returned HTTP 200 for all 226,720 requests with the
-companion alone and all 195,711 with Cedar. A cold start was different. In the first 20 seconds
-of the Cedar run the gateways refused 96 requests. Later tests also saw refusals under load.
-The service cannot guarantee this rate on shared hardware.
+**Measured on 2026-12-16** at
+[cb589ea](https://github.com/chrisbennight/agentgateway-plus-plugins/commit/cb589ea787f1bea954b9571d08492e6743d92bab2b957eb991bf4fad7498dec9),
+the service met the target, with and without Cedar. All requests of the 30-second measurements
+were answered with 200:
 
-### Measurements on a quieter host
+| At 64 concurrent requests | Requests/s | Median / slowest 1% | Added median / slowest 1% |
+|---|---:|---|---|
+| Gateways alone | 67,187 | 0.90 / 2.18 ms | — |
+| With the checks, allowing every signed-in caller | 7,557 | 7.35 / 26.94 ms | 6.45 / 24.76 ms |
+| With the checks, asking the Cedar policy service | 6,524 | 8.55 / 33.47 ms | 7.65 / 31.29 ms |
 
-The Apple M6 host (12 cores) had a one-minute load average of 2.66 before the build, compared
-with 13 to 21 during the [earlier busy run](#earlier-measurements). This was still a shared
-machine. Docker 29.5.2 ran in Colima with 8 CPUs and 12.5 GB of memory. Both
-implementations used the same load generator, instant fake model, two agentgateway 1.8.1
-instances, PostgreSQL 19 and four audit writers. The prototype shared up to 48 database
-connections across checks, audit writes and charges. The companion had separate pools of up
-to 48 general connections, eight for audit writes and four for charges. In both cases the
-gateways sent cost reports directly to the service, bypassing the collector.
+These are results of one shared machine, not a guarantee: an Apple M6 with 12 cores, of which
+Docker had 8, a model server that answers at once, two agentgateway 1.8.1 instances and one
+PostgreSQL 19. On the same machine under heavier load, a later run missed the target (4,609
+requests per second without Cedar and 2,677 with it) and refused some requests.
 
-Run from the repository root with Docker Compose and cosign available. Use dedicated
-Compose project names. The scripts remove those projects and their volumes.
+Every check waits until Postgres has written its audit record to disk, so storage with short and
+steady flush times matters most. In the first 20 seconds after a cold start, with an empty
+database, the gateways refused 96 requests while single audit writes took over 500 ms. The
+gateways of the benchmark wait 300 ms for a check; the [example
+configuration](../../examples/agentgateway/config.yaml) allows 2 seconds. Test a cold start and
+steady traffic separately on the storage you intend to use, and watch refusals at the gateway as
+well as `companion_audit_batch_duration_seconds`.
+
+To repeat the measurement, with Docker Compose and cosign available, run this from the repository
+root. It removes the Compose project it names, with its volumes:
 
 ```sh
-COMPOSE_PROJECT_NAME=companion-bench-47 crates/companion/bench/run.sh build
-COMPOSE_PROJECT_NAME=companion-bench-47 crates/companion/bench/run.sh throughput baseline companion
-COMPOSE_PROJECT_NAME=ledger-prototype-bench-47 crates/ledger-prototype/bench/run.sh throughput direct
-COMPOSE_PROJECT_NAME=companion-bench-47 crates/companion/bench/run.sh throughput cedar
+COMPOSE_PROJECT_NAME=companion-bench crates/companion/bench/run.sh build
+COMPOSE_PROJECT_NAME=companion-bench crates/companion/bench/run.sh throughput baseline companion cedar
 ```
 
-Each configuration starts with a fresh database, 20 seconds of traffic and a checkpoint.
-Each row below is the 30-second measurement at 64 concurrent requests after the runs at 1 and
-16, with an additional five seconds of warm-up at each concurrency. Throughput counts successful
-responses. Latency covers those successes only. Added latency subtracts the corresponding
-percentile of the companion's gateway baseline, before rounding. The prototype uses a
-different route, so the comparison with that baseline includes the route difference.
-The load columns are the one-minute averages on the host and VM just before each run. Flush
-time is the separate `pg_test_fsync` measurement of a single `fdatasync` call.
+## The example settings
 
-| Configuration | Requests/s | Median / 99th percentile | Added median / 99th percentile | Host / VM load | Flush |
-|---|---:|---|---|---|---:|
-| Gateways alone | 67,187 | 0.90 / 2.18 ms | — | 5.58 / 6.43 | 0.159 ms |
-| Companion, allow signed-in callers | 7,557 | 7.35 / 26.94 ms | 6.45 / 24.76 ms | 4.75 / 5.93 | 0.175 ms |
-| Ledger prototype, direct | 11,146 | 5.33 / 12.47 ms | 4.43 / 10.29 ms | 6.57 / 7.04 | 0.826 ms |
-| Companion with Cedar | 6,524 | 8.55 / 33.47 ms | 7.65 / 31.29 ms | 6.85 / 5.52 | 0.207 ms |
+[`examples/companion/companion.toml`](../../examples/companion/companion.toml) is the settings file
+of the example stack. It matches the other examples:
 
-**Startup and storage.** With Cedar, the first 20 seconds at 32 concurrent requests returned
-102,985 successes and three bursts of 32 HTTP 403s. By the first histogram snapshot, eight
-audit batches had taken over 500 ms. Checks wait for those writes, and the gateway waited only
-300 ms for a check in this benchmark. The audit log recorded only allows. The counts are consistent with
-timeouts, but do not identify the cause of each refusal.
+- the model groups `general` (`general-chat` and `general-embed`), `premium` (`frontier-large`) and
+  `kserve-fraud` (`fraud-detector`), all pending until an admin approves them;
+- the Cedar policy service with the policies of
+  [`examples/cedar`](../../examples/cedar/README.md);
+- a budget of $1.00 a day, in UTC, for the team `ml-platform` (alice and bob in
+  [`examples/keycloak`](../../examples/keycloak/README.md));
+- the admin interface for Keycloak's tokens: erin is an admin and frank a viewer.
 
-The benchmark starts the timer for the first histogram snapshot before launching the load
-container. The generator starts its own timer after setup. The interval between snapshots
-can therefore include part of the warm-up and extend beyond the 30-second measurement.
-For the 64-client runs the snapshots showed a median audit batch time of about 1.4 ms
-with or without Cedar and no batch over 250 ms. Check startup separately before admitting traffic. Monitor
-gateway refusals as well as audit write latency, especially when PostgreSQL is
-[allocating new log files](../../docs/ledger-prototype.md#findings-along-the-way).
-
-### Why the prototype is faster
-
-The companion handled 32% fewer requests per second than the direct prototype in the first
-standard run. To narrow down the cost, we also changed one factor at a time on disposable
-benchmark stacks at cb589ea. Each started from an empty database, ran 32 clients
-for 20 seconds and checkpointed. We then went straight to 64 clients for five seconds of
-warm-up and 30 seconds of measurement. We repeated each comparison in reverse order. The
-numbers below are successful requests per second. Parentheses show HTTP 403 counts where
-nonzero. The modified settings were diagnostic only.
-
-| Configuration | First pass | Second pass | Database log bytes per decision, first / second |
-|---|---:|---:|---:|
-| Companion without Cedar | 7,762 | 5,807 (50) | 1,568 / 1,338 |
-| Same, with the test model name fixed at the listener | 7,253 | 7,529 | 1,594 / 1,578 |
-| Same as original companion, with smaller identity metadata | 8,070 (49) | 7,640 | 1,559 / 1,534 |
-| Direct prototype | 11,357 | 11,543 | 675 / 673 |
-| Prototype with larger audit rows | 11,149 | 11,318 (12) | 831 / 826 |
-| Larger rows plus five audit indexes | 9,413 | 9,175 | 1,479 / 1,481 |
-
-- **Audit rows and indexes.** Adding a generated UUID and 59 bytes of text to each
-  prototype decision increased its average row size from 158 to 234 bytes
-  (`pg_column_size`), matching the companion without Cedar. Throughput fell about 2%.
-  Adding indexes for the decision ID, request lookup, allowed server attempts, user and
-  team histories then cost another 16–19%. These follow the companion's
-  [audit migrations](src/migrations/), using the prototype's route and backend stages.
-  Index space rose from about 60 to 299 bytes per decision, close to the companion's
-  295–303. These indexes support charge matching and administrator lookups. Keeping them
-  is worth the measured cost.
-- **Reading the request.** Substituting the single test model for
-  `json(request.body).model` at the listener made throughput worse in one pass and
-  better in the other. Sending only issuer, subject, team and organization instead of
-  all claims and omitting the unused key field at both checks kept token type checks
-  intact. It gained 4% in the first pass. The second comparison includes the slower
-  companion run with refusals. Neither change consistently recovered the gap to the
-  prototype. Keep the model and identity checks for the full range of callers.
-- **Storage.** Both databases used `fsync`, synchronous commits, full page writes,
-  `fdatasync` and the same 80 MB minimum and 1 GB maximum write-ahead log sizes.
-  The last column divides the change in the log insertion position by new audit rows
-  from the checkpoint through the timed load, including its warm-up and a second to
-  drain reports. It includes all database writes, including charges. The extra
-  indexes account for much of the increase. Three audit batches exceeded 250 ms in
-  the slower companion pass after the checkpoint, compared with none in the first
-  pass. The shorter warm-up did not consistently prevent refusals. Keep durable writes
-  and check both flush times and the slowest audit batches on the deployment's storage.
-
-These short trials cannot assign the remaining difference to a single cause. Even with
-similar audit rows and indexes, the prototype handles a narrower check and charge path.
-It lacks the companion's model routing and administrative block checks. We accept the
-remaining throughput difference for this workload because the companion met the target
-in the first standard run while retaining those checks.
-
-### Repeat on a busier host
-
-On [e7278f9](https://github.com/chrisbennight/agentgateway-plus-plugins/commit/e7278f93af9d793b249017bba632c1c11d9b6930f5922cf6541743bed12f3e8f)
-we repeated the standard runs with Cedar before the prototype. At 64 clients the baseline
-was 59,988 requests/s (0.98 ms median, 2.72 ms at the 99th percentile). The companion
-managed 4,609 requests/s with 9.31 / 63.70 ms added and 136 HTTP 403s. With Cedar it managed
-2,677 requests/s with 16.21 / 121.33 ms added and 120 HTTP 403s. Both missed the target.
-Both recorded only allows in their audit logs. Each pair of 64-client histogram snapshots
-showed eight audit batches over 250 ms. The snapshots cannot establish how many occurred
-during the timed requests.
-
-Host load rose from 6.08 before the baseline to 12.22 before the prototype, with VM load
-reaching 15.29. Another Compose test was active when the run ended. Even the unchanged
-prototype fell to 2,929 requests/s and the flush test took 0.948 ms. The revision and load
-both changed, so this is unsuitable for measuring the effect of the code change.
-
-### Earlier measurements
-
-Two runs on the same shared laptop
-within an hour gave opposite answers (see below). Both used
-[`bench/run.sh`](bench/run.sh) (`run.sh build`, then `run.sh throughput`) on 2026-12-09:
-Postgres, the service, two agentgateway 1.8.1 instances, and a fake model that answers at once, all in Docker
-on one private network, with the gateway configuration in [`bench/gateway/`](bench/gateway/).
-The load generator and fake model are the ledger prototype's `ledger-bench` tool, used unchanged:
-1,000 users in 50 teams in 5 organizations, so each server check reads 6 budgets; every check
-writes its audit record before answering, and every request is charged from its cost report.
-Each row is 30 seconds after 5 seconds of warm-up. "Added" is the latency with the service
-minus the gateways alone (`baseline.yaml`: the same sign-in and route, without checks or cost
-reports) at the same concurrency. The first run:
-
-| Concurrent requests | Gateways alone | | | With the service | | | Added | |
-|---|---|---|---|---|---|---|---|---|
-| | requests/s | median | slowest 1% | requests/s | median | slowest 1% | median | slowest 1% |
-| 1 | 1,355 | 0.22 ms | 6.2 ms | 517 | 1.6 ms | 6.4 ms | 1.4 ms | 0.2 ms |
-| 16 | 9,977 | 0.87 ms | 9.3 ms | 1,642 | 7.9 ms | 41 ms | 7.0 ms | 32 ms |
-| 64 | 23,666 | 2.2 ms | 10 ms | 2,526 | 21.7 ms | 68 ms | 19.5 ms | 58 ms |
-
-- **No refusals:** every one of the 207,679 measured and warm-up requests was allowed at both
-  checks and answered 200, and no stage failed. 206,856 had been charged when the counters were
-  read; the rest of the cost reports were still on their way.
-- **Not CPU-bound:** at 64 concurrent requests the service used about 0.26 CPU cores, Postgres
-  0.38, and each gateway 0.3. Each check waits for its audit batch to be flushed to disk, and on
-  this machine at that time an audit batch took about 5 ms at the median (a few hundred
-  microseconds when the prototype was measured).
-- **The machine was much busier than during the prototype's measurement:** an Apple M6 laptop
-  with 12 cores (Docker in a Colima virtual machine with 8 CPUs), shared with other jobs, with a
-  load average of 13 to 21 against 5 to 10 then; one disk flush took 0.16 to 1.7 ms. The gateways
-  alone handled 23,666 requests per second against 54,160 then. Run again right afterwards on the
-  same machine, the prototype handled 4,158 requests per second at 64 concurrent requests (7,251
-  in its own measurement) with a 13.5 ms median and 50 ms for the slowest 1%, and refused 67
-  requests by the gateway's timeout. A short repeat of the service's run minutes later gave 805
-  requests per second with a 27 ms median. The numbers above therefore say more about this
-  machine at that moment than about the service; the comparison with the prototype, which met
-  the speed now set as the target on a quieter machine, is the more reliable signal.
-- The service is slower than the prototype under the same conditions (2,526 against 4,158
-  requests per second). Known differences: the gateway check runs at the listener and buffers
-  the body to read the model, each check carries three more metadata entries (decoding the token
-  header twice), and audit records are larger. See the [later comparison](#why-the-prototype-is-faster) for the measured costs.
-
-**Time each check takes.** A second run of the service alone (`run.sh throughput companion`),
-about half an hour after the first, saved the service's own check duration histogram before
-and after each measured period and read each check's median and 99th percentile from it
-(interpolated within the histogram's buckets, so they are only as fine as the buckets: 0.5, 1,
-2, 3, 5, 7.5, 10, 15, 25, 50 ms, ...). These are the times inside the service, from receiving a
-check to answering it, without the gateway's own work:
-
-| Concurrent requests | Requests/s (end to end) | Median / slowest 1% (end to end) | Gateway check: median / 99th percentile | Server check: median / 99th percentile |
-|---|---|---|---|---|
-| 1 | 531 | 1.7 ms / 5.3 ms | 0.37 ms / 2.4 ms | 0.69 ms / 2.9 ms |
-| 16 | 1,387 | 8.0 ms / 43 ms | 2.1 ms / 24 ms | 2.6 ms / 24 ms |
-| 64 | 5,533 | 8.9 ms / 43 ms | 2.2 ms / 23 ms | 2.8 ms / 24 ms |
-
-The laptop's load average was 17 to 26, and one disk flush took 0.2 to 0.29 ms. Every one of the
-287,147 requests was allowed at both checks. In this run, at 64 concurrent requests, the service
-handled more than 5,000 requests per second, and against the gateways-alone baseline of the
-first run (2.2 ms median, 10 ms slowest 1%) it added about 6.7 ms at the median and 33 ms for the
-slowest 1%, within the target; the two checks' own times (about 5 ms together at the median)
-account for most of that. The first run, on the same machine, missed the target by a factor of
-two, so neither run settles it. The 16-request row, with fewer requests per second than the
-64-request row, shows how much the machine's load changed from minute to minute.
-
-### With the Cedar policy service
-
-The two December 9 runs immediately above used `kind = "allow-signed-in"`, so no check asked the Cedar policy service.
-`run.sh throughput cedar` measures the same setup with
-[`bench/companion-cedar.toml`](bench/companion-cedar.toml): both checks ask the policy service
-([`crates/cedar-pdp`](../cedar-pdp/README.md), the example schema, and the one policy in
-[`bench/cedar/`](bench/cedar/bench.cedar), which allows every request), with the deployment's
-150 ms limit. `run.sh throughput baseline companion cedar` measures all three one after another.
-
-Since the service began refusing token issuers that are not http or https URLs, it had refused
-every request of the load generator, whose tokens named the issuer `ledger-bench`, with 401. The
-tool now names `http://ledger-bench`, and both measurement settings read the organization from
-the tokens' `org` claim, so each server check reads all 6 budgets as described above.
-
-Measured on 2026-12-09 (between 22:57 and 23:15 local time), in two runs about ten minutes apart:
-`run.sh throughput baseline companion cedar`, then `run.sh throughput cedar baseline`. The machine
-was the same shared Apple M6 laptop (12 cores; Docker in a Colima virtual machine with 8 CPUs and
-12 GB), with a host load average of 4.3 to 6.3 and a virtual machine load average of 3.7 to 12;
-one disk flush took 0.14 to 0.28 ms. Each row is 30 seconds after 5 seconds of warm-up. "Added"
-is the time the two checks add to a request: the latency with the checks minus the gateways
-alone (`baseline`) in the same run and at the same concurrency. The latencies are of answered
-requests (status 200) only; requests refused with 403, such as those in the first run below, are
-counted separately and are not in these percentiles.
-
-| Concurrent requests | Run | Gateways alone: median / slowest 1% | Both checks with Cedar: requests/s, median / slowest 1% | Added by both checks with Cedar: median / slowest 1% | Without Cedar (`companion`, first run): added median / slowest 1% |
-|---|---|---|---|---|---|
-| 1 | first | 0.11 ms / 0.17 ms | 397, 1.7 ms / 13.9 ms | 1.6 ms / 13.8 ms | 0.86 ms / 2.1 ms |
-| 1 | second | 0.12 ms / 0.20 ms | 690, 1.4 ms / 2.9 ms | 1.3 ms / 2.7 ms | |
-| 16 | first | 0.32 ms / 1.2 ms | 3,199, 3.8 ms / 10.7 ms | 3.5 ms / 9.5 ms | 2.6 ms / 9.6 ms |
-| 16 | second | 0.30 ms / 0.72 ms | 3,521, 4.2 ms / 10.1 ms | 3.9 ms / 9.4 ms | |
-| 64 | first | 0.90 ms / 2.3 ms | 7,015, 8.1 ms / 31.3 ms | 7.2 ms / 29.0 ms | 5.4 ms / 9.6 ms |
-| 64 | second | 0.89 ms / 2.2 ms | 7,340, 8.2 ms / 17.4 ms | 7.3 ms / 15.2 ms | |
-
-Inside the service (its check duration histogram, interpolated within buckets), each check with
-Cedar took 0.4 to 0.75 ms at the median with one request at a time, 1.5 ms at 16, and 2.6 ms at
-64; the slowest 1% took 1.1 to 6.2 ms, 4.9 ms, and 7.6 to 12 ms. Without Cedar the same checks
-took 0.26 ms, 1.1 to 1.2 ms, and 1.9 ms at the median. The policy service used about half a CPU
-core at 64 concurrent requests.
-
-- **Within the target, with one exception:** at 64 concurrent requests both runs handled more
-  than 5,000 requests per second, with 7.2 to 7.3 ms added at the median and 15 to 29 ms for
-  the slowest 1%. But in the first run agentgateway refused 143 requests with 403 (20 at 16
-  concurrent requests, 123 at 64), while the companion service's audit log shows every check it
-  answered allowed. These are agentgateway's own refusals when a check gets no answer within its
-  300 ms limit (`failureMode: deny`). They came in bursts: 123 of them in one second, in which
-  the gateways answered a fifth of their usual number of requests, so something stalled for
-  longer than 300 ms. The second run, and the run without Cedar, had no refusals. The prototype
-  had refusals of the same kind on this machine (see above). See the [quieter run](#measurements-on-a-quieter-host) for the startup results.
-- **Noisy at one request at a time:** the two runs' slowest 1% at one request differ fivefold
-  (13.8 ms and 2.7 ms added), while the medians agree within 0.3 ms. The machine's load changed
-  from minute to minute (see [the measurements above](#speed)).
-- Cedar adds about 0.4 to 0.7 ms at the median per request at one request at a time, and about
-  1.9 ms at 64, over the same checks without it: two HTTP calls to the policy service per
-  request, each about 10 µs of evaluation (see [cedar-pdp's latency](../cedar-pdp/README.md#latency)).
-
-## The first slice
-
-[`examples/companion/companion.toml`](../../examples/companion/companion.toml) is the settings
-file for the first working slice, matching the other examples: the `general` group with the chat
-model `general-chat` and the embedding model `general-embed`, the `premium` group with the chat
-model `frontier-large`, and the `kserve-fraud` group with the KServe model `fraud-detector` (the
-groups of [`examples/agentgateway`](../../examples/agentgateway/README.md), imported at the first
-start with every model pending until an admin approves it; a model in none of them gets 403), the
-Cedar policy service at `cedar-pdp:8180` loaded with
-[`examples/cedar`](../../examples/cedar/README.md), and Postgres at `postgres:5432`. Its
-`budgets.initial` gives the `ml-platform` team (alice and bob in
-[`examples/keycloak`](../../examples/keycloak/README.md)) $1.00 a day, in UTC; it is added at the
-first start, and starting again adds nothing. Its `[admin]` section turns on the admin interface
-for Keycloak's tokens: the demo user erin has the admin role and frank the viewer role.
-
-With the example rules, alice (ml-platform, researcher) may use both models, dave (support, no
-role) may chat but is refused the KServe model with 403 at the gateway check, and once
-ml-platform's charges reach $1.00 its members get 429 until the next day (UTC).
-`first_slice::the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_down` runs
-exactly this behind agentgateway.
+With the example policies, alice (ml-platform, researcher) may use all four models once they are
+approved. Dave (support, no role) may use the `general` models only. Once ml-platform's charges
+reach $1.00, its members get 429 until the next day (UTC); this needs [prices](#prices), because
+usage without a price is not charged.
+`first_slice::the_first_slice_runs_end_to_end_and_refuses_when_the_policy_service_is_down` runs the
+chat and KServe models of these settings behind agentgateway.
 
 ## Not built yet
 
-These belong to later work; the places they plug in are in place:
-
-- **Linking refusals and timeouts to requests**: a request refused at the gateway check gets an
-  id only in its audit record (the refusal does not carry it), and a check the gateway timed out
+- **Linking refusals and timeouts to requests**: a model request refused at the gateway check gets
+  an id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.
-- **Budget reading**: its HTTP routes answer 501.
 - **`GET /v1/models/{id}`** (one model's details) is not served: the gateway check refuses it
   with 404 (`unsupported_path`); the model list shows each caller the models they may use.
 - **Connections to Postgres are not encrypted.** Run Postgres on a private network until TLS is
