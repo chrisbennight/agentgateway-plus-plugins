@@ -921,6 +921,47 @@ async fn a_key_that_does_not_fit_the_rules_is_not_created() {
     }
 }
 
+/// A team, organization or role is kept for good, in its record and in the change history, so a
+/// key's secret is not accepted as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_is_not_accepted_as_a_team_organization_or_role() {
+    let pair = Pair::start().await;
+    let admin = pair.token("ada", &["gateway-admin"]);
+    let secret = secret_of(&create(&pair, &admin, json!({"name": "bot"})).await);
+    let changes = count(&pair, "SELECT count(*) FROM admin_changes").await;
+    let mut requests = vec![("POST", "/teams", json!({"id": secret}))];
+    for setting in [
+        json!({"team": secret}),
+        json!({"organization": secret}),
+        json!({"roles": ["reader", secret]}),
+    ] {
+        let mut new = setting.clone();
+        new["name"] = "other".into();
+        requests.push(("POST", "/keys", new));
+        let mut change = setting;
+        change["version"] = 1.into();
+        requests.push(("PATCH", "/keys/bot", change));
+    }
+    for (method, path, body) in requests {
+        let refused = api(
+            &pair,
+            0,
+            &admin,
+            method,
+            path,
+            Some(body),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_absent(&refused.to_string(), &secret, "the refusal");
+    }
+    assert_eq!(
+        count(&pair, "SELECT count(*) FROM admin_changes").await,
+        changes
+    );
+    assert_absent(&whole_database(&pair).await, &secret, "the database");
+}
+
 /// An agent's token, its permission sets set to `sets` by `admin`.
 async fn agent_with(pair: &Pair, admin: &str, subject: &str, sets: Value) -> String {
     let mut claims = pair.issuer.standard_claims(subject);
