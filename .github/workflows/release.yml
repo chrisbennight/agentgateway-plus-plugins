@@ -84,7 +84,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      actions: read
       attestations: read
       contents: read
       packages: write
@@ -104,10 +103,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # Main signs and attests the images only after every check has passed, so images that failed
-      # one cannot get a version. The newest publish run must have succeeded, because one that
-      # stopped half way can leave the two commit tags on images from different runs. Look only
-      # after reading both digests, so that a run repeated in between is noticed.
+      # Main signs and attests the images only after every check has passed, and gives them their
+      # commit tag after that. So images that failed a check cannot get a version.
       - name: Find and verify the images main published for this commit
         id: images
         env:
@@ -122,12 +119,6 @@ jobs:
             deploy/verify-release-image.sh "${PREFIX}/${service}@${digest}" "$GITHUB_REF_NAME"
             echo "${service}-digest=${digest}" >> "$GITHUB_OUTPUT"
           done
-          newest="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/publish.yml/runs?head_sha=${GITHUB_SHA}&branch=main&per_page=1" \
-            --jq '.workflow_runs[0].conclusion')"
-          if [ "$newest" != success ]; then
-            echo "the newest Publish run for this commit has not succeeded" >&2
-            exit 1
-          fi
       # Vulnerabilities can become known, and exceptions can expire, after the images were
       # published, so scan with the scanner and exceptions main has now. Run the scanner only if
       # Trivy's own release workflow signed it.

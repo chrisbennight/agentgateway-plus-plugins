@@ -125,8 +125,7 @@ fix the cause on `main`; that merge publishes its own images.
    to a commit on `main`. (A guard against mistakes only; see
    [Protect release tags](#protect-release-tags).)
 2. **Finds and verifies the images** `main` published for that commit, with
-   `deploy/verify-release-image.sh`, as described below. It stops if there are none, a check fails, or
-   the newest "Publish" run of the commit did not succeed. It then scans both images again, because
+   `deploy/verify-release-image.sh`, as described below. It stops if there are none or a check fails. It then scans both images again, because
    a vulnerability can become known after they were published. This scan uses the exceptions `main`
    has at that moment.
 3. **Tags** those images with the version, without rebuilding them. It refuses to move a version to

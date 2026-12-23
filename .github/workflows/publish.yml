@@ -42,6 +42,10 @@ jobs:
     outputs:
       published: ${{ steps.images.outputs.published }}
     steps:
+      # GitHub ignores case when its conditions compare a branch name, so check the exact name.
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -132,7 +136,7 @@ jobs:
           name: binaries-${{ matrix.arch }}
           path: binaries/${{ matrix.arch }}/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 90
 
   build:
     name: Build the images and push them by digest
@@ -258,7 +262,7 @@ jobs:
             scan/*/*/sbom.cdx.json
             scan/*/platforms
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 90
 
   end-to-end:
     name: End-to-end tests against the images being published
