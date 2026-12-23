@@ -119,6 +119,12 @@ impl Admin {
         self.roles.contains(&AdminRole::Agent)
     }
 
+    /// Whether this caller holds the admin role itself. Permissions granted one by one, also all
+    /// of them, do not make a full admin.
+    pub fn is_full_admin(&self) -> bool {
+        self.roles.contains(&AdminRole::Admin)
+    }
+
     /// The role shown first: the widest the person holds.
     pub fn main_role(&self) -> Option<AdminRole> {
         self.roles.first().copied()

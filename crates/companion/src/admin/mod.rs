@@ -79,6 +79,7 @@ macro_rules! answer {
     };
 }
 
+pub mod keys;
 pub mod prices;
 pub mod proposals;
 pub mod registry;
@@ -151,6 +152,62 @@ pub const OPERATIONS: &[Operation] = &[
         permission: Permission::BlockCallers,
         team_scoped: false,
         handler: |method| on(method, unblock_user),
+    },
+    Operation {
+        name: "list_keys",
+        method: "GET",
+        path: "/keys",
+        permission: Permission::Read,
+        team_scoped: false,
+        handler: |method| on(method, keys::list_keys),
+    },
+    Operation {
+        name: "create_key",
+        method: "POST",
+        path: "/keys",
+        permission: Permission::ManageKeys,
+        team_scoped: false,
+        handler: |method| on(method, keys::create_key),
+    },
+    Operation {
+        name: "show_key",
+        method: "GET",
+        path: "/keys/{name}",
+        permission: Permission::Read,
+        team_scoped: false,
+        handler: |method| on(method, keys::show_key),
+    },
+    Operation {
+        name: "change_key",
+        method: "PATCH",
+        path: "/keys/{name}",
+        permission: Permission::ManageKeys,
+        team_scoped: false,
+        handler: |method| on(method, keys::change_key_handler),
+    },
+    Operation {
+        name: "replace_key_secret",
+        method: "POST",
+        path: "/keys/{name}/secret",
+        permission: Permission::ManageKeys,
+        team_scoped: false,
+        handler: |method| on(method, keys::replace_key_secret),
+    },
+    Operation {
+        name: "revoke_key",
+        method: "POST",
+        path: "/keys/{name}/revoke",
+        permission: Permission::ManageKeys,
+        team_scoped: false,
+        handler: |method| on(method, keys::revoke_key),
+    },
+    Operation {
+        name: "create_team",
+        method: "POST",
+        path: "/teams",
+        permission: Permission::ManageKeys,
+        team_scoped: false,
+        handler: |method| on(method, keys::create_team_handler),
     },
     Operation {
         name: "list_teams",
@@ -1054,6 +1111,15 @@ async fn request_key(request: Request) -> Result<(Option<RequestKey>, Request), 
 struct Answer {
     status: StatusCode,
     body: Option<Value>,
+    /// A secret made by the change, answered this once.
+    once: Option<Once>,
+}
+
+/// A secret a change answers in its `secret` field. It is never stored: a repeat of the request
+/// gets the same answer with `secret_note` in its place, saying how to get a new one.
+struct Once {
+    secret: String,
+    repeated: String,
 }
 
 impl Answer {
@@ -1065,6 +1131,7 @@ impl Answer {
         Self {
             status,
             body: Some(body),
+            once: None,
         }
     }
 
@@ -1072,12 +1139,27 @@ impl Answer {
         Self {
             status: StatusCode::NO_CONTENT,
             body: None,
+            once: None,
         }
+    }
+
+    /// The body kept for a repeat of the request: the answer without any secret.
+    fn stored(&self) -> Option<Value> {
+        let mut body = self.body.clone();
+        if let (Some(once), Some(body)) = (&self.once, &mut body) {
+            body["secret_note"] = once.repeated.as_str().into();
+        }
+        body
     }
 
     fn into_response(self) -> Response {
         match self.body {
-            Some(body) => json_answer(self.status, &body),
+            Some(mut body) => {
+                if let Some(once) = self.once {
+                    body["secret"] = once.secret.into();
+                }
+                json_answer(self.status, &body)
+            }
             None => self.status.into_response(),
         }
     }
@@ -1106,6 +1188,7 @@ async fn change(
                 return Answer {
                     status: StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
                     body,
+                    once: None,
                 }
                 .into_response();
             }
@@ -1145,7 +1228,7 @@ async fn change(
             &actor.id,
             key,
             answer.status.as_u16(),
-            answer.body.as_ref(),
+            answer.stored().as_ref(),
         )
         .await
     {
@@ -1213,6 +1296,7 @@ fn ok(body: Value) -> Response {
 fn failed(failure: StoreError) -> Response {
     match failure {
         StoreError::NotFound(message) => error_with(StatusCode::NOT_FOUND, "not_found", message),
+        StoreError::Forbidden(message) => error(StatusCode::FORBIDDEN, "forbidden", message),
         StoreError::Conflict(message, current) => {
             let mut body = json!({"error": {"type": "conflict", "message": message}});
             if !current.is_null() {
@@ -1537,6 +1621,7 @@ async fn show_record(state: &AdminState, records: Records, id: &str) -> Response
 async fn set_blocked(
     state: &AdminState,
     actor: &Actor,
+    full_admin: bool,
     records: Records,
     id: &str,
     blocked: bool,
@@ -1546,6 +1631,10 @@ async fn set_blocked(
     let id = answer!(store::checked_id(id).map_err(failed));
     change(state, actor, async |transaction| {
         let changed = store::set_blocked(transaction, actor, records, id, blocked, read.version).await?;
+        // Checked with the record locked. A refusal undoes the change with the transaction.
+        if records == Records::Users {
+            keys::blocking(transaction, id, full_admin, changed).await?;
+        }
         Ok(Answer::ok(
             json!({"id": id, "blocked": blocked, "changed": changed, "version": read.version + i64::from(changed)}),
         ))
@@ -1564,19 +1653,32 @@ async fn show_user(State(state): State<AdminState>, Path(id): Path<String>) -> R
 async fn block_user(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
+    axum::Extension(admin): axum::Extension<Admin>,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Response {
-    set_blocked(&state, &actor, Records::Users, &id, true, bytes).await
+    let full_admin = admin.is_full_admin();
+    set_blocked(&state, &actor, full_admin, Records::Users, &id, true, bytes).await
 }
 
 async fn unblock_user(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
+    axum::Extension(admin): axum::Extension<Admin>,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Response {
-    set_blocked(&state, &actor, Records::Users, &id, false, bytes).await
+    let full_admin = admin.is_full_admin();
+    set_blocked(
+        &state,
+        &actor,
+        full_admin,
+        Records::Users,
+        &id,
+        false,
+        bytes,
+    )
+    .await
 }
 
 async fn list_teams(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
@@ -1590,19 +1692,32 @@ async fn show_team(State(state): State<AdminState>, Path(id): Path<String>) -> R
 async fn block_team(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
+    axum::Extension(admin): axum::Extension<Admin>,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Response {
-    set_blocked(&state, &actor, Records::Teams, &id, true, bytes).await
+    let full_admin = admin.is_full_admin();
+    set_blocked(&state, &actor, full_admin, Records::Teams, &id, true, bytes).await
 }
 
 async fn unblock_team(
     State(state): State<AdminState>,
     axum::Extension(actor): axum::Extension<Actor>,
+    axum::Extension(admin): axum::Extension<Admin>,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Response {
-    set_blocked(&state, &actor, Records::Teams, &id, false, bytes).await
+    let full_admin = admin.is_full_admin();
+    set_blocked(
+        &state,
+        &actor,
+        full_admin,
+        Records::Teams,
+        &id,
+        false,
+        bytes,
+    )
+    .await
 }
 
 async fn list_organizations(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {

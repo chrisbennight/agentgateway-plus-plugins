@@ -96,6 +96,9 @@ pub enum Permission {
     ApprovePrices,
     /// Block and unblock users and teams.
     BlockCallers,
+    /// Create, change and revoke API keys, replace their secrets, and create teams. A key with a
+    /// dashboard role or admin permissions also needs the admin role.
+    ManageKeys,
     /// Approve or reject MCP tool definitions.
     ReviewToolDefinitions,
     /// Change the review modes of MCP tool definitions. Apart from the decisions about single
@@ -121,7 +124,7 @@ pub enum Permission {
 
 impl Permission {
     /// Every permission.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Read,
         Self::ReadAccess,
         Self::ReadHealth,
@@ -133,6 +136,7 @@ impl Permission {
         Self::ApproveModels,
         Self::ApprovePrices,
         Self::BlockCallers,
+        Self::ManageKeys,
         Self::ReviewToolDefinitions,
         Self::ManageToolReviewModes,
         Self::ManageRoleMappings,
@@ -146,7 +150,7 @@ impl Permission {
 
     /// The permission sets a platform admin may grant an agent, each named after the permission
     /// it grants: every permission but those [reserved for people](Self::reserved_for_people).
-    pub const AGENT_SETS: [Self; 18] = [
+    pub const AGENT_SETS: [Self; 19] = [
         Self::Read,
         Self::ReadAccess,
         Self::ReadHealth,
@@ -158,6 +162,7 @@ impl Permission {
         Self::ApproveModels,
         Self::ApprovePrices,
         Self::BlockCallers,
+        Self::ManageKeys,
         Self::ReviewToolDefinitions,
         Self::ManageToolReviewModes,
         Self::SetPrices,
@@ -185,6 +190,7 @@ impl Permission {
             Self::ApproveModels => "approve_models",
             Self::ApprovePrices => "approve_prices",
             Self::BlockCallers => "block_callers",
+            Self::ManageKeys => "manage_keys",
             Self::ReviewToolDefinitions => "review_tool_definitions",
             Self::ManageToolReviewModes => "manage_tool_review_modes",
             Self::ManageRoleMappings => "manage_role_mappings",

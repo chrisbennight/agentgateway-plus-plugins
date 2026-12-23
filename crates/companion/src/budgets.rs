@@ -62,6 +62,16 @@ impl Budgets {
             Some(entries) => Some(parse_all(entries, &zone, "budgets.defaults", false)?),
         };
         let initial = parse_all(&settings.initial, &zone, "budgets.initial", true)?;
+        // Only creating a key makes its record, so that its name is free until then.
+        if let Some(index) = initial.iter().position(|spec| {
+            spec.owner_kind == OwnerKind::User
+                && spec.owner_id.as_deref().is_some_and(crate::keys::is_key_id)
+        }) {
+            return Err(format!(
+                "budgets.initial[{index}]: a key's budget is set when the key is created"
+            )
+            .into());
+        }
         Ok(Self {
             zone,
             defaults,

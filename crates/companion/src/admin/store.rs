@@ -27,6 +27,7 @@ use crate::budgets::{
     parse_entry,
 };
 use crate::config::{BudgetEntry, ReviewMode, ToolReviewSettings};
+use crate::keys::is_key_id;
 use crate::ledger::{BUDGET_LIST, BudgetState, OwnerKind, budget_state, current_starts};
 use crate::mcp::reviews::{Modes, Standing, Withheld, choose_mode};
 use crate::money::{format_dollars, parse_limit};
@@ -51,6 +52,8 @@ pub const EXPORT_FORMAT: &str = "agentgateway-plus budgets 1";
 pub enum StoreError {
     /// The target does not exist.
     NotFound(&'static str),
+    /// The caller may not make this change to this target.
+    Forbidden(&'static str),
     /// The change conflicts with the current state, which is given.
     Conflict(&'static str, Value),
     /// The request is not valid; the message names the rule, never a value.
@@ -396,7 +399,7 @@ fn default_from_row(row: &tokio_postgres::Row, zone: &Zone) -> Result<(Value, Bu
 }
 
 /// Takes the budget settings' lock for the rest of a budget change's transaction.
-async fn lock_budgets(transaction: &Transaction<'_>) -> Result<()> {
+pub(super) async fn lock_budgets(transaction: &Transaction<'_>) -> Result<()> {
     transaction
         .execute("SELECT pg_advisory_xact_lock($1)", &[&SETTINGS_LOCK])
         .await?;
@@ -539,7 +542,7 @@ fn owner_target(kind: OwnerKind) -> &'static str {
 /// Creates the record of an owner first named by an admin, as if first seen in a request: with
 /// the default budgets of its kind. Records the creation with the budgets given, and returns
 /// them, or `None` if the record existed.
-async fn create_owner_seen_first(
+pub(super) async fn create_owner_seen_first(
     client: &Transaction<'_>,
     actor: &Actor,
     kind: OwnerKind,
@@ -577,6 +580,32 @@ async fn create_owner_seen_first(
     Ok(Some(given))
 }
 
+/// The budgets of one owner, by id, as the change records and answers show them, without
+/// spending.
+pub(super) async fn owner_budgets(
+    client: &Transaction<'_>,
+    kind: OwnerKind,
+    owner: &str,
+    zone: &Zone,
+) -> Result<Vec<Value>> {
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {BUDGET_COLUMNS} FROM budgets WHERE owner_kind = $1 AND owner_id = $2
+                 ORDER BY id"
+            ),
+            &[&kind.stored(), &owner],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| budget_row(row, zone).map(|(value, _, _)| value))
+        .collect()
+}
+
+/// The refusal of a budget that names a key nobody created: only creating a key makes its record,
+/// so that its name is free until then.
+const NO_SUCH_KEY: &str = "no key has this id; create the key first";
+
 /// Adds a budget for a named owner and returns it as written. An owner not seen yet is created
 /// as if first seen in a request, with the default budgets of its kind; if one of those has the
 /// same periods as the new budget, it is given the new budget's limit instead. Otherwise an owner
@@ -592,6 +621,9 @@ pub async fn create_budget(
     let owner = spec.owner_id.clone().unwrap_or_default();
     lock_budgets(transaction).await?;
     let given = create_owner_seen_first(transaction, actor, spec.owner_kind, &owner, zone).await?;
+    if spec.owner_kind == OwnerKind::User && given.is_some() && is_key_id(&owner) {
+        return Err(StoreError::NotFound(NO_SUCH_KEY));
+    }
     let row = transaction
         .query_opt(
             ADD_BUDGET_UNLESS_SAME_PERIODS,
@@ -2128,6 +2160,15 @@ pub async fn import(
             .filter_map(|spec| Some((spec.owner_kind, spec.owner_id.clone()?))),
     )
     .await?;
+    if created
+        .iter()
+        .any(|(kind, owner)| *kind == OwnerKind::User && is_key_id(owner))
+    {
+        return Err(StoreError::Invalid(
+            "the file holds a budget of a key that does not exist; create its keys first"
+                .to_owned(),
+        ));
+    }
     for (kind, owner) in &created {
         let target = owner_target(*kind);
         record_change(

@@ -11,6 +11,7 @@ mod charging;
 mod first_slice;
 mod foundations;
 mod gateway;
+mod keys;
 mod ledger;
 mod mcp;
 // The MCP client of the behaviour tests, shared rather than copied.

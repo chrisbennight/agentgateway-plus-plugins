@@ -11,7 +11,7 @@ use companion::migrations::{self, MIGRATIONS, Migration};
 use crate::support::{Database, config};
 
 /// The tables the migrations create.
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "budgets",
     "budget_usage",
     "audit_log",
@@ -22,6 +22,7 @@ const TABLES: [&str; 10] = [
     "default_budgets",
     "mcp_tool_reviews",
     "mcp_review_modes",
+    "key_secrets",
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -332,6 +333,54 @@ async fn price_checks(database: &Database) -> BTreeMap<String, String> {
         .iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect()
+}
+
+/// Users and agents recorded before keys had records of their own keep what they had: they are
+/// people and agents, and an instance of the previous release still records callers.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_keys_leaves_existing_users_and_agents() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.unwrap();
+    let before = MIGRATIONS.partition_point(|m| m.version < 38);
+    migrations::apply(&mut client, &MIGRATIONS[..before])
+        .await
+        .unwrap();
+    database
+        .execute("INSERT INTO users (id, blocked) VALUES ('https://issuer#alice', true)")
+        .await;
+    database
+        .execute(
+            "INSERT INTO agents (issuer, subject, display_name, permission_sets)
+             VALUES ('https://issuer', 'bot', 'bot', '{read}')",
+        )
+        .await;
+    let applied = migrations::apply(&mut client, MIGRATIONS).await.unwrap();
+    assert!(applied.applied.contains(&38));
+    client
+        .execute(
+            companion::callers::RECORD_CALLER,
+            &[&Some("key:blue#ci"), &Some("blue"), &None::<&str>],
+        )
+        .await
+        .unwrap();
+    let rows = client
+        .query("SELECT kind, blocked, version FROM users ORDER BY id", &[])
+        .await
+        .unwrap();
+    let users: Vec<(String, bool, i64)> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        users,
+        [("person".into(), true, 1), ("person".into(), false, 1)]
+    );
+    let agent = client
+        .query_one("SELECT subject, key_id FROM agents", &[])
+        .await
+        .unwrap();
+    assert_eq!(agent.get::<_, &str>(0), "bot");
+    assert_eq!(agent.get::<_, Option<&str>>(1), None);
 }
 
 async fn table_count(database: &Database) -> i64 {
