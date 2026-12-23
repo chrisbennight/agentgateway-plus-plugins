@@ -319,7 +319,7 @@ still in flight), version checks on edits, export and import.
   - Deleting expired detail never changes a roll-up already computed; TimescaleDB documents how
     refreshing an aggregate over deleted raw data erases it
     ([retention with continuous aggregates](https://github.com/timescale/docs/blob/latest/use-timescale/data-retention/data-retention-with-continuous-aggregates.md)).
-  - Months are built from days, not from weeks, because weeks do not divide months
+  - Months are never built from weeks, because weeks do not divide months
     ([hierarchical continuous aggregates](https://www.tigerdata.com/docs/learn/continuous-aggregates/hierarchical-continuous-aggregates)).
   - Roll-ups store sums and counts (dollars, tokens per kind, requests, unpriced quantities), so
     any coarser total is exact.

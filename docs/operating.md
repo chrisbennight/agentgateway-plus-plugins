@@ -57,8 +57,9 @@ monitor spending. The companion charges every request from its usage counts at t
 own [price catalog](../crates/companion/README.md#the-price-catalog), KServe inference calls
 included, at their price per call. Watch `companion_unpriced_usage_total`: it counts usage that
 had no route, price or rate, or whose counts contradict each other, which is served but not charged (see
-[Usage without a price](../crates/companion/README.md#usage-without-a-price)); give the route a
-price to charge its later requests. To find usage reports that were lost or recorded twice, set
+[Usage without a price](../crates/companion/README.md#usage-without-a-price)). Its `reason` label
+says which. Give the route a price to charge its later requests; a price does not help with
+`inconsistent_counts`. To find usage reports that were lost or recorded twice, set
 the companion's `[reconciliation]`, listing every agentgateway instance's metrics address: it
 compares the usage counts the companion recorded with agentgateway's request and token counters
 and raises `companion_reconciliation_alert` when they disagree (see

@@ -423,8 +423,10 @@ before the decision is returned (see [The audit writer](#the-audit-writer)). A m
 record for its gateway check and one for each server attempt (every retry and fallback), and
 all of them carry the request id the gateway check handed out. A model list adds, under the same
 id, one record per model it asked about, or one record saying why the list was refused (see
-[The model list](#the-model-list)). An MCP request has one record with an id of its own, and the
-filtering of a tool list another. Each record holds:
+[The model list](#the-model-list)). An MCP request that agentgateway asks the companion about has
+one record with an id of its own, and the filtering of a tool list another. A request that fails
+before that, for example because a server does not answer, is only in agentgateway's log. Each
+record holds:
 
 | Column | What it says |
 |---|---|

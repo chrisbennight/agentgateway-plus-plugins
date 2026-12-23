@@ -89,8 +89,9 @@ Checked on 2026-12-08 against this image: alice's token had header
 
 ### Separate API audiences
 
-Use `agw-plus-demo-cli` for model calls. For the admin page or API, change the sign-in
-command above to use `client_id=agw-plus-admin-cli` and sign in as erin or frank. A role alone cannot make a model
+Use `agw-plus-demo-cli` for model calls. The admin page has [its own
+sign-in](../../docs/operating.md#ports-and-access) in the browser. For the admin API, change the
+sign-in command above to use `client_id=agw-plus-admin-cli` and sign in as erin or frank. A role alone cannot make a model
 token valid for admin. The example admin client uses the same demo-only password grant.
 
 
