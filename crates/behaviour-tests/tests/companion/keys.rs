@@ -893,6 +893,22 @@ async fn a_key_that_does_not_fit_the_rules_is_not_created() {
         refused["error"]["message"], "budgets must be at most 500",
         "{refused}"
     );
+    // A secret pasted where the change history would keep it is refused, and not repeated.
+    let secret = format!("agwp_{}", "0123456789abcdef".repeat(4));
+    for (idempotency_key, name) in [(Some(secret.as_str()), "k"), (None, secret.as_str())] {
+        let (status, refused) = pair
+            .send(
+                0,
+                &admin,
+                "POST",
+                "/keys",
+                idempotency_key,
+                Some(json!({"name": name})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_absent(&refused.to_string(), &secret, "the refusal");
+    }
     for sql in [
         "SELECT count(*) FROM users",
         "SELECT count(*) FROM key_secrets",
@@ -1159,18 +1175,22 @@ async fn only_a_full_admin_creates_or_changes_a_key_with_admin_access() {
         assert!(refused["error"].get("current").is_none(), "{refused}");
         assert!(!refused.to_string().contains("dashboard_role"), "{refused}");
     }
-    // Blocking such a key is a change too, whoever may block users.
+    // Blocking such a key is a change too, whoever may block users. A version that is not the
+    // current one is refused the same way, and answers nothing of the key.
     for agent in [&reader, &trusted] {
-        api(
-            &pair,
-            0,
-            agent,
-            "POST",
-            "/users/key%3Aboss/block",
-            Some(json!({"version": 1})),
-            StatusCode::FORBIDDEN,
-        )
-        .await;
+        for version in [1, 0] {
+            let refused = api(
+                &pair,
+                0,
+                agent,
+                "POST",
+                "/users/key%3Aboss/block",
+                Some(json!({"version": version})),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            assert!(refused["error"].get("current").is_none(), "{refused}");
+        }
     }
     assert_eq!(state().await, before);
     assert_eq!(

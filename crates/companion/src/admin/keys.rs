@@ -345,28 +345,40 @@ fn require(full_admin: bool, admin_access: bool) -> Result<()> {
     Ok(())
 }
 
-/// What blocking or unblocking the user `id` means if it is a key: someone who is not a full admin
-/// is refused for one with admin access, and a change raises the keys' data revision. Call it in
-/// the change's transaction, after it locked the user's record.
-pub(super) async fn blocking(
+/// Locks the user `id` to be blocked or unblocked, and refuses a key with admin access to anyone
+/// but a full admin. Returns whether it is a key. A user with no record is refused here, so that
+/// none can appear between this check and the change.
+pub(super) async fn before_blocking(
     transaction: &Transaction<'_>,
     id: &str,
     full_admin: bool,
-    changed: bool,
-) -> Result<()> {
+) -> Result<bool> {
+    let row = transaction
+        .query_opt(
+            "SELECT kind = 'key' FROM users WHERE id = $1 FOR UPDATE",
+            &[&id],
+        )
+        .await?
+        .ok_or(StoreError::NotFound("no record has this id"))?;
+    if !row.try_get::<_, bool>(0)? {
+        return Ok(false);
+    }
+    // Read once the lock is held, so that it includes what an earlier change committed.
     let row = transaction
         .query_one(
-            "SELECT count(*) > 0,
-                    coalesce(bool_or(u.dashboard_role IS NOT NULL
-                        OR EXISTS (SELECT 1 FROM agents a WHERE a.key_id = u.id)), false)
-             FROM users u WHERE u.id = $1 AND u.kind = 'key'",
+            "SELECT u.dashboard_role IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM agents a WHERE a.key_id = u.id)
+             FROM users u WHERE u.id = $1",
             &[&id],
         )
         .await?;
-    require(full_admin, row.try_get(1)?)?;
-    if row.try_get(0)? && changed {
-        bump(transaction, Area::Keys).await?;
-    }
+    require(full_admin, row.try_get(0)?)?;
+    Ok(true)
+}
+
+/// Raises the keys' data revision after a key was blocked or unblocked.
+pub(super) async fn after_blocking(transaction: &Transaction<'_>) -> Result<()> {
+    bump(transaction, Area::Keys).await?;
     Ok(())
 }
 

@@ -10338,7 +10338,7 @@
         "name": "Idempotency-Key",
         "in": "header",
         "required": false,
-        "description": "Makes the change safe to repeat: any text you choose (1 to 255 printable ASCII characters without spaces), the same for every attempt at one change. A repeat with the same key and the same request (method, path with query, and body) gets the first answer and changes nothing, from either instance; the same key with a different request is refused with 422 `idempotency_key_reused`. A refused change stores nothing, so its repeat is decided again. Keys belong to whoever sent them and are kept for 24 hours.",
+        "description": "Makes the change safe to repeat: any text you choose (1 to 255 printable ASCII characters without spaces, and not the secret of an API key), the same for every attempt at one change. A repeat with the same key and the same request (method, path with query, and body) gets the first answer and changes nothing, from either instance; the same key with a different request is refused with 422 `idempotency_key_reused`. A refused change stores nothing, so its repeat is decided again. Keys belong to whoever sent them and are kept for 24 hours.",
         "schema": {
           "type": "string",
           "minLength": 1,

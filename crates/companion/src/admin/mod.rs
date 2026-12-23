@@ -1082,7 +1082,7 @@ async fn request_key(request: Request) -> Result<(Option<RequestKey>, Request), 
                 "invalid",
                 &format!(
                     "send one Idempotency-Key of 1 to {} printable ASCII characters without \
-                     spaces",
+                     spaces, and not a key's secret",
                     idempotency::MAX_KEY_BYTES
                 ),
             ));
@@ -1630,10 +1630,13 @@ async fn set_blocked(
     let read: registry::Version = answer!(body(&bytes));
     let id = answer!(store::checked_id(id).map_err(failed));
     change(state, actor, async |transaction| {
-        let changed = store::set_blocked(transaction, actor, records, id, blocked, read.version).await?;
-        // Checked with the record locked. A refusal undoes the change with the transaction.
-        if records == Records::Users {
-            keys::blocking(transaction, id, full_admin, changed).await?;
+        // Before the version is compared, which answers the record as it is.
+        let key = records == Records::Users
+            && keys::before_blocking(transaction, id, full_admin).await?;
+        let changed =
+            store::set_blocked(transaction, actor, records, id, blocked, read.version).await?;
+        if key && changed {
+            keys::after_blocking(transaction).await?;
         }
         Ok(Answer::ok(
             json!({"id": id, "blocked": blocked, "changed": changed, "version": read.version + i64::from(changed)}),

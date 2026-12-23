@@ -1311,8 +1311,8 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 A caller's request history counts whole requests per page. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision for the whole list, allowed when the list was answered. Filtering decisions by `server` also finds the lists that came from that server. Filtering by `tool` finds calls, because a list does not name its tools; releases up to 1.1 also recorded each listed tool, as `mcp_list`. To load the next page of that history, pass the first decision ID of the oldest request as `before`. In `view=decisions`, each page counts individual decisions instead. Pass its `next_before` as `before`. Records leave out tool arguments and results.
 
 **Changes are safe to repeat.** Every change accepts an `Idempotency-Key` header: any text the
-client chooses (1 to 255 printable ASCII characters without spaces), the same for every attempt
-at one change. The key is claimed, and the answer stored, in the change's own transaction. A
+client chooses (1 to 255 printable ASCII characters without spaces, and not the secret of an API
+key), the same for every attempt at one change. The key is claimed, and the answer stored, in the change's own transaction. A
 repeat with the same key and the same request (method, path with query, and body) gets the first
 answer, from either instance, and changes nothing; one that arrives while the first is still
 running waits for it. The same key with a different request is refused with 422
@@ -1397,7 +1397,7 @@ curl -X POST http://127.0.0.1:9200/api/v1/keys \
 
 | Field | Meaning | When left out |
 |---|---|---|
-| `name` | 1 to 128 ASCII letters, digits, `.`, `_` and `-`, other than `.` and `..`. It never changes and is never used again, also after the key is revoked. | Required |
+| `name` | 1 to 128 ASCII letters, digits, `.`, `_` and `-`, other than `.` and `..`, and not a key's secret. It never changes and is never used again, also after the key is revoked. | Required |
 | `team`, `organization` | Whose budgets the key's requests also count toward. One not seen yet is created, with the default budgets of its kind. | None |
 | `roles` | Role names for access policies, as a token's claims give them. | None |
 | `expires_at` | When the key stops working, such as `2027-01-01T00:00:00Z`. | Never |

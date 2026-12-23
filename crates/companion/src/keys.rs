@@ -25,9 +25,11 @@ pub const MAX_NAME_BYTES: usize = 128;
 
 /// Whether `name` can name a key: 1 to [`MAX_NAME_BYTES`] ASCII letters, digits, `.`, `_` and
 /// `-`, so an id is safe to write in a URL, a policy and a log. `.` and `..` are not names: in a
-/// URL's path they mean a place, not a name, and clients rewrite them away.
+/// URL's path they mean a place, not a name, and clients rewrite them away. A key's secret is not
+/// a name either: a name is kept, and shown, for good.
 pub fn valid_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
+        && !holds_secret(name)
         && name.len() <= MAX_NAME_BYTES
         && name
             .bytes()
@@ -73,6 +75,11 @@ pub fn without_secrets(text: &str) -> String {
         }
     }
     clean
+}
+
+/// Whether `text` holds what looks like a key's secret, in whole or in large part.
+pub fn holds_secret(text: &str) -> bool {
+    without_secrets(text) != text
 }
 
 /// The characters of a secret that are stored as they are, to tell secrets apart.
@@ -168,6 +175,7 @@ mod tests {
             "a:b",
             "caf\u{e9}",
             &"n".repeat(MAX_NAME_BYTES + 1),
+            &format!("{KEY_PREFIX}{}", "0123456789abcdef".repeat(4)),
         ] {
             assert!(!valid_name(name), "{name:?}");
         }
