@@ -19,15 +19,18 @@ use crate::{COMPANIONS, Stack};
 /// How often to look.
 const EVERY: Duration = Duration::from_millis(200);
 
-/// Prints a line for each time it looks, and one for each statement running for over 200 ms: the
-/// time, the milliseconds so far, what it waits for, and its text, which has no values. The first
-/// two columns tell one statement from another.
+/// Prints a line for each time it looks, and one for each statement that began over 200 ms ago and
+/// is still running, or whose transaction is open and idle: what it waits for, the time, the
+/// milliseconds since it began, and its text, which has no values. The first three columns tell one
+/// statement, and each thing it waited for, from another.
 const LONG_STATEMENTS: &str = r"SELECT 'looked'
     UNION ALL
-    SELECT concat_ws('|', pid, query_start, to_char(clock_timestamp() AT TIME ZONE 'utc',
-            'HH24:MI:SS.MS'),
+    SELECT concat_ws('|', pid, query_start,
+        CASE WHEN state = 'active'
+            THEN coalesce(wait_event_type || '/' || wait_event, 'not waiting')
+            ELSE state || ' since the statement ended' END,
+        to_char(clock_timestamp() AT TIME ZONE 'utc', 'HH24:MI:SS.MS'),
         round(extract(epoch FROM clock_timestamp() - query_start) * 1000) || ' ms',
-        coalesce(wait_event_type || '/' || wait_event, 'not waiting'),
         left(regexp_replace(query, '\s+', ' ', 'g'), 120))
     FROM pg_stat_activity
     WHERE state <> 'idle' AND pid <> pg_backend_pid()
@@ -37,7 +40,8 @@ const LONG_STATEMENTS: &str = r"SELECT 'looked'
 #[derive(Default)]
 struct Seen {
     looks_at_database: usize,
-    /// The latest look at each long statement, by its first two columns.
+    /// The latest look at each long statement, by its first three columns, so that a wait stays
+    /// known when the statement goes on.
     statements: BTreeMap<String, String>,
     looks_at_disk: usize,
     /// When something waited for the disk for at least half the time, or the test itself was held
@@ -69,11 +73,12 @@ impl Watch {
     fn print(&self) {
         let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         eprintln!(
-            "statements that took over 200 ms, at the last of {} looks that saw each:",
+            "statements that took over 200 ms, by their start, process and each wait, at the last \
+             of {} looks that saw it:",
             seen.looks_at_database
         );
-        for statement in seen.statements.values() {
-            eprintln!("  {statement}");
+        for (statement, shown) in &seen.statements {
+            eprintln!("  {statement}|{shown}");
         }
         eprintln!(
             "when the disk was busy, in {} looks (0 where the system does not say):",
@@ -87,7 +92,10 @@ impl Watch {
             let log = Command::new("docker")
                 .args(["logs", &format!("{}-{instance}-1", self.project)])
                 .output();
-            let Ok(log) = log else { continue };
+            let Some(log) = log.ok().filter(|log| log.status.success()) else {
+                eprintln!("  its log could not be read");
+                continue;
+            };
             let log = [log.stdout, log.stderr].concat();
             for line in String::from_utf8_lossy(&log)
                 .lines()
@@ -131,9 +139,10 @@ fn watch_database(project: &str, seen: &Arc<Mutex<Seen>>) -> Option<Child> {
             let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
             if line == "looked" {
                 seen.looks_at_database += 1;
-            } else if let [pid, started, shown] = line.splitn(3, '|').collect::<Vec<_>>()[..] {
+            } else if let [pid, started, wait, shown] = line.splitn(4, '|').collect::<Vec<_>>()[..]
+            {
                 seen.statements
-                    .insert(format!("{started} {pid}"), shown.to_owned());
+                    .insert(format!("{started} {pid} {wait}"), shown.to_owned());
             }
         }
     });
