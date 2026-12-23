@@ -94,6 +94,8 @@ from source instead, leave out the two `export` lines here, and
 ### 2. Try models
 
 This needs Python 3.9 or later. The first start builds small test servers and takes a few minutes.
+Each run of the example removes any zero-dollar hourly budget Alice has, including one you set
+yourself.
 
 ```sh
 docker compose --file compose.yaml --file deploy/compose/published-images.yaml up --wait
@@ -102,8 +104,7 @@ python3 examples/clients/python-examples.py
 
 The [example](examples/clients/README.md) approves the demo's models and sends requests as three
 people. Alice can run the fraud model because she is a researcher. Dave cannot. When an administrator
-sets Alice's hourly budget to zero, even her usual chat request stops. Each run removes any
-zero-dollar hourly budget Alice has, including one you set yourself. Part of the output:
+sets Alice's hourly budget to zero, even her usual chat request stops. Part of the output:
 
 ```text
 4. alice runs the KServe model fraud-detector
