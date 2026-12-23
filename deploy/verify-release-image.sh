@@ -28,7 +28,7 @@ case "$image" in
   *) echo "give the image by digest, such as ...companion@sha256:..." >&2; exit 2 ;;
 esac
 case "$revision" in
-  v[0-9]*) revision="refs/tags/$revision" ;;
+  v[0-9]*) ;;
   *)
     if ! "$(dirname "$0")/is-commit-id.sh" "$revision"; then
       echo "give the release tag, such as v0.2.0, or a full commit ID" >&2
@@ -66,7 +66,17 @@ if ! git -C "$history" merge-base --is-ancestor "$commit" refs/heads/main; then
   echo "${image} was built from ${commit}, which is not on main" >&2
   exit 1
 fi
-if [ "$(git -C "$history" rev-parse --verify "${revision}^{commit}")" != "$commit" ]; then
+# show-ref takes only the exact name of a tag, not an expression such as v0.2.0~1.
+case "$revision" in
+  v[0-9]*)
+    git -C "$history" show-ref --verify --quiet "refs/tags/$revision" || {
+      echo "there is no release tag $revision" >&2
+      exit 1
+    }
+    revision="$(git -C "$history" rev-parse --verify "refs/tags/${revision}^{commit}")"
+    ;;
+esac
+if [ "$revision" != "$commit" ]; then
   echo "${image} was built from ${commit}, not from $2" >&2
   exit 1
 fi

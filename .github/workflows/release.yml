@@ -80,8 +80,9 @@ jobs:
     name: Give the published images the version
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
+      actions: read
       attestations: read
       contents: read
       packages: write
@@ -102,7 +103,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       # Main signs and attests the images only after every check has passed, so images that failed
-      # one cannot get a version.
+      # one cannot get a version. The newest publish run must have succeeded, because one that
+      # stopped half way can leave the two commit tags on images from different runs. Look only
+      # after reading both digests, so that a run repeated in between is noticed.
       - name: Find and verify the images main published for this commit
         id: images
         env:
@@ -111,16 +114,35 @@ jobs:
           for service in companion cedar-pdp; do
             tag="${PREFIX}/${service}:sha-${GITHUB_SHA}"
             if ! digest="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')"; then
-              echo "main has not published this commit; tag the commit of a successful Publish run" >&2
+              echo "cannot read ${tag}; main may not have published this commit" >&2
               exit 1
             fi
             deploy/verify-release-image.sh "${PREFIX}/${service}@${digest}" "$GITHUB_REF_NAME"
             echo "${service}-digest=${digest}" >> "$GITHUB_OUTPUT"
           done
+          newest="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/publish.yml/runs?head_sha=${GITHUB_SHA}&branch=main&per_page=1" \
+            --jq '.workflow_runs[0].conclusion')"
+          if [ "$newest" != success ]; then
+            echo "the newest Publish run for this commit has not succeeded" >&2
+            exit 1
+          fi
+      # Vulnerabilities can become known, and exceptions can expire, after the images were
+      # published. Run the scanner only if Trivy's own release workflow signed it.
+      - run: deploy/verify-trivy-image.sh
+      - name: Scan the images again
+        env:
+          COMPANION_DIGEST: ${{ steps.images.outputs.companion-digest }}
+          CEDAR_PDP_DIGEST: ${{ steps.images.outputs.cedar-pdp-digest }}
+        run: |
+          failed=0
+          deploy/scan-platforms.sh "${PREFIX}/companion@${COMPANION_DIGEST}" scan/companion || failed=1
+          deploy/scan-platforms.sh "${PREFIX}/cedar-pdp@${CEDAR_PDP_DIGEST}" scan/cedar-pdp || failed=1
+          cat scan/*/blocking.md >> "$GITHUB_STEP_SUMMARY" 2> /dev/null || true
+          exit "$failed"
       # The release version, and the release version with the agentgateway version it was tested
       # against. A registry cannot set several tags at once, so a failure here can leave some tags
       # set; setting a tag again to the same digest changes nothing, so re-running this job
-      # finishes the work.
+      # finishes the work. A version never moves to another image.
       - name: Tag the images
         env:
           COMPANION_DIGEST: ${{ steps.images.outputs.companion-digest }}
@@ -128,6 +150,19 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           AGENTGATEWAY_VERSION: ${{ needs.prepare.outputs.agentgateway-version }}
         run: |
+          for pair in "${PREFIX}/companion@${COMPANION_DIGEST}" "${PREFIX}/cedar-pdp@${CEDAR_PDP_DIGEST}"; do
+            for tag in "${pair%@*}:${VERSION}" "${pair%@*}:${VERSION}-agentgateway-${AGENTGATEWAY_VERSION}"; do
+              if existing="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}' 2> inspect.err)"; then
+                if [ "$existing" != "${pair##*@}" ]; then
+                  echo "${tag} already names another image" >&2
+                  exit 1
+                fi
+              elif ! grep -qF "${tag}: not found" inspect.err; then
+                cat inspect.err >&2
+                exit 1
+              fi
+            done
+          done
           for pair in "${PREFIX}/companion@${COMPANION_DIGEST}" "${PREFIX}/cedar-pdp@${CEDAR_PDP_DIGEST}"; do
             # Copy the verified index unchanged.
             docker buildx imagetools create --prefer-index=false \

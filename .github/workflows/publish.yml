@@ -15,6 +15,7 @@ on:
     branches: [main]
     paths:
       - ".dockerignore"
+      - ".github/vulnerability-exceptions.trivyignore"
       - ".github/workflows/publish.yml"
       - "Cargo.lock"
       - "Cargo.toml"

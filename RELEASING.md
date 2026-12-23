@@ -55,12 +55,12 @@ delete one.
    [`Cargo.toml`](Cargo.toml) to the new version, such as `0.2.0` (or `0.2.0-rc.1` for a
    pre-release), run `cargo check --workspace` so `Cargo.lock` records it, and merge. The release
    refuses a tag that does not match this version. Wait until the "Publish" run of that merge
-   succeeds.
-3. **Tag the merged commit and push the tag:**
+   succeeds, and note its commit.
+3. **Tag that commit and push the tag.** `main` may have moved on since, so name the commit:
 
    ```sh
    git fetch origin
-   git tag --annotate v0.2.0 --message "Release v0.2.0" origin/main
+   git tag --annotate v0.2.0 --message "Release v0.2.0" <commit>
    git push origin v0.2.0
    ```
 
@@ -124,8 +124,11 @@ fix the cause on `main`; that merge publishes its own images.
    to a commit on `main`. (A guard against mistakes only; see
    [Protect release tags](#protect-release-tags).)
 2. **Finds and verifies the images** `main` published for that commit, with
-   `deploy/verify-release-image.sh`, as described below. It stops if there are none or a check fails.
-3. **Tags** those images with the version, without rebuilding them.
+   `deploy/verify-release-image.sh`, as described below. It stops if there are none, a check fails, or
+   the newest "Publish" run of the commit did not succeed. It then scans both images again, because
+   a vulnerability can become known after they were published.
+3. **Tags** those images with the version, without rebuilding them. It refuses to move a version to
+   another image.
 4. **Creates the GitHub release**, with `images.json` attached (the tag, the commit, and the
    references of both images and of agentgateway's by digest), and notes listing the image digests,
    the agentgateway image and its digest, and the fact that agentgateway publishes no SBOM
@@ -148,7 +151,7 @@ under Actions, "Release". Nothing in the run builds an image, so re-running it i
 - **"Create the GitHub release".** Both images are tagged; only the GitHub release with its notes and
   `images.json` is missing. Re-run failed jobs to create it.
 
-### A vulnerability blocks publishing
+### A vulnerability blocks publishing or a release
 
 Prefer a fix: update the base image digest in the Dockerfiles (Renovate proposes these), or update
 the crate. If the finding cannot affect the service and no fix can ship yet, add an exception in a
