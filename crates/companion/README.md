@@ -1398,8 +1398,8 @@ curl -X POST http://127.0.0.1:9200/api/v1/keys \
 | Field | Meaning | When left out |
 |---|---|---|
 | `name` | 1 to 128 ASCII letters, digits, `.`, `_` and `-`, other than `.` and `..`, and not a key's secret. It never changes and is never used again, also after the key is revoked. | Required |
-| `team`, `organization` | Whose budgets the key's requests also count toward. One not seen yet is created, with the default budgets of its kind. | None |
-| `roles` | Role names for access policies, as a token's claims give them. | None |
+| `team`, `organization` | Whose budgets the key's requests also count toward. One not seen yet is created, with the default budgets of its kind. Not a key's secret. | None |
+| `roles` | Role names for access policies, as a token's claims give them. Not a key's secret. | None |
 | `expires_at` | When the key stops working, such as `2027-01-01T00:00:00Z`. | Never |
 | `model_access`, `tool_access` | What the key may reach. | Models yes, tools no |
 | `dashboard_role` | `admin`, `viewer`, `finance_viewer`, `team_lead` or `developer`. | None |
