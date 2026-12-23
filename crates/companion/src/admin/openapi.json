@@ -1433,7 +1433,7 @@
         "description": "A team lead reads only the budgets of its teams; naming another owner kind or team is refused with 403."
       },
       "post": {
-        "summary": "Add a budget for a named owner; an owner not seen yet is created with its default budgets, and a default with the same periods is given this budget's limit instead",
+        "summary": "Add a budget for a named owner; an owner not seen yet is created with its default budgets, and a default with the same periods is given this budget's limit instead; a user `key:<name>` must be a key that already exists",
         "operationId": "create_budget",
         "x-permission": "manage_budgets",
         "security": [
@@ -1472,6 +1472,9 @@
           },
           "422": {
             "$ref": "#/components/responses/IdempotencyKeyReused"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         },
         "requestBody": {
@@ -4217,7 +4220,7 @@
     },
     "/api/v1/import": {
       "post": {
-        "summary": "Import a budget file (at most 10,000 entries and 16 MiB): add or update each budget it names, and replace the defaults if it has them; owners not seen yet are created without default budgets, so the file restores exactly what it lists",
+        "summary": "Import a budget file (at most 10,000 entries and 16 MiB): add or update each budget it names, and replace the defaults if it has them; owners not seen yet are created without default budgets, so the file restores exactly what it lists; a file naming a key that does not exist is refused whole",
         "operationId": "import_budgets",
         "x-permission": "remove_budgets",
         "security": [

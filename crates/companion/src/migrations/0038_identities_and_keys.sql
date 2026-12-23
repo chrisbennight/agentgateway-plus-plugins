@@ -5,6 +5,27 @@
 -- used again, also after its key is revoked. A person's id is `issuer#subject`, and their team
 -- comes from their token on every request, so only a key's record holds a team, an organization,
 -- roles and access.
+
+-- Instances that go on running write users and agents as they check requests, and an import of
+-- budgets may hold these tables for a while. So this waits for all of them without keeping any:
+-- an attempt that takes too long lets go of them all, and a request waits for one attempt at
+-- most. A change that holds one table while it waits for another gets its turn too.
+DO $$
+BEGIN
+    LOOP
+        BEGIN
+            SET LOCAL lock_timeout = '50ms';
+            LOCK TABLE organizations, teams IN SHARE ROW EXCLUSIVE MODE;
+            LOCK TABLE users, agents IN ACCESS EXCLUSIVE MODE;
+            EXIT;
+        EXCEPTION WHEN lock_not_available THEN
+            PERFORM pg_sleep(0.2);
+        END;
+    END LOOP;
+END;
+$$;
+SET LOCAL lock_timeout TO DEFAULT;
+
 ALTER TABLE users
     ADD COLUMN kind text NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'key')),
     -- A key with no team stores none.

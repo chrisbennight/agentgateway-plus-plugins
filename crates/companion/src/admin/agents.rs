@@ -139,8 +139,10 @@ pub(super) fn checked_sets(names: &[String]) -> Result<Vec<&'static str>, StoreE
                     .iter()
                     .map(|set| set.name())
                     .collect();
+                // The value is not repeated: it may be anything, a key's secret pasted into
+                // the wrong field among them.
                 return Err(StoreError::Invalid(format!(
-                    "{name:?} is not a permission set agents may hold; they are: {}",
+                    "a name given is not a permission set agents may hold; they are: {}",
                     sets.join(", ")
                 )));
             }
@@ -247,6 +249,10 @@ mod tests {
         for other in ["everything", ""] {
             assert!(checked_sets(&names(&[other])).is_err(), "{other:?}");
         }
+        let Err(StoreError::Invalid(message)) = checked_sets(&names(&["pasted-by-mistake"])) else {
+            panic!("an unknown name is refused");
+        };
+        assert!(!message.contains("pasted-by-mistake"), "{message}");
     }
 
     #[test]

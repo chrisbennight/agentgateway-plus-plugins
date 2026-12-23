@@ -335,6 +335,54 @@ async fn price_checks(database: &Database) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// While the upgrade that gives keys records of their own waits for a change to users to end,
+/// the running instances go on checking requests, which writes to the same table.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_keys_waits_for_a_change_without_holding_up_requests() {
+    let database = Database::empty().await;
+    let mut client = database.pool.get().await.unwrap();
+    let before = MIGRATIONS.partition_point(|m| m.version < 38);
+    migrations::apply(&mut client, &MIGRATIONS[..before])
+        .await
+        .unwrap();
+    let mut running = database.pool.get().await.unwrap();
+    let change = running.transaction().await.unwrap();
+    change
+        .batch_execute("INSERT INTO users (id) VALUES ('https://issuer#alice')")
+        .await
+        .unwrap();
+    let upgrade =
+        tokio::spawn(async move { migrations::apply(&mut client, MIGRATIONS).await.unwrap() });
+    // A request that waits for longer than this is refused.
+    let request = database.pool.get().await.unwrap();
+    request
+        .batch_execute("SET lock_timeout = '300ms'")
+        .await
+        .unwrap();
+    let check = async || {
+        for _ in 0..30 {
+            request
+                .execute(
+                    companion::callers::RECORD_CALLER,
+                    &[&Some("https://issuer#bob"), &Some("blue"), &None::<&str>],
+                )
+                .await
+                .expect("requests are checked");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    check().await;
+    // The change goes on to a team, which the upgrade needs too: neither waits for good.
+    change
+        .batch_execute("INSERT INTO teams (id) VALUES ('green')")
+        .await
+        .unwrap();
+    check().await;
+    assert!(!upgrade.is_finished());
+    change.commit().await.unwrap();
+    assert!(upgrade.await.unwrap().applied.contains(&38));
+}
+
 /// Users and agents recorded before keys had records of their own keep what they had: they are
 /// people and agents, and an instance of the previous release still records callers.
 #[tokio::test(flavor = "multi_thread")]

@@ -669,6 +669,33 @@ async fn a_replaced_secret_stops_at_once_or_at_the_time_given() {
     let changes = history(&pair, &admin, "key:bot").await;
     assert_eq!(changes[0]["action"], "key.secret_replace");
     assert_eq!(changes.len(), 5, "{changes:?}");
+
+    // Once a key is revoked, a replaced secret still in its time no longer works, and is not
+    // listed as if it did.
+    let body = json!({"version": answer_five["version"], "old_secret_ends_at": later});
+    let answer = api(
+        &pair,
+        0,
+        &admin,
+        "POST",
+        "/keys/bot/secret",
+        Some(body),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(answer["replaced_secrets"].as_array().map(Vec::len), Some(1));
+    let revoked = api(
+        &pair,
+        0,
+        &admin,
+        "POST",
+        "/keys/bot/revoke",
+        Some(json!({"version": answer["version"]})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(revoked["replaced_secrets"], json!([]));
+    assert!(!find(&pair, &fifth).await.expect("known").usable());
 }
 
 /// A key moves between teams and to none, is blocked and expires, and keeps its id and budgets.

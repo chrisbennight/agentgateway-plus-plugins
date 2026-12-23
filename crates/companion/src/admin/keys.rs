@@ -231,7 +231,8 @@ const KEY_COLUMNS: &str = "u.id, u.team_id, u.org_id, u.roles, u.model_access, u
     (SELECT coalesce(jsonb_agg(jsonb_build_object('hint', s.hint, 'ends_at',
                 to_char(s.ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))
                 ORDER BY s.ends_at, s.hint), '[]')::text
-       FROM key_secrets s WHERE s.key_id = u.id AND s.ends_at > now())";
+       FROM key_secrets s
+      WHERE s.key_id = u.id AND s.ends_at > now() AND u.revoked_at IS NULL)";
 
 const KEY_TABLES: &str = "users u LEFT JOIN agents a ON a.key_id = u.id";
 
