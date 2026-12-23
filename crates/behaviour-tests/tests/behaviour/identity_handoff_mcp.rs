@@ -115,6 +115,16 @@ async fn start_check(key: &str) -> ExtAuthzServer {
         .expect("start check service")
 }
 
+/// How many sessions the gateway has opened with `server`, and how many it has ended.
+fn sessions(server: &McpServer) -> (usize, usize) {
+    let ended = server
+        .requests()
+        .iter()
+        .filter(|request| request.method == Method::DELETE)
+        .count();
+    (server.requests_for("initialize").len(), ended)
+}
+
 /// Every header value the servers have received, as text.
 fn received_headers(servers: &[&McpServer]) -> Vec<String> {
     servers
@@ -164,7 +174,7 @@ async fn identity_reaches_the_mcp_hook_on_every_protocol_version() {
                 hook.responses().len(),
                 check.check_count(),
             );
-            let initialized = alpha.requests_for("initialize").len();
+            let before = servers.map(sessions);
             let mut client = if version == STATELESS_VERSION {
                 McpClient::stateless(&gateway, token)
             } else {
@@ -216,27 +226,34 @@ async fn identity_reaches_the_mcp_hook_on_every_protocol_version() {
 
             if version != STATELESS_VERSION {
                 assert!(
-                    alpha.requests_for("initialize").len() - initialized > 1,
+                    sessions(&alpha).0 - before[0].0 > 1,
                     "{what}: the gateway sent no handshake of its own"
                 );
+                // The gateway ends the sessions it opened, with requests of its own. Wait for
+                // them here, so that each caller's are among the requests checked below.
+                for (server, (opened, ended)) in servers.into_iter().zip(before) {
+                    let all_ended = poll_until(
+                        Duration::from_secs(10),
+                        Duration::from_millis(100),
+                        || async {
+                            let now = sessions(server);
+                            (now.1 - ended >= now.0 - opened).then_some(())
+                        },
+                    )
+                    .await;
+                    assert!(
+                        all_ended.is_some(),
+                        "{what}: {}: {:?} from {:?}",
+                        server.name(),
+                        sessions(server),
+                        (opened, ended)
+                    );
+                }
             }
         }
     }
 
-    // The gateway ends the sessions it opened with a server, with requests of its own.
-    let ended = poll_until(
-        Duration::from_secs(10),
-        Duration::from_millis(100),
-        || async {
-            alpha
-                .requests()
-                .iter()
-                .any(|request| request.method == Method::DELETE)
-                .then_some(())
-        },
-    )
-    .await;
-    assert!(ended.is_some(), "the gateway ended no session");
+    assert!(sessions(&alpha).1 > 0, "the gateway ended no session");
     let headers = received_headers(&servers);
     assert!(!headers.is_empty());
     assert!(

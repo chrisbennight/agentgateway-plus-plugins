@@ -7,6 +7,8 @@
 //! and never takes an identity from anything the caller sent. `identity_handoff_mcp` does the
 //! same for MCP routes.
 
+use std::time::Duration;
+
 use behaviour_tests::ext_authz::{Decision, ExtAuthzServer, checked_header, checked_metadata};
 use behaviour_tests::gateway::{API_KEY_HEADER, Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{DEFAULT_AUDIENCE, TokenIssuer};
@@ -47,6 +49,9 @@ const SEEN_HEADER: &str = "x-seen-identity";
 
 /// The id a server check puts in its own metadata.
 const SERVER_CHECK_ID: &str = "key:written-by-a-server-check";
+
+/// How long a live voice upgrade, and each answer on it, may take.
+const SOCKET_WAIT: Duration = Duration::from_secs(10);
 
 /// The identity of the caller with the test's key. It has the empty values and the list an
 /// identity can hold, so a test sees that they arrive unchanged.
@@ -541,6 +546,15 @@ async fn identity_reaches_every_attempt_on_chat_and_kserve() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let last = server_checks(&companion, "lone").pop().expect("a check");
     assert_eq!(identity_in(&last), Some(person_identity("alice")));
+
+    // Five requests, and the first check was asked five times: the retries and fallbacks used the
+    // answer it had given and did not ask it again.
+    let first_checks = companion
+        .checks()
+        .iter()
+        .filter(|check| context(check, CHECK_KEY) == Some("gateway"))
+        .count();
+    assert_eq!(first_checks, 5);
 }
 
 /// Later checks take the identity only from the first check's answer. Headers, body fields and
@@ -656,14 +670,20 @@ async fn a_live_voice_upgrade_carries_the_identity_and_not_the_key() {
         upgrade
             .headers_mut()
             .insert(API_KEY_HEADER, key.parse().expect("a header value"));
-        let (mut socket, _) = tokio_tungstenite::connect_async(upgrade)
-            .await
-            .expect("the gateway accepts the upgrade");
+        let (mut socket, _) =
+            tokio::time::timeout(SOCKET_WAIT, tokio_tungstenite::connect_async(upgrade))
+                .await
+                .expect("the upgrade is answered in time")
+                .expect("the gateway accepts the upgrade");
         socket
             .send(Message::text(r#"{"type":"response.create"}"#))
             .await
             .expect("send an event");
-        let answer = socket.next().await.expect("an answer").expect("a frame");
+        let answer = tokio::time::timeout(SOCKET_WAIT, socket.next())
+            .await
+            .expect("an answer in time")
+            .expect("an answer")
+            .expect("a frame");
         assert!(
             answer.to_text().expect("text").contains("response.done"),
             "{path}: {answer}"

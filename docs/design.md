@@ -259,8 +259,9 @@ later check reads a key, and none needs a request id and a stored record to lear
 **What the tests showed.**
 
 - The identity reaches the check before every attempt, on chat and on KServe: each retry on the
-  same server and a fallback to another. It also reaches the server check of a live voice upgrade.
-  The object arrives unchanged, empty values and lists included.
+  same server and a fallback to another. The first check is asked once for the request, not again
+  for an attempt. The identity also reaches the server check of a live voice upgrade. The object
+  arrives unchanged, empty values and lists included.
 - A server check that returns metadata of its own replaces `extauthz` for the rest of its own
   attempt only. The next attempt starts again from the first check's answer.
 - On MCP routes the identity reaches the hook for `initialize` or `server/discover`,
