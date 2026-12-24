@@ -398,7 +398,7 @@ pub(super) async fn before_blocking(
 /// Ends the key's sessions and raises the keys' data revision after the key `id` was blocked or
 /// unblocked.
 pub(super) async fn after_blocking(transaction: &Transaction<'_>, id: &str) -> Result<()> {
-    session::end_for_key(transaction, id, true).await?;
+    session::end_for_key(transaction, id).await?;
     bump(transaction, Area::Keys).await?;
     Ok(())
 }
@@ -501,6 +501,14 @@ impl Issued {
     }
 }
 
+/// What a new key's name must be. It does not repeat the name, which may hold a secret.
+fn name_rule() -> String {
+    format!(
+        "name must be 1 to {} ASCII letters, digits, '.', '_' or '-'",
+        crate::keys::MAX_NAME_BYTES
+    )
+}
+
 /// Creates a key with its secret and budgets.
 pub async fn create(
     transaction: &Transaction<'_>,
@@ -510,10 +518,7 @@ pub async fn create(
     admin: &Admin,
 ) -> Result<Issued> {
     if !valid_name(&new.name) {
-        return Err(invalid(format!(
-            "name must be 1 to {} ASCII letters, digits, '.', '_' or '-'",
-            crate::keys::MAX_NAME_BYTES
-        )));
+        return Err(invalid(name_rule()));
     }
     let settings = Settings {
         team: owner_id(new.team)?,
@@ -605,6 +610,14 @@ pub async fn create_admin_key(
     config: &Config,
     name: Option<String>,
 ) -> std::result::Result<(String, String), crate::Error> {
+    let name = match name {
+        Some(name) => name,
+        None => format!("admin-{}", &session::random()?[..8]),
+    };
+    // Checked before the database is touched: a refused command writes nothing.
+    if !valid_name(&name) {
+        return Err(name_rule().into());
+    }
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
     let pool = crate::db::pool(config.database_connection()?, 1)?;
     let wait = Duration::from_secs(config.database.startup_wait_seconds);
@@ -613,10 +626,6 @@ pub async fn create_admin_key(
     crate::migrations::apply(&mut client, crate::migrations::MIGRATIONS).await?;
     crate::budgets::apply(&mut client, &budgets).await?;
 
-    let name = match name {
-        Some(name) => name,
-        None => format!("admin-{}", &session::random()?[..8]),
-    };
     let id = key_id(&name);
     let new = NewKey {
         name,
@@ -631,7 +640,7 @@ pub async fn create_admin_key(
         budgets: Vec::new(),
     };
     let actor = Actor {
-        interface: Interface::Command,
+        interface: Interface::Settings,
         ..Actor::person(COMMAND_ACTOR)
     };
     let admin = Admin::person(actor.id.clone(), vec![AdminRole::Admin], BTreeSet::new());
@@ -715,11 +724,11 @@ pub async fn change_key(
         return Ok((key.shown, false));
     }
     create_named(transaction, zone, actor, &settings).await?;
-    // Before the new settings are written: a key that had expired must not get its sessions back
-    // with a later expiry.
-    let role_changed = settings.dashboard_role != key.settings.dashboard_role;
-    session::end_for_key(transaction, &key.id, role_changed).await?;
+    if settings.dashboard_role != key.settings.dashboard_role {
+        session::end_for_key(transaction, &key.id).await?;
+    }
     write_settings(transaction, &key.id, name, &settings).await?;
+    session::bound_to_key(transaction, &key.id).await?;
     let after = finish(transaction, actor, "key.change", &key).await?;
     Ok((after, true))
 }

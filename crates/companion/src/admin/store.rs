@@ -150,7 +150,8 @@ impl ActorKind {
 pub enum Interface {
     /// The admin API, with an access token.
     Api,
-    /// The settings file, read at startup.
+    /// No interface: the settings file, read at startup, or a command run where the service is
+    /// installed (see [`crate::admin::keys::create_admin_key`]).
     Settings,
     /// The admin interface in a browser, with a session from browser sign-in.
     Dashboard,
@@ -158,8 +159,6 @@ pub enum Interface {
     Mcp,
     /// A scheduled job, such as a trusted price source's run.
     SourceJob,
-    /// A command run where the service is installed (see [`crate::admin::keys::create_admin_key`]).
-    Command,
 }
 
 impl Interface {
@@ -170,7 +169,6 @@ impl Interface {
             Self::Dashboard => "dashboard",
             Self::Mcp => "mcp",
             Self::SourceJob => "source_job",
-            Self::Command => "command",
         }
     }
 }
@@ -1176,7 +1174,7 @@ pub async fn search_decisions(
     }
     let category = "CASE
         WHEN a.reason LIKE 'budget % is used up' THEN 'budget'
-        WHEN a.reason IN ('the user is blocked','the team is blocked') THEN 'blocked'
+        WHEN a.reason IN ('the user is blocked','the team is blocked','the API key is blocked') THEN 'blocked'
         WHEN a.reason = 'the model is pending approval' THEN 'model not approved'
         WHEN a.reason LIKE 'the tool is awaiting review%' OR a.reason='the current tool definition is not approved' THEN 'unreviewed tool'
         WHEN a.reason = 'the tool is rejected in review' THEN 'rejected tool'

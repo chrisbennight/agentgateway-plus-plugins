@@ -74,9 +74,9 @@ listed in that README against the pinned image.
 | Need | How |
 |---|---|
 | Token type check | agentgateway reads the verified token's type from its header with a CEL expression and sends it, with the token's claims, to the companion service's route check. The route check keeps a list of accepted token types per issuer and refuses any other type with 401. The default list is `at+jwt` and `application/at+jwt` (access tokens, RFC 9068), so by default a token of another type, or with no type, is refused (tested with both accepted types, `JWT`, and no type). An issuer that sets no type can be configured to accept tokens without one. An `authorization` rule cannot do this at the listener: it runs after `extAuthz` there (checked by hand), and it would also have to let API-key requests through. |
-| Users, teams, and organizations | The companion service creates them from token claims when first seen, each once even when first requests arrive together, with the default budgets for new ones. A blocked user or team is refused with 403 from its next request. An API key listed in the gateway's configuration is charged to the team named in its metadata; such a key without a team is refused. Keys managed by the companion are users too ([Identities and API keys](#identities-and-api-keys)). |
-| API keys | Each key is written in agentgateway's configuration file under the listener-level `apiKey` policy, with `team` metadata. Keys in agentgateway's database are not used, because their requests get no check before each server attempt (tested). The file holds only each key's SHA-256 hash (`keyHash`), so it contains no usable key; it is generated at deployment and never committed. |
-| Sign-in | Sign-in runs at the listener, before the route check: `jwtAuth` in `optional` mode reading `Authorization: Bearer`, then `apiKey` in `optional` mode reading only `x-api-key`. agentgateway refuses an invalid token or an unknown key with 401; the route check refuses with 401 a request with neither a verified access token nor a known API key, or with both (see [How a request flows](#how-a-request-flows)). |
+| Users, teams, and organizations | The companion service creates them from token claims when first seen, each once even when first requests arrive together, with the default budgets for new ones. A blocked user or team is refused with 403 from its next request. API keys are users too, each in one team or in none ([Identities and API keys](#identities-and-api-keys)). |
+| API keys | The companion service makes, stores and checks every API key, for model and MCP requests alike ([Identities and API keys](#identities-and-api-keys)). agentgateway passes a key to the first check unverified and takes the caller from its answer ([Passing an API key's identity through the gateway](#passing-an-api-keys-identity-through-the-gateway)). agentgateway's own API keys are not used. |
+| Sign-in | Access tokens are checked by agentgateway at the listener, before the gateway check: `jwtAuth` in `optional` mode reading `Authorization: Bearer`. API keys, sent in `x-api-key`, are checked by the companion service in the gateway check. agentgateway refuses an invalid token with 401; the gateway check refuses with 401 a request with neither a verified access token nor a key that signs its caller in, or with both, and with 403 a key that is blocked or may not use models (see [How a request flows](#how-a-request-flows)). |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges each request afterward from the usage counts in agentgateway's report (see [Budgets](#budgets)). |
@@ -130,11 +130,11 @@ The Compose tests run model sign-in, admin sign-in, and downstream exchange usin
 
 ## Token audiences
 
-An audience identifies the API allowed to accept a token. Set `sign_in.model_resource` to the public model URL, `admin.resource` to the admin URL, and `sign_in.mcp_resource` to the public MCP URL in the companion configuration. Enabling admin or MCP requires the model URL. When none of these settings are present, the gateway checks only the model audience.
+An audience identifies the API allowed to accept a token. Set `sign_in.model_resource` to the public model URL, `admin.resource` to the admin URL, and `sign_in.mcp_resource` to the public MCP URL in the companion configuration. MCP requires the model URL, and so does `admin.issuers`; an admin interface that takes only API keys does not. When none of these settings are present, the gateway checks only the model audience.
 
 Add issuer-specific identifiers with `sign_in.issuers[].audiences` for models and `admin.issuers[].audiences` for admin. Set `jwtAuth.audiences` on the gateway to the model URL and its aliases for that issuer. For MCP, set `mcpAuthentication.resourceMetadata.resource` and an entry of `mcpAuthentication.audiences` to the MCP URL. That URL is the recommended audience for all tools and servers. For a provider that cannot issue it, add the audience it does issue, such as a client ID, to `mcpAuthentication.audiences` and to `sign_in.issuers[].mcp_audiences`. The same identifier can be listed for models and for MCP.
 
-Tokens with several audiences are normal, so MCP accepts a token if any of its audiences is listed for MCP, and the model API accepts one that also names MCP. This is safe because the caller's token is never forwarded to a server. The admin API stays separate: at startup, the companion rejects an identifier listed for both models and admin, and at request time the admin API refuses a token that also names the model API or the MCP URL. An admin audience counts for MCP only if the operator lists it there. A client ID is less specific than a URL, because it says which application asked for the token and not what the token is for, so register a client for this gateway alone. Model and admin requests with the wrong audience return 401. An admin token lacking the required role returns 403. API keys work for models, and for MCP when the operator turns them on. MCP sign-in responds with a metadata challenge when a token is missing or targets another API.
+Tokens with several audiences are normal, so MCP accepts a token if any of its audiences is listed for MCP, and the model API accepts one that also names MCP. This is safe because the caller's token is never forwarded to a server. The admin API stays separate: at startup, the companion rejects an identifier listed for both models and admin, and at request time the admin API refuses a token that also names the model API or the MCP URL. An admin audience counts for MCP only if the operator lists it there. A client ID is less specific than a URL, because it says which application asked for the token and not what the token is for, so register a client for this gateway alone. Model and admin requests with the wrong audience return 401. An admin token lacking the required role returns 403. An API key works for MCP if an administrator allowed it to use tools. An MCP request gets a metadata challenge when its credential is missing or not valid, or its token targets another API.
 
 Before enabling an MCP route, compare the audience requested for each upstream exchange against every incoming MCP and model audience accepted for that issuer, including aliases. The requested audience must be different from all accepted incoming audiences, across every route. Nothing checks this automatically; review each exchange route by hand.
 
@@ -145,49 +145,49 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
 
 ## How a request flows
 
-1. agentgateway validates the access token or API key at the listener, before choosing a route.
-   Each has its own header: access tokens in `Authorization: Bearer <token>`, API keys in
-   `x-api-key: <key>` (the name AWS API Gateway and Anthropic's API use, and the one
-   agentgateway's own tests use for `apiKey.location`). `jwtAuth` and `apiKey` both run in
-   `optional` mode: a credential that is sent must be valid, and a valid one is accepted and
-   removed from the request. An invalid token or an unknown key, including one sent in the other's
-   header, is refused with 401 before any check, even when the request also carries a valid
-   credential of the other kind (tested with expired, not yet valid, and malformed tokens, tokens
-   signed by an untrusted key or with HS256 using the issuer's public key as the shared secret,
-   from another issuer, or for another audience, and an unknown key), so unverified claims never
-   reach the check. Neither can be `strict`: listener-level sign-in applies to every request and
-   cannot be skipped for some, so a strict `jwtAuth` would refuse every API-key request and a
-   strict `apiKey` every token request. A request with no credential passes both, so step 2 must
-   refuse it. A separate listener for API keys would allow strict mode on both, at the cost of a
-   second port and a copy of every route; it is not used.
-2. The route check calls the companion service to resolve identity, get the Cedar decision, and
-   write the audit record. It asks the Cedar policy service one AuthZEN question (the user, or
-   `apikey:<team>` for an API key; an action read from the path; the model and its group) and
+1. agentgateway validates an access token, sent as `Authorization: Bearer <token>`, at the
+   listener, before choosing a route. `jwtAuth` runs in `optional` mode: a token that is sent must
+   be valid, and a valid one is accepted and removed from the request. An invalid token is refused
+   with 401 before any check, even beside a valid API key (tested with expired, not yet valid, and
+   malformed tokens, tokens signed by an untrusted key or with HS256 using the issuer's public key
+   as the shared secret, from another issuer, or for another audience), so unverified claims never
+   reach the check. It cannot be `strict`: listener-level sign-in applies to every request and
+   cannot be skipped for some, so a strict `jwtAuth` would refuse every API-key request. A request
+   with no token passes, so step 2 must check its key or refuse it. API keys are sent as
+   `x-api-key: <key>` (the name AWS API Gateway and Anthropic's API use). agentgateway does not
+   read them; without token sign-in a key may instead be sent as `Authorization: Bearer <key>`.
+2. The gateway check calls the companion service to find the caller, get the Cedar decision, and
+   write the audit record. agentgateway sends it the verified token's claims and type through
+   `protocol.grpc.metadata`; a key arrives in its header. The companion looks a key up in its
+   database (see [Identities and API keys](#identities-and-api-keys)), and refuses with 401 a
+   request with neither a verified token nor a key, one with both (a caller signs in one way per
+   request, so whose identity and budget count is never ambiguous), a token whose type its issuer
+   is not configured to accept, or a key that is unknown, revoked or expired. A key that is blocked
+   or may not use models gets 403 (tested). So no request reaches a policy check, a budget, or a
+   model without sign-in. A
+   credential header that signs nobody in is counted in the metrics but not recorded, so someone
+   guessing keys cannot fill the audit log. The companion asks the Cedar policy service one
+   AuthZEN question (the user or key; an action read from the path; the model and its group) and
    records the decision with the policies' version; a deny is 403, and no clear answer within the
    configured time limit (150 ms by default) refuses the request with 503 (tested, end to end
    too, with the policy service paused, stopped, and answering unclearly). Policy files take
    effect without touching agentgateway: the policy service reloads them on `SIGHUP`, keeping
-   the previous set if the new one fails its checks (tested end to end). agentgateway
-   sends it the verified token's claims and type, or the API key's metadata, through
-   `protocol.grpc.metadata`. The companion service refuses with 401 a request with neither, one
-   with both (a caller signs in one way per request, so whose identity and budget count is never
-   ambiguous), a token whose type its issuer is not configured to accept, or an API key
-   without a team (tested), so no request
-   reaches a policy check, a budget, or a model without sign-in. The route check is attached to
-   the gateway's listener, so it runs before a route is chosen, and agentgateway sends it the
-   requested model, read from the request body (or, for KServe, from the path). The
-   companion service allows the request with three headers, replacing any value the caller sent: a
-   new request id in `x-agw-plus-request-id`, `x-agw-plus-model-group` naming the model's server
-   group, and `x-agw-plus-model` naming the model it routed on. It refuses a model that belongs to
-   no group, and a body over the deployment's body size limit with 413 (see Limits below). A request that names no model is
-   allowed only on the model list paths and KServe's server-level paths, with the group and routed
-   model headers removed and a new request id, and refused elsewhere
+   the previous set if the new one fails its checks (tested end to end). The gateway check is
+   attached to the gateway's listener, so it runs before a route is chosen, and agentgateway sends
+   it the requested model, read from the request body (or, for KServe, from the path). An
+   allowing answer removes `x-api-key` and `authorization`, names the caller in the answer's
+   metadata, and sets three headers, replacing any value the caller sent: a new request id in
+   `x-agw-plus-request-id`, `x-agw-plus-model-group` naming the model's server group, and
+   `x-agw-plus-model` naming the model it routed on. It refuses a model that belongs to no group,
+   and a body over the deployment's body size limit with 413 (see Limits below). A request that
+   names no model is allowed only on the model list paths and KServe's server-level paths, with
+   the group and routed model headers removed and a new request id, and refused elsewhere
    (tested; see [Sending each model to its own server group](#sending-each-model-to-its-own-server-group)).
 3. The route matching that header sends the request to its server group: an `ai` backend that
    lists the group's servers in priority order. agentgateway selects a server. Before each
    attempt, including retries and fallbacks, the server check calls the companion service again
-   with the server's label, the model, the request id, and the same identity metadata as the
-   route check to get the Cedar decision for that server (the same question, with the server's
+   with the server's label, the model, the request id, and the caller the gateway check named
+   (never a key, and a check without a caller is refused) to get the Cedar decision for that server (the same question, with the server's
    label added), check that every budget that applies has money left, and write the audit record
    (tested). A refusal at the server check is the check's answer, not a failure of the server:
    agentgateway does not retry a 403 and does not take the server out of rotation, so one
@@ -202,7 +202,8 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
    `token_exchange_refused`) or could not be reached or failed (502 or 500,
    `token_exchange_unavailable`), leaving every other answer unchanged (tested; see
    [Configure token exchange with Keycloak](../examples/keycloak/README.md#configure-token-exchange-with-keycloak)).
-   API-key callers have no token to exchange, so their requests to such servers are refused.
+   API-key callers have no token to exchange, so their requests to such servers are refused, with
+   a JSON error saying why (400, `token_required`; tested).
 5. After the response, agentgateway reports the request; the access log copies the request id from
    the header. The companion service computes the request's cost from the usage counts in the
    report and the price of the provider route that answered, in effect when the gateway check
@@ -244,19 +245,22 @@ budgets, blocks, charges, the audit log and the change history name both the sam
 - **Administration.** A key with a dashboard role or admin permissions administers the
   deployment, so no identity provider is needed; a command makes the first admin key (see
   [signing in with an API key](../crates/companion/README.md#signing-in-with-an-api-key)). A
-  dashboard sign-in with a key is a row in `sessions` holding the key's id and the digest of the
-  secret used. Each request looks the key up again by that digest, so the session holds what the
-  key holds then and no more. A block and a change of dashboard role also delete the key's
-  sessions, so undoing them brings none back.
+  dashboard sign-in with a key is a row in `sessions` holding the key's id, the digest of the
+  secret used and the dashboard role the key had. Each request looks the key up again by that
+  digest, so the session holds what the key holds then and no more, and ends if the key has
+  another role. A block and a change of dashboard role also delete the key's sessions, so undoing
+  them brings none back.
 
-The gateway still checks the keys listed in its own configuration. It does not yet accept the
-keys described here; the next section is how it can.
+Model and MCP requests accept these keys, as the next section describes. A key is refused from
+the next request at every instance once it is revoked, expired, or blocked, or its team is. An open
+live voice session is checked again about once a second and before each response, and ends then
+(see [live voice](../crates/companion/README.md#live-voice)).
 
 ## Passing an API key's identity through the gateway
 
-Today the gateway checks API keys itself (step 1 above). This section is the tested way to let the
-companion service check them instead. The example configuration and the companion service do not
-use it yet. It was tested against the pinned agentgateway image with a fake check service.
+The companion service checks API keys on model and MCP routes, in the way this section describes.
+It was tested against the pinned agentgateway image with a fake check service, and with the real
+one by the model key and MCP tests in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md).
 
 The gateway verifies access tokens as before and passes an API key to the first check unverified.
 The first check finds the caller and returns the identity as metadata. agentgateway keeps that
@@ -274,7 +278,8 @@ later check reads a key, and none needs a request id and a stored record to lear
   `agw-plus-token-type`). A new check on an MCP route needs both entries too; without the claims
   it cannot tell who holds a token. The tests send `agw-plus-token: "{'claims': jwt}"`.
 - Every answer of the first check that allows a request carries
-  `dynamic_metadata: {"identity": {...}}` and `headers_to_remove: ["x-api-key"]`.
+  `dynamic_metadata: {"identity": {...}}` and `headers_to_remove: ["x-api-key", "authorization"]`.
+  `authorization` holds the key where token sign-in is off.
 - Each server check receives the identity with:
 
   ```yaml
@@ -293,9 +298,8 @@ later check reads a key, and none needs a request id and a stored record to lear
     identity: "extauthz.identity"
   ```
 
-- Conditions that read `apiKey != null` must ask for the header instead, as in
-  `jwt != null || 'x-api-key' in request.headers`. They decide whether the first check receives
-  upload bodies and speech and image details.
+- The conditions that decide whether the first check receives upload bodies and speech and image
+  details ask for a verified token or a value in either header that starts with `agwp_`.
 
 **What the tests showed.**
 
@@ -310,7 +314,11 @@ later check reads a key, and none needs a request id and a stored record to lear
   2025-06-18, 2025-11-25 and 2026-07-28. For the versions before 2026-07-28 the hook is also asked
   about the `initialize` the gateway sends to the servers before it lists their tools. The route
   check is asked once for each request of the caller, and not about the route's protected resource
-  metadata path, which sign-in answers. No other `.well-known` path was tried.
+  metadata path, or the four paths under `/.well-known/oauth-authorization-server/mcp`, all of
+  which sign-in answers.
+- On MCP routes, a 401 from the route check reaches the client with its `WWW-Authenticate` header,
+  and the official TypeScript client then signs in from it. This is needed because
+  `mode: optional` lets a request without a token pass, and so sends no challenge itself.
 - A caller cannot supply or replace the identity through headers, the body or the URL.
 - A key is removed only if the first check says so. Otherwise model servers and MCP servers
   receive it.
@@ -319,11 +327,11 @@ later check reads a key, and none needs a request id and a stored record to lear
 - The gateway no longer refuses an unknown key sent beside a valid token; both reach the check,
   which must refuse the request. On MCP routes a request with no credential also reaches the
   route check, which must refuse it.
-- With the example's condition as it is, and no `apiKey` policy, the body of a
-  `/v1/audio/transcriptions` or `/v1/images/edits` request from a key caller is not sent to the
-  check, so the check cannot read the model from it. With the header condition it is sent, and so
-  is the body from anyone who puts any value in `x-api-key`: the gateway sends it, up to the
-  example's 16 MiB, to the check before an unknown key is refused.
+- The gateway cannot tell whether a key is known before it calls the check, so it sends the body
+  of a `/v1/audio/transcriptions` or `/v1/images/edits` request with an unknown value starting with
+  `agwp_` to the check, up to the example's 16 MiB. The companion looks the key up before it
+  parses the upload, and holds at most 64 MiB of upload bodies at once, for every caller together
+  (tested). Messages still being received are outside that limit.
 
 **Added time.** On MCP routes, a `tools/call` with the route check took 0.26 to 0.6 ms longer at
 the median, and 0.5 to 0.9 ms longer at the 95th percentile, than today's setup for key callers
@@ -333,9 +341,8 @@ services that answer at once, the check going through the check relay, one reque
 500 calls on each side. It does not include the companion's key lookup. The test is
 `identity_handoff_mcp::the_time_the_route_check_adds_to_an_mcp_call`, run by hand.
 
-**Not tested.** The access log fields `agw_plus.api_key.name` and `agw_plus.api_key.team` are read
-from `apiKey`, so they need another source. A 401 from the route check that tells an MCP client
-where to sign in (`WWW-Authenticate`) was not tried.
+**Access log.** The model gateway's log fields `agw_plus.api_key.id` and `agw_plus.api_key.team`
+are read from `extauthz.identity` and name the key, never its secret (tested).
 
 ## Budgets
 
@@ -432,11 +439,9 @@ where to sign in (`WWW-Authenticate`) was not tried.
   before the check.
 - **Keys in agentgateway's database get no check before each server attempt** (tested). Keys stored
   in Postgres work only with the `apiKey` policy of the `llm` section, which has no backend-level
-  check, and its models cannot use a backend that has one. So API keys are written in the
-  configuration file under an `apiKey` policy in the routes form, where both checks see their
-  metadata when both send `{'apiKey': apiKey}` in `protocol.grpc.metadata` (tested at the route
-  level, and at the listener level together with `jwtAuth`, where the server check sees the key's
-  team on every attempt). A key written as `keyHash: sha256:<hex>` instead of `key` works the same way (tested).
+  check, and its models cannot use a backend that has one. Keys written in the configuration file
+  under an `apiKey` policy in the routes form are seen by both checks (tested), but they are not
+  used either: the companion service keeps every key, so each has its own id and budget.
   agentgateway also expands `${VAR}` references from its environment in the configuration file
   (documented, not yet tested).
 - **Environment references are expanded anywhere in the configuration file, even in comments.**
@@ -503,9 +508,8 @@ where to sign in (`WWW-Authenticate`) was not tried.
 - **Unsafe defaults to avoid.** Token checks default to optional mode, authorization checks can be
   configured to allow requests on failure, and the admin port has no authentication. Because
   callers sign in with either a token or an API key at the same listener, sign-in cannot use
-  strict mode: it runs `jwtAuth` and `apiKey` in `optional` mode, each on its own header, and the
-  companion service's listener-level route check is what refuses requests without a verified
-  identity. So
+  strict mode: `jwtAuth` runs in `optional` mode, and the companion service's listener-level
+  gateway check is what checks keys and refuses requests without a verified identity. So
   that check is mandatory, must reject requests on failure (with the default failure mode, a slow
   or unreachable service gets every request refused with 403, signed in or not; tested), and must
   never be configured with a failure mode that allows them; sign-in must stay in optional mode
@@ -636,13 +640,13 @@ companion service, and the example Cedar policies: `companion::mcp`).
 - **Definition review.** Ordinary discovery records the full definition of each tool on each server, and new and changed definitions appear for review. By default (`record`) they stay usable, so adding a server or a routine server release stops nobody. The price is that an agent can see a changed description before a person does. A deployment or a single server can instead `require` approval of new tools and changed behaviour, or turn review `off`. A rejected tool stays unusable unless review is off. Review never grants access: each call also needs Cedar permission. See [Review MCP tool definitions](../crates/companion/README.md#review-mcp-tool-definitions).
 - **Tool lists.** Cedar checks for each tool whether any set of arguments could be permitted, and review then withholds tools from what is left. For this question, Cedar's rules are shortened: conditions that depend on `context` are removed from `permit` rules. In a `forbid` rule, it keeps only terms that do not depend on `context`, and omits the rule if none remain. Each call is asked the same question first, so a tool that the policy hides cannot be called. The audit log has one record for each list, with the numbers of tools shown and hidden for each server. It does not say which tools one list showed. An administrator can ask why a caller does not see a tool, and gets the present answer to the same questions.
 - **Current and older clients, without sessions.** One address serves clients of 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26, because most clients and servers in use speak the older versions. Each request carries its own token or API key, `statefulMode: stateless` hands out no session ID, and one sent by a client is refused. Only `initialize`, `tools/list` and `tools/call` reach the hook and the servers. Some other methods bypass the hook or reach it only after the server acts, so the gateway answers them itself with the errors that clients expect. A 401 or 403 would make a client treat its sign-in as failed, instead of falling back to an older version.
-- **Tool calls have routes of their own.** agentgateway holds an answer until it is complete when any expression on the route reads the answer's body. Correcting the id of a failed tool list needs such an expression, so tool calls have a route without it and their progress messages arrive as they are sent. Callers with a token and callers with an API key each have such a pair of routes on the one address. The pair shares its sign-in, checks and servers by reference.
+- **Tool calls have a route of their own.** Callers with a token and callers with an API key share the routes, but listing and calling need one each. agentgateway sets its time limits for a whole route or backend, without conditions: a server that hangs must cost a list only seconds, while a tool may work for minutes. An answer is also held until it is complete when an expression that runs for it reads its body. Correcting the id of a failed tool list needs such an expression, and tool calls must not have it, so that their progress messages arrive as they are sent. Both routes have one address, and the second takes its sign-in, checks and servers from the first by reference.
 - **Which servers work together.** Older clients reach servers that support an older version, and agentgateway makes the handshake with each server for them. To agentgateway, one server that does not support 2026-07-28 means that the whole path does not, and so does a proxy that answers discovery with 404 for a stopped app. That would move every client to an older version. The gateway therefore [answers discovery itself](../examples/agentgateway/README.md#the-gateway-answers-discovery-itself), without the hook, because the answer is the same for everyone. The price is that clients of 2026-07-28 do not see a server that supports only older versions, and are not told. agentgateway does not translate between versions, so that server needs an upgrade. A second address for such servers would keep them available, but people would have to know and configure two. See [which clients and servers work](../examples/agentgateway/README.md#which-clients-and-servers-work).
-- **Handshake before the check.** For an older client's `tools/call`, agentgateway sends its handshake to the server before the hook runs. It carries the credential that server always gets, which token exchange issues for the caller, and nothing from the call. The caller has passed the gateway's sign-in by then, but not the companion's own checks of the token. So a caller the companion refuses can open a session in their own name at a server, if the identity provider grants the exchange, but gets no session ID and no call through. A refused call never reaches the server.
+- **Handshake before the check.** For an older client's `tools/call`, agentgateway sends its handshake to the server before the hook runs. It carries the credential that server always gets, which token exchange issues for the caller, and nothing from the call. The companion has accepted the caller's credential by then, and refused a blocked key, but has not yet checked whether a person or a team is blocked, or whether the caller may call the tool. So a blocked person, or a key of a blocked team, can open a session at a server, if the gateway can get that server's credential for them, but gets no session ID and no call through. A refused call never reaches the server.
 - **A failed server.** The backend's `failureMode: failOpen` leaves a failed server out of the list and keeps the others available. The caller is not told that the list is incomplete. Naming the server safely would need a check of whether this caller may know that it exists. The companion's metrics show it to an operator. A call to a failed server becomes a failed tool result that names the server, with the caller's own request id. The server's status and its sign-in challenge are not passed on, because a client would take them for the gateway's own. Once a server has begun an event stream, the gateway can no longer name it, because that needs an expression that would hold back the stream.
 - **Time limits for servers.** One slow server must not use up the time that a client allows for the whole list, so each server has a shorter limit of its own to begin its answer. agentgateway has no such limit for one server's silence after that, only for the route's whole answer. A server that starts an answer and stops therefore fails the list for everyone, unless it has [routes of its own](../examples/agentgateway/README.md#a-server-that-goes-silent).
 - **Refusals say why.** The caller is usually a model, so a refused call returns a code, what to do next, and a request ID for the audit log, as a tool result that reaches the model. The policy service's one answer about a call also says whether the caller is shown the tool. If not, the caller reads the same as for a tool that does not exist. See [the codes](../crates/companion/README.md#why-an-mcp-request-was-refused).
-- **Failures.** If the policy service, the database or the audit log fails, the companion refuses the request and says that a retry may work. If the companion itself does not answer in time, the default `failClosed` setting refuses with JSON-RPC error -32603.
+- **Failures.** If the policy service, the database or the audit log fails, the companion refuses the request and says that a retry may work. If the companion itself does not answer in time, the gateway refuses with status 503, or with JSON-RPC error -32603 if the companion had already named the caller.
 - **Cedar is the only place access is decided.** Do not configure agentgateway's own MCP rules
   (`mcpAuthorization` and `expression` processors), and no telemetry expression may read tool
   arguments or results. The companion service records the
@@ -679,12 +683,11 @@ headers an allowing `extAuthz` answer sets. The configuration uses that:
   `/v1/audio/transcriptions` and `/v1/images/edits` a conditional check sends the entire multipart body, up to the
   configured limit (at most 16 MiB). The companion extracts one model even when the file comes
   first. The authorization service permits 17 MiB for the body and message metadata.
-  Three more metadata entries carry the
-  identity: `{'claims': jwt}` and `{'apiKey': apiKey}`, which are null without a verified token or
-  key, and `{'typ': <the token type expression>}`, which agentgateway leaves out when the token
-  has no type. Each server's backend-level check sends the same three entries, so Cedar policies
-  and budgets apply to the caller on every attempt (tested for a token and an API key, including
-  retries).
+  Two more metadata entries carry the token: `{'claims': jwt}`, which is null without a verified
+  token, and `{'typ': <the token type expression>}`, which agentgateway leaves out when the token
+  has no type. A key arrives in its header. Each server's backend-level check sends the caller the
+  gateway check named (`extauthz.identity`) in place of these, so Cedar policies and budgets apply
+  to the caller on every attempt (tested for a token and an API key, including retries).
 - KServe names the model in the path, not the body, and binary tensor bodies have no model
   field. Under `/v2/`, the companion service reads the model only from the check request's path,
   for `/v2/models/{name}` and everything under it (`/ready`, `/infer`, `/versions/{version}/...`),
@@ -869,10 +872,10 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   (`frontendPolicies.http.maxBufferSize`) or a gateway check model entry other than the one that
   marks a body over it, a server check whose model entry is not agentgateway's own reading of
   the model (`llm.requestModel`, or the KServe path), a failure mode that allows requests, a
-  decision cache, a gateway's `jwtAuth` or `apiKey` in any mode but `optional` (including the
-  default, left out), a gateway's `jwtAuth` reading anything but `Authorization: Bearer` or its
-  `apiKey` reading anything but a header of its own, a missing gateway or server check, a check sent anywhere but the companion service, and identity
-  metadata that does not come from agentgateway's own verification. Nothing checks these
+  decision cache, a gateway's `jwtAuth` in any mode but `optional` (including the default, left
+  out) or reading anything but `Authorization: Bearer`, a missing gateway or server check, a check
+  sent anywhere but the companion service, token metadata that does not come from agentgateway's
+  own verification, and a server check whose identity entry is not `extauthz.identity`. Nothing checks these
   settings; review every configuration change against them. A left-out `failureMode` refuses
   requests (`ext_authz_failure::` behaviour tests).
 - **agentgateway's admin interface** (port 15000), which has no sign-in and can change keys,

@@ -9,9 +9,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::provider::IdentityProvider;
-use crate::{
-    Credential, EXAMPLE_API_KEY, Stack, client, made_up_api_key, repository, write_config,
-};
+use crate::{Credential, Stack, client, create_key, repository, write_config};
 
 /// India: five and a half hours ahead of UTC all year, so its hours start at half past in UTC
 /// and its days at 18:30 UTC.
@@ -211,13 +209,8 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     crate::assert_compose_runs_the_pinned_agentgateway_image();
     let mut stack = Stack::new("budgets");
 
-    // Two API keys, for the teams batch and burst; only their hashes are written.
-    let (batch_key, batch_digest) = made_up_api_key();
-    let (burst_key, burst_digest) = made_up_api_key();
-    let example = crate::provider::gateway_config();
-    assert!(example.contains(EXAMPLE_API_KEY), "the placeholder API key");
     // Give both checks enough time to run the fifty concurrent requests on a small CI machine.
-    let mut example = example;
+    let mut example = crate::provider::gateway_config();
     let timeout = "requestTimeout: 2s";
     assert_eq!(
         example.matches(timeout).count(),
@@ -225,30 +218,22 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
         "one definition for the gateway checks and one for the server checks"
     );
     example = example.replace(timeout, "requestTimeout: 3s");
-    let gateway_config = write_config(
-        &stack.project,
-        "gateway",
-        &example.replacen(
-            EXAMPLE_API_KEY,
-            &format!(
-                "keyHash: sha256:{batch_digest}\n        metadata:\n          name: batch-job\n          \
-                 team: batch\n      - keyHash: sha256:{burst_digest}\n        metadata:\n          \
-                 name: burst-job\n          team: burst"
-            ),
-            1,
-        ),
-    );
+    let gateway_config = write_config(&stack.project, "gateway", &example);
     stack.gateway_config = Some(gateway_config);
 
-    // The example companion settings with this test's budgets in place of the example's.
+    // The example companion settings with this test's budgets in place of the example's, and the
+    // admin interface that follows them, through which the keys are created.
     let settings = crate::provider::companion_config();
-    let (before, _) = settings
+    let (before, rest) = settings
         .split_once("[budgets]")
         .expect("the example settings have a budget section");
+    let (_, admin) = rest
+        .split_once("\n[admin]")
+        .expect("the example settings have an admin section after the budgets");
     let settings_path = write_config(
         &stack.project,
         "companion",
-        &format!("{before}{}", budget_settings()),
+        &format!("{before}{}\n[admin]{admin}", budget_settings()),
     );
     let pinned = std::fs::read_to_string(repository().join("deploy/agentgateway.image"))
         .expect("deploy/agentgateway.image");
@@ -305,6 +290,20 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     let alice = Credential::Token(&alice_token);
     let dave_token = provider.user_token("dave").await;
     let dave = Credential::Token(&dave_token);
+
+    // Two API keys, for the teams batch and burst. Each has a budget of its own far above what it
+    // spends here, in place of the small default budgets, so only its team's budget can refuse it.
+    let own_budget = json!([{"period": "day", "limit": "1000"}]);
+    let batch_key = create_key(
+        &stack,
+        json!({"name": "batch-job", "team": "batch", "budgets": own_budget}),
+    )
+    .await;
+    let burst_key = create_key(
+        &stack,
+        json!({"name": "burst-job", "team": "burst", "budgets": own_budget}),
+    )
+    .await;
 
     // The scenarios below take about two minutes and must not see a real hour, day, or week
     // end in India.
@@ -520,14 +519,14 @@ async fn dollar_budgets_follow_their_owners_periods_and_time_zone() {
     assert_eq!(unlinked.trim(), "0", "every charge links to its checks");
 
     // The spending metrics: dollars and tokens by user, team, organization, and model. alice's
-    // four chats, and the batch key's two (an API key has no user).
+    // four chats, and the batch key's two, under the key's own user id.
     let metrics = stack.companion_metrics();
     let alice_user = provider.user_id(&alice_token);
     let alice_labels = format!(
         "user=\"{alice_user}\",team=\"ml-platform\",organization=\"acme\",model=\"general-chat\""
     );
     let batch_labels =
-        "user=\"\",team=\"batch\",organization=\"\",model=\"general-chat\"".to_owned();
+        "user=\"key:batch-job\",team=\"batch\",organization=\"\",model=\"general-chat\"".to_owned();
     for (labels, chats) in [(alice_labels, 4), (batch_labels, 2)] {
         let value = |metric: &str| -> f64 {
             let prefix = format!("{metric}{{{labels}}} ");

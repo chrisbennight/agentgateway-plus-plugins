@@ -165,7 +165,7 @@ async fn example_tool_rules_decide_as_documented() {
     }
     // An API key is in its team, and one key can be permitted by itself.
     let key = |team: &str, name: &str| {
-        json!({"type": "user", "id": format!("key:{team}#{name}"),
+        json!({"type": "user", "id": format!("key:{name}"),
                "properties": {"team": team, "roles": []}})
     };
     assert!(tool(&key("support", "bot"), "tickets", "read", ticket()).await);

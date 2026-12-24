@@ -13,8 +13,8 @@ runs](../../crates/cedar-pdp/README.md#changing-policies-while-the-service-runs)
 | File | Policy id | Rule |
 |---|---|---|
 | [`policies/general.cedar`](policies/general.cedar) | `general-models` | Everyone may chat with (chat completions, the Responses API, or Anthropic messages), embed with, generate and edit images, synthesize speech, transcribe audio, use live voice with, and list the models in the `general` group. |
-| [`policies/expensive.cedar`](policies/expensive.cedar) | `expensive-model-ml-platform` | Only the `ml-platform` team may use `frontier-large`. |
-| [`policies/kserve.cedar`](policies/kserve.cedar) | `kserve-fraud-detector-researchers` | Only users with the `researcher` role may run (`infer`) or list the KServe model `fraud-detector`. |
+| [`policies/expensive.cedar`](policies/expensive.cedar) | `expensive-model-ml-platform` | Only the `ml-platform` team may use `frontier-large`. An API key of the team is not shown it in the model list, because its server needs the caller's own token. |
+| [`policies/kserve.cedar`](policies/kserve.cedar) | `kserve-fraud-detector-researchers` | Only users with the `researcher` role may run (`infer`) or list the KServe model `fraud-detector`. An API key with the role is not shown it in the model list, because its servers need the caller's own token. |
 | [`policies/mcp.cedar`](policies/mcp.cedar) | `mcp-docs-everyone` | Everyone may use every tool of the MCP server `docs`. |
 | | `mcp-tickets-support` | Only the `support` team may use the tools of the MCP server `tickets`. |
 | | `mcp-tickets-no-delete` | Nobody may delete a ticket, so nobody sees the tool. |
@@ -36,7 +36,9 @@ The model group is not in the token or the request: the companion service looks 
 name, and uses the same group to choose the server group in the example agentgateway
 configuration. These examples assume `general-chat` and `general-embed` are in `general`,
 `frontier-large` in `premium`, and `fraud-detector` in `kserve-fraud`. Team, organization, and roles come from the
-token claims set by the example Keycloak realm ([`examples/keycloak`](../keycloak/README.md)).
+token claims set by the example Keycloak realm ([`examples/keycloak`](../keycloak/README.md)), or
+from an [API key](../../crates/companion/README.md#api-keys)'s record. A key is the user
+`key:<name>`; `principal has kind && principal.kind == "key"` matches every key.
 
 ## Checking them
 

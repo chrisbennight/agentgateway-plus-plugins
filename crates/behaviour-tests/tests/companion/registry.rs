@@ -16,14 +16,12 @@ use behaviour_tests::gateway::{Gateway, LISTENER_PORT};
 use behaviour_tests::issuer::{ACCESS_TOKEN_TYPE, TokenIssuer};
 use behaviour_tests::model_server::ModelServer;
 use companion::MODEL_GROUP_HEADER;
-use companion::check::input::{
-    CHECK_CONTEXT, GATEWAY_CHECK, MODEL_ENTRY, SERVER_CONTEXT, TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
-};
+use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK, SERVER_CONTEXT};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::admin::admin_settings;
-use crate::support::{Database, config_with, wait_until_ready};
+use crate::support::{Database, check_metadata, config_with, wait_until_ready};
 
 /// The audience of tokens for the gateway's model APIs, as [`admin_settings`] names it.
 const MODEL_AUDIENCE: &str = "https://models.example";
@@ -33,10 +31,6 @@ const MODEL_AUDIENCE: &str = "https://models.example";
 const GROUP: &str = "group-a";
 pub(crate) const LABEL: &str = "a-primary";
 pub(crate) const SEEDED: &str = "model-a";
-
-/// The token type header, read from the raw token, as the deployment's policies send it.
-const TOKEN_TYPE_EXPRESSION: &str =
-    r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
 
 /// One running companion instance, stopped when dropped.
 struct Instance {
@@ -70,16 +64,10 @@ impl Instance {
 
 /// An `extAuthz` policy calling the companion service at `host` with `context`.
 fn check_policy(host: &str, context: Value, model: &str) -> Value {
+    let metadata = check_metadata(&context, model);
     json!({
         "host": host,
-        "protocol": {"grpc": {
-            "context": context,
-            "metadata": {
-                MODEL_ENTRY: model,
-                TOKEN_ENTRY: "{'claims': jwt}",
-                TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
-            },
-        }},
+        "protocol": {"grpc": {"context": context, "metadata": metadata}},
         "policies": {"http": {"requestTimeout": "2s"}},
     })
 }

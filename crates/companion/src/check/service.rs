@@ -10,13 +10,18 @@ use envoy_types::ext_authz::v3::pb::{
 };
 use envoy_types::pb::envoy::config::core::v3::header_value_option::HeaderAppendAction;
 use envoy_types::pb::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
+use envoy_types::pb::google::protobuf::Struct;
 use envoy_types::pb::google::rpc;
+use serde_json::{Map, json};
 use tonic::{Request, Response, Status};
 
-use crate::check::input::CheckInput;
+use crate::check::identity::Caller;
+use crate::check::input::{CHECK_CONTEXT, CheckInput, MCP_CHECK, json_to_struct};
 use crate::check::pipeline::{
     Answer, AuditStage, BudgetStage, IdentityStage, Outcome, Pipeline, PolicyStage, Refusal,
 };
+use crate::mcp::IDENTITY_ENTRY;
+use crate::mcp::route_check::RouteCheck;
 use crate::metrics::{Metrics, Stage};
 
 /// Allow a 16 MiB upload plus space for headers and the authorization message.
@@ -29,6 +34,7 @@ const SLOW_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
 pub struct CheckService<I, P, B, A> {
     pipeline: Arc<Pipeline<I, P, B, A>>,
     metrics: Arc<Metrics>,
+    mcp: Option<RouteCheck<A>>,
     upload_bytes: tokio::sync::Semaphore,
 }
 
@@ -37,8 +43,15 @@ impl<I, P, B, A> CheckService<I, P, B, A> {
         Self {
             pipeline,
             metrics,
+            mcp: None,
             upload_bytes: tokio::sync::Semaphore::new(64 * 1024 * 1024),
         }
+    }
+
+    /// Answers the checks of MCP routes too. Without this they are refused.
+    pub fn with_mcp(mut self, check: RouteCheck<A>) -> Self {
+        self.mcp = Some(check);
+        self
     }
 
     fn record_check(&self, input: &CheckInput, outcome: &Outcome, started: Instant) {
@@ -76,6 +89,15 @@ where
         request: Request<CheckRequest>,
     ) -> Result<Response<CheckResponse>, Status> {
         let started = Instant::now();
+        if let Some(mcp) = &self.mcp
+            && let Some(attributes) = &request.get_ref().attributes
+            && attributes
+                .context_extensions
+                .get(CHECK_CONTEXT)
+                .is_some_and(|check| check == MCP_CHECK)
+        {
+            return Ok(Response::new(mcp.check(attributes).await));
+        }
         let input = match CheckInput::read(request.get_ref()) {
             Ok(input) => input,
             Err(error) => {
@@ -116,7 +138,11 @@ where
         // exact route hands the socket to the companion. Never select an AI route.
         if input.path == "/v1/realtime"
             && input.point == crate::check::input::Point::Gateway
-            && let Answer::Allow { set, remove } = &mut outcome.answer
+            && let Answer::Allow {
+                set,
+                remove,
+                identity,
+            } = &mut outcome.answer
         {
             set.retain(|(key, _)| key != crate::MODEL_GROUP_HEADER);
             remove.push(crate::MODEL_GROUP_HEADER.to_owned());
@@ -125,6 +151,10 @@ where
                 label: "realtime".into(),
             };
             server.upgrade = false;
+            // As on every server check, the caller is the one the gateway check named.
+            server.identity = identity.clone();
+            server.token = None;
+            server.credentials = Default::default();
             server.routed_model = server.model.clone();
             // The client may have supplied a group header. Resolve the group from the registry.
             server.routed_group = None;
@@ -140,7 +170,15 @@ where
             }
         }
         Ok(Response::new(match &outcome.answer {
-            Answer::Allow { set, remove } => allowed(set, remove),
+            Answer::Allow {
+                set,
+                remove,
+                identity,
+            } => {
+                let mut response = allowed(set, remove);
+                response.dynamic_metadata = identity.as_ref().map(identity_metadata);
+                response
+            }
             Answer::Refuse(refusal) => denied(refusal),
         }))
     }
@@ -235,6 +273,13 @@ pub fn allowed(set: &[(String, String)], remove: &[String]) -> CheckResponse {
     response.status = Some(status);
     response.http_response = Some(HttpResponse::OkResponse(ok));
     response
+}
+
+/// The metadata of an allowing answer that names `caller`: agentgateway keeps it on the request
+/// as `extauthz`, where every later check and processor reads it.
+pub(crate) fn identity_metadata(caller: &Caller) -> Struct {
+    let entries = Map::from_iter([(IDENTITY_ENTRY.to_owned(), json!(caller))]);
+    json_to_struct(&entries)
 }
 
 /// A refusing answer: the gateway answers the caller with the refusal's status, body, and

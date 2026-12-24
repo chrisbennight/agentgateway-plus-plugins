@@ -317,7 +317,8 @@ mod tests {
             routed_model: model.map(str::to_owned),
             routed_group: None,
             token: None,
-            api_key: None,
+            credentials: Default::default(),
+            identity: None,
             upgrade: false,
         }
     }

@@ -5,6 +5,8 @@ entity Organization;
 entity Team in [Organization];
 
 entity User in [Team, Organization] {
+  // "person" or "key".
+  kind?: String,
   // Absent when the identity provider does not report a team or organization.
   team?: String,
   organization?: String,

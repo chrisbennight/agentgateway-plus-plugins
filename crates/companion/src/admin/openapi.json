@@ -16,6 +16,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -55,6 +58,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -92,6 +98,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -188,6 +197,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -240,6 +252,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -338,6 +353,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -422,6 +440,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -502,6 +523,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -573,6 +597,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -611,6 +638,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -687,6 +717,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -761,6 +794,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -822,6 +858,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -904,6 +943,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -976,6 +1018,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1028,6 +1073,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1126,6 +1174,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1208,6 +1259,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1304,6 +1358,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1344,6 +1401,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1441,6 +1501,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1515,6 +1578,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1553,6 +1619,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1616,6 +1685,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1671,6 +1743,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1714,6 +1789,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1787,6 +1865,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1848,6 +1929,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1901,6 +1985,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1994,6 +2081,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2206,6 +2296,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -2213,18 +2306,11 @@
           {
             "name": "user",
             "in": "query",
+            "required": true,
             "schema": {
               "type": "string"
             },
-            "description": "A person, as issuer#subject. Name either a user or a team."
-          },
-          {
-            "name": "team",
-            "in": "query",
-            "schema": {
-              "type": "string"
-            },
-            "description": "A team, for the callers that use its API keys without a name. Name another key as user, such as key:support#ticket-bot."
+            "description": "A person, as issuer#subject, or an API key, as key:name."
           },
           {
             "name": "server",
@@ -2282,6 +2368,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2385,6 +2474,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -2435,6 +2527,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2513,6 +2608,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -2587,6 +2685,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2673,6 +2774,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2782,6 +2886,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2895,6 +3002,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -2941,6 +3051,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3054,6 +3167,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3095,6 +3211,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3143,6 +3262,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3217,6 +3339,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3278,6 +3403,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3331,6 +3459,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3422,6 +3553,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3497,6 +3631,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3535,6 +3672,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3612,6 +3752,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3685,6 +3828,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3762,6 +3908,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3836,6 +3985,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3889,6 +4041,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3957,6 +4112,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4023,6 +4181,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4069,7 +4230,7 @@
             "name": "admin",
             "in": "query",
             "required": false,
-            "description": "Only changes by this admin, `issuer#subject`.",
+            "description": "Only changes by this admin: `issuer#subject` for a person or agent signed in at an identity provider, `key:<name>` for an API key, `command-line` for the `--create-admin-key` command, `settings` for the settings file, or a price source's name.",
             "schema": {
               "type": "string"
             }
@@ -4179,6 +4340,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4226,6 +4390,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -4285,6 +4452,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4333,6 +4503,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -4438,6 +4611,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4499,6 +4675,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4537,6 +4716,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -4602,6 +4784,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4662,6 +4847,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -4765,6 +4953,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4858,6 +5049,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4932,6 +5126,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4983,6 +5180,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5059,6 +5259,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -5120,6 +5323,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5196,6 +5402,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -5244,6 +5453,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5332,6 +5544,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -5387,6 +5602,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5552,6 +5770,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5729,6 +5950,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -5885,6 +6109,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6019,6 +6246,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -6167,6 +6397,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6240,6 +6473,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6311,6 +6547,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -6442,6 +6681,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6562,6 +6804,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6599,6 +6844,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -6681,6 +6929,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6729,6 +6980,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6774,7 +7028,13 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An identity provider's access token, or an API key with admin access, which may instead be sent in the `x-api-key` header."
+        "description": "An identity provider's access token, or an API key with admin access."
+      },
+      "api_key": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-api-key",
+        "description": "An API key with admin access, sent here instead of as the bearer token."
       },
       "session": {
         "type": "apiKey",
@@ -7178,7 +7438,7 @@
           },
           "admin": {
             "type": "string",
-            "description": "Who made the change: `issuer#subject`."
+            "description": "Who made the change: `issuer#subject` for a person or agent signed in at an identity provider, `key:<name>` for an API key, `command-line` for the `--create-admin-key` command, `settings` for the settings file, or a price source's name."
           },
           "action": {
             "type": "string",
@@ -7231,10 +7491,9 @@
               "api",
               "mcp",
               "source_job",
-              "settings",
-              "command"
+              "settings"
             ],
-            "description": "Through which interface the change was made: `api` with an access token or API key, `dashboard` with a browser session, `mcp` through the MCP interface, `command` for a key made with `--create-admin-key`."
+            "description": "Through which interface the change was made: `api` with an access token or API key, `dashboard` with a browser session, `mcp` through the MCP interface, `source_job` by a price source's run, and `settings` from the settings file or, for the actor `command-line`, by the `--create-admin-key` command."
           },
           "idempotency_key": {
             "type": [
@@ -7378,7 +7637,7 @@
         "properties": {
           "visible": {
             "type": "boolean",
-            "description": "Whether a tool list shows the caller this tool now, if the server offers it."
+            "description": "Whether blocking, the policy and tool review let the caller see this tool now. The server must also offer it, and the gateway's file must offer the server to the caller."
           },
           "explanation": {
             "type": "string",
@@ -7386,7 +7645,7 @@
           },
           "caller": {
             "type": "object",
-            "description": "Who the answer is about: the team, organization and roles of the caller's latest recorded MCP request, made at seen_at.",
+            "description": "Who the answer is about. The team, organization and roles of a person are those of their latest recorded MCP request, made at seen_at. Those of an API key are what its record says now, and seen_at is null.",
             "properties": {
               "caller_kind": {
                 "enum": [
@@ -7419,7 +7678,10 @@
                 }
               },
               "seen_at": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             }
           },

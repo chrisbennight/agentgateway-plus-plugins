@@ -6,11 +6,14 @@ entity Organization;
 entity Team in [Organization];
 
 entity User in [Team, Organization] {
-  // From the token's `team` and `organization` claims. Absent when the identity provider does
-  // not set them, so policies must test `principal has team` before reading it.
+  // "person" for a caller with an access token, "key" for one with an API key. A policy tests
+  // `principal has kind` before reading it.
+  kind?: String,
+  // From the token's `team` and `organization` claims, or the key's record. Absent when the
+  // caller has none, so policies must test `principal has team` before reading it.
   team?: String,
   organization?: String,
-  // From the token's `roles` claim. Empty when the claim is absent.
+  // From the token's `roles` claim, or the key's record. Empty when there is none.
   roles: Set<String>,
 };
 

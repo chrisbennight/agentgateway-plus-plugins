@@ -48,7 +48,7 @@ policy id:
   `User` and `Model` (declare every action, even if no policy permits it);
 - a schema that does not accept the entities the service builds from requests, for example one
   that requires a `Model` attribute the mapping never sets (checked for every action, with and
-  without the optional team, organization, roles, and server);
+  without the optional kind, team, organization, roles, and server);
 - a schema action applying to `User` and `McpServer` (a tool) whose name is not
   `<server>/<tool>`, or a schema that does not accept the `McpServer` entity the service builds
   (it has no attributes);
@@ -153,7 +153,8 @@ default supplies, an unknown semantic, or more than 1000 entries is `400`.
 | AuthZEN | Cedar |
 |---|---|
 | `subject.type` `"user"` | principal type `User`; any other type is denied |
-| `subject.id` | `User::"<id>"`; the companion service sends `issuer#subject` for a token, `apikey:<team>` for an API key, and `key:<team>#<name>` for a named API key on an MCP request |
+| `subject.id` | `User::"<id>"`; the companion service sends `issuer#subject` for a token and `key:<name>` for an API key |
+| `subject.properties.kind` (string) | attribute `User.kind`; the companion service sends `person` for a token and `key` for an API key |
 | `subject.properties.team` (string) | attribute `User.team`, and the user is `in Team::"<team>"` |
 | `subject.properties.organization` (string) | attribute `User.organization`; the user and their team are `in Organization::"<organization>"` |
 | `subject.properties.roles` (array of strings) | attribute `User.roles`, a set; empty when absent |
@@ -166,9 +167,11 @@ default supplies, an unknown semantic, or more than 1000 entries is `400`.
 An empty string counts as absent. Other properties, `action.properties`, and the AuthZEN
 `context` are ignored; the Cedar context of a model question is empty.
 
-`team`, `organization`, and `server` are optional attributes (`team?: String`), so strict
+`kind`, `team`, `organization`, and `server` are optional attributes (`team?: String`), so strict
 validation makes policies test for them first, for example
-`resource has server && resource.server == "kserve-a"`. Team and organization membership is
+`resource has server && resource.server == "kserve-a"`, or, to say something about API keys only,
+`principal has kind && principal.kind == "key"`. A schema declares `kind` on `User`, or the service
+refuses to start. Team and organization membership is
 usually easier to write with `in`:
 
 ```cedar

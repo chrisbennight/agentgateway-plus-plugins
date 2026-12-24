@@ -11,10 +11,7 @@ use behaviour_tests::model_server::ModelServer;
 use behaviour_tests::wait::poll_until;
 use companion::charging::{REQUEST_ID_ATTRIBUTE, Receiver};
 use companion::check::identity::Caller;
-use companion::check::input::{
-    CHECK_CONTEXT, CheckInput, GATEWAY_CHECK, KEY_ENTRY, MODEL_ENTRY, Point, SERVER_CONTEXT,
-    TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
-};
+use companion::check::input::{CHECK_CONTEXT, CheckInput, GATEWAY_CHECK, Point, SERVER_CONTEXT};
 use companion::check::pipeline::{
     AuditRecord, AuditStage, BudgetDecision, BudgetStage, Identified, IdentityStage, Pipeline,
     PolicyDecision, PolicyStage, Target,
@@ -29,30 +26,15 @@ use serde_json::{Value, json};
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 
-use crate::support::{Database, config};
-
-/// The token type header, read from the raw token, as the deployment's policies send it.
-const TOKEN_TYPE_EXPRESSION: &str =
-    r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
+use crate::mcp::add_key;
+use crate::support::{Database, check_metadata, config, random_secret};
 
 const MODEL: &str = "model-a";
 const GROUP: &str = "group-a";
 const SERVER_LABEL: &str = "a-primary";
 
-/// An API key the gateway accepts, written in its configuration only as its hash, and the team
-/// it is charged to.
-const API_KEY: &str = "companion-tests-api-key";
+/// The team of the API key each setup makes.
 const API_KEY_TEAM: &str = "green";
-
-/// The form agentgateway accepts for a key written as its hash: `sha256:<hex>`.
-pub(crate) fn sha256_reference(key: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let hex: String = Sha256::digest(key.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("sha256:{hex}")
-}
 
 /// A stage of the pipeline, and a check point, at which the test makes the companion fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,24 +117,17 @@ impl<S: AuditStage> AuditStage for Breakable<S> {
 }
 
 /// An `extAuthz` policy calling the companion service with the deployment's timeout, the static
-/// `context`, the model computed by the CEL expression `model`, and the verified identity.
+/// `context`, the model computed by the CEL expression `model`, and the identity.
 fn check_policy(host: &str, context: Value, model: &str) -> Value {
     check_policy_with_entry(host, context, &format!("{{'model': {model}}}"))
 }
 
 /// Like [`check_policy`], with the whole model entry written as the CEL expression `entry`.
 fn check_policy_with_entry(host: &str, context: Value, entry: &str) -> Value {
+    let metadata = check_metadata(&context, entry);
     json!({
         "host": host,
-        "protocol": {"grpc": {
-            "context": context,
-            "metadata": {
-                MODEL_ENTRY: entry,
-                TOKEN_ENTRY: "{'claims': jwt}",
-                TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
-                KEY_ENTRY: "{'apiKey': apiKey}",
-            },
-        }},
+        "protocol": {"grpc": {"context": context, "metadata": metadata}},
         "policies": {"http": {"requestTimeout": "2s"}},
     })
 }
@@ -265,14 +240,6 @@ impl Setup {
                     "issuer": issuer.issuer(),
                     "audiences": [DEFAULT_AUDIENCE],
                     "jwks": {"url": issuer.jwks_url_from_gateway()},
-                },
-                "apiKey": {
-                    "mode": "optional",
-                    "location": {"header": {"name": API_KEY_HEADER}},
-                    "keys": [{
-                        "keyHash": sha256_reference(API_KEY),
-                        "metadata": {"team": API_KEY_TEAM},
-                    }],
                 },
                 "extAuthz": check_policy_with_entry(
                     &host,
@@ -614,8 +581,8 @@ fn header_values(request: &behaviour_tests::recording::RecordedRequest, name: &s
 /// Against the service itself: a caller cannot choose the group or the request id. On a model
 /// request, forged headers are replaced, so the server receives exactly one of each, the
 /// service's; on a path that needs no model the group header is removed, so only the exact-path
-/// route can match, and the request id is replaced by a new one. An API key with a team reaches its model, and its cost is
-/// charged to its team's budget.
+/// route can match, and the request id is replaced by a new one. An API key with a team reaches its
+/// model, which does not receive the key, and its cost is charged to its team's budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged_to_their_team() {
     let setup = Setup::start().await;
@@ -695,6 +662,8 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
     );
 
     // An API key: charged to its team, which has a budget.
+    let key = random_secret();
+    add_key(&setup.database, &key, "ci", API_KEY_TEAM).await;
     setup
         .database
         .execute(&format!(
@@ -702,9 +671,10 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
              VALUES ('team', '{API_KEY_TEAM}', 'day', 1000000000)"
         ))
         .await;
-    let (status, body) = setup.chat_with(MODEL, None, Some(API_KEY)).await;
+    let (status, body) = setup.chat_with(MODEL, None, Some(&key)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(setup.model_server.request_count(), 2);
+    assert!(header_values(&setup.model_server.requests()[1], API_KEY_HEADER).is_empty());
     let records = setup.audit().await;
     let key_records: Vec<_> = records
         .iter()
@@ -714,7 +684,7 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
     assert!(
         key_records
             .iter()
-            .all(|record| record.allowed && record.user.is_none())
+            .all(|record| record.allowed && record.user.as_deref() == Some("key:ci"))
     );
     let spent = poll_until(Duration::from_secs(15), Duration::from_millis(100), || {
         let pool = setup.pool.clone();
@@ -738,9 +708,9 @@ async fn forged_routing_headers_are_replaced_or_removed_and_api_keys_are_charged
         "the key's request is charged to its team"
     );
 
-    // A valid token and the known key together: agentgateway verifies both, and the companion
-    // service refuses the request, because whose identity and budget count would be ambiguous.
-    let (status, body) = setup.chat_with(MODEL, Some(&token), Some(API_KEY)).await;
+    // A valid token and the known key together: the companion service refuses the request,
+    // because whose identity and budget count would be ambiguous.
+    let (status, body) = setup.chat_with(MODEL, Some(&token), Some(&key)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(
         setup.model_server.request_count(),

@@ -286,8 +286,10 @@ async fn checked_gateway(
 ) -> Gateway {
     let example = include_str!("../../../../examples/agentgateway/mcp.yaml");
     let (before, targets) = example.split_once("      - name: docs").expect("docs");
-    let (_, tickets_config) = targets.split_once("      - &tickets").expect("tickets");
-    let config = format!("{before}{before_it}      - &tickets{tickets_config}")
+    let (_, tickets_config) = targets
+        .split_once("      - name: tickets")
+        .expect("tickets");
+    let config = format!("{before}{before_it}      - name: tickets{tickets_config}")
         .replace(
             "url: https://identity.example.test/jwks",
             "file: /etc/agentgateway/jwks.json",

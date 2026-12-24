@@ -66,15 +66,14 @@ tool_list_timeout_ms = 5000   # optional: for all questions about one MCP tool l
 #                             # Only for tests and trying things out; never a default.
 
 [sign_in]
-model_resource = "https://models.example"  # required with admin or MCP
+model_resource = "https://models.example"  # required with MCP and with admin.issuers
 # mcp_resource = "https://mcp.example.test/mcp"
-# mcp_api_keys = true         # optional: accept API keys for MCP; off by default
 
 [sign_in.claims]              # Optional top-level names shared across issuers
 user = "sub"                  # the caller is issuer#<this claim>
-team = "team"                 # also read from an API key's metadata; of several values, the first
-organization = "organization" # also read from an API key's metadata
-roles = "roles"               # Only a flat list of strings grants roles, including in API key metadata
+team = "team"                 # of several values, the first
+organization = "organization"
+roles = "roles"               # Only a flat list of strings grants roles
 
 [[sign_in.admin_claims]]      # optional; none by default: claim values that grant admin rights
 issuer = "https://issuer.example"
@@ -207,12 +206,17 @@ The gateway's end-of-session log cannot charge the session again. The
 gateway counter comparison excludes relay responses because the gateway does not count
 them individually.
 
-The relay checks budgets before opening the upstream connection, before each response
-request, after each completion and once a second during all sessions. A response
-can carry spending over the limit. Its completion is returned and the session closes with
-an audit record. A changed budget assignment or period also requires reconnecting. The
-session ends after `max_seconds` even if it still has budget. A refusal includes an error event
-with the reason and, if the budget was spent, when it resets.
+The relay checks budgets, and whether the caller may still make requests, before opening the
+upstream connection, before each response request, after each completion and once a second during
+all sessions. A response can carry spending over the limit. Its completion is returned and the
+session closes with an audit record. A session also closes when its user or team is blocked, or its
+API key is revoked, blocked, expired or no longer allowed to use models. A changed budget
+assignment or period requires reconnecting, and so does a key moved to another team or
+organization or given other roles. A change to the policy files or to the model's group applies
+from the next session.
+Replacing a key's secret does not close a session opened with the earlier secret; revoke the key to
+end it. The session ends after `max_seconds` even if it still has budget. A refusal includes an
+error event with the reason and, if the budget was spent, when it resets.
 
 If the database is unavailable for five seconds, the connection closes and the writer keeps
 retrying the response in memory. A process failure or an outage that lasts beyond the shutdown
@@ -258,14 +262,14 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 | Step | Interface | What runs |
 |---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. |
-| Identity | `IdentityStage` | `SignInRule`: a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a verified API key with a team, but not both; otherwise 401. The user, team, organization, and roles come from claims (and API key metadata fields) named in `sign_in.claims`. Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). |
+| Identity | `IdentityStage` | `SignInRule`: at the gateway check, a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a usable [API key](#api-keys), but not both; otherwise 401. A key that is blocked or may not use models gets 403. The user, team, organization, and roles of a token come from claims named in `sign_in.claims`, and those of a key from its record. A server check takes the caller the gateway check named and refuses (403) without one; it never looks a key up. A credential header that signs nobody in is counted but not recorded. (On MCP routes a check of its own names the caller: see [The MCP hook](#the-mcp-hook).) Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). |
 | Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group in the model registry and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model the registry lacks, one pending approval, and a disabled one get 403 (`model_not_registered`, `model_pending_approval`, `model_disabled`) with the model recorded (see [Model groups](#model-groups)). Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. Protocol switches are refused except for [live voice](#live-voice). The server check requires the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). |
 | Audit | `AuditStage` | `AuditLog`: the decision is written to Postgres with group commit before it is returned (see [The audit log](#the-audit-log)). |
 
-The first step that refuses decides, and later steps do not run; the decision is always
-recorded. If any step fails (returns an error), the request is refused with 503 and a
+The first step that refuses decides, and later steps do not run. The decision is recorded,
+except for a credential that signs nobody in, as the table says. If any step fails (returns an error), the request is refused with 503 and a
 `retry-after: 1` header; if the audit record cannot be written, even an allow is refused with
 503, so nothing is allowed without a durable record. A check message that cannot be read at all is
 also refused with 503, but only logged.
@@ -326,9 +330,8 @@ organization a signed-in caller has named, in the `users`, `teams`, and `organiz
 At each gateway check of a signed-in caller, one statement, using the connection pool the checks
 already use:
 
-- creates the user, team, and organization records that do not exist yet (an API key has a team
-  and maybe an organization, but no user, except that a named key gets a user record of its own
-  when first used for MCP, so an admin can block that key). Each insert skips an id that already exists (`ON
+- creates the user, team, and organization records that do not exist yet (a key has its records
+  from when it was created). Each insert skips an id that already exists (`ON
   CONFLICT DO NOTHING`), and an insert that collides with one not yet committed waits for it and
   then skips, so many first requests at the same time create each record exactly once;
 - copies each default budget of the record's kind from `default_budgets` into `budgets` for each
@@ -338,7 +341,8 @@ already use:
 - reads whether the user or the team is blocked. A blocked caller is refused with 403 and an
   error of type `blocked`, and the audit record names them. Nothing is cached, so a block (setting
   `blocked` in `users` or `teams`) applies from the next request; blocking a team also refuses its
-  API keys. The server checks of a request already allowed do not read the records again.
+  API keys. The server checks of a request already allowed do not read the records again. An
+  open [live voice](#live-voice) session does, and ends.
 
 A key managed through the admin API has a user record of its own, which only creating the key
 makes (see [API keys](#api-keys)).
@@ -352,8 +356,8 @@ with another's record not yet committed waits for it and then finds it: every co
 service runs its transactions at read committed, whatever the database's or the role's default.
 
 **Admin rights from claims.** Which token claim values grant a role in the admin interface is data:
-the [role mappings](#role-mappings). No claim grants anything unless a mapping names it, and a key
-in the gateway's configuration never does. `sign_in.admin_claims` in the settings only fills the role mappings at the first
+the [role mappings](#role-mappings). No claim grants anything unless a mapping names it, and an API
+key never does. `sign_in.admin_claims` in the settings only fills the role mappings at the first
 start with an admin interface; after that it is ignored. Every issuer named there must be in
 `admin.issuers`, since only those issuers' tokens are verified.
 
@@ -365,7 +369,7 @@ start with an admin interface; after that it is ignored. Every issuer named ther
 
 | AuthZEN | Sent |
 |---|---|
-| subject | type `user`. With an access token, id `issuer#subject` (the user the budgets and audit log name). With an API key, id `apikey:<team>`: agentgateway passes on the key's metadata but nothing identifying the key, so all keys of a team are one subject, and policies allow keys by team. On an MCP request, a key whose metadata has a `name` has the id `key:<team>#<name>`, so policies can also allow one key. Properties `team` and `organization` when known, and `roles` (possibly empty). |
+| subject | type `user`, id the caller's own: `issuer#subject` with an access token, or `key:<name>` with an API key (the id the budgets and audit log name), so policies can allow one key. Property `kind` is `person` or `key`; `team` and `organization` when known, and `roles` (possibly empty). |
 | action | From the path: `/v1/chat/completions` is `chat`, `/v1/responses` (the Responses API) is `responses`, speech is `speech`, transcription is `transcribe`, `/v1/images/generations` is `generate_image`, `/v1/images/edits` is `edit_image`, `/v1/embeddings` is `embeddings`, `/v1/messages` is `messages`, `/v1/realtime` is `realtime`, `/v2/models/{name}/infer` (optionally with `/versions/{version}` before `infer`) is `infer`, and KServe's model metadata and readiness paths (`/v2/models/{name}`, `.../ready`) are `list`, since they only show the model exists. The gateway check refuses every other path with 404 before the policy step; should one reach the policy step, it is refused with 403 without asking. |
 | resource | type `model`, id the model name, properties `group` and, at a server check only, `server` (the server's label). |
 
@@ -424,7 +428,9 @@ enough that a lock held on the audit log refuses checks rather than letting them
 ### The audit log
 
 Every decision is one row of the `audit_log` table in the service's Postgres database, written
-before the decision is returned (see [The audit writer](#the-audit-writer)). A model request has a
+before the decision is returned (see [The audit writer](#the-audit-writer)). A refusal for a
+credential that signs nobody in, such as an unknown key, is only counted, and so are the MCP
+requests the [product specification](../../docs/spec/product.md) lists. A model request has a
 record for its gateway check and one for each server attempt (every retry and fallback), and
 all of them carry the request id the gateway check handed out. A model list adds, under the same
 id, one record per model it asked about, or one record saying why the list was refused (see
@@ -455,8 +461,8 @@ record holds:
 | `price_version` | No longer written (each charge records the companion price version it used); older records keep the version of the price list the service used then. A later migration can drop the column. |
 
 No record holds a token, an API key, or a request or response body, and so no MCP tool argument
-or result: identity comes from the verified claims agentgateway sends, and only the claims named
-above are kept.
+or result: identity comes from the verified claims agentgateway sends, or from the key's record,
+and only the fields named above are kept.
 `compose::the_stack_starts_healthy_serves_the_first_slice_and_is_removed` searches every
 service's log and the whole database for the credentials it used.
 
@@ -506,7 +512,7 @@ models alike. `prices` lists the price in effect now of each of the model's prov
 has one, from the [price catalog](#the-price-catalog): its server label, upstream provider,
 effective time and rates.
 agentgateway sends both paths here through exact-path routes, after the gateway check has
-allowed them. The gateway has removed the caller's token by then, so the service finds the
+allowed them. The gateway has removed the caller's token or key by then, so the service finds the
 caller by the request id the gateway check set: that check's audit record names the caller and
 their roles. Before deciding anything, the list claims the id in the `model_list_claims` table,
 in the same statement that reads the caller, and only within 10 seconds of the gateway check
@@ -545,15 +551,18 @@ hiding a model does not replace checking it.
 
 ### Configuring agentgateway
 
-Each check's `extAuthz` policy sends the model and the verified identity in four metadata entries
-and keeps agentgateway's default failure mode, which refuses the request when the service is slow
+Each check's `extAuthz` policy sends the model and the caller in metadata entries and keeps agentgateway's default failure mode, which refuses the request when the service is slow
 or unreachable. The [listener configuration](../../examples/agentgateway/config.yaml)
 has two forms of this policy, chosen by a condition. For transcription and image editing by a
-signed-in caller, the first sends the whole upload to the companion; without it, neither works. The
-second serves every other request and sends only metadata. Blocked callers are refused before the
-upload is parsed, so their audit record can lack the model and group. The metadata of a speech
+caller with a verified token or a value that starts like an API key, the first sends the whole upload to the companion; without it, neither works. The
+second serves every other request and sends only metadata. Unknown, revoked and blocked callers are
+refused before the upload is parsed, so a blocked caller's audit record can lack the model and
+group. The metadata of a speech
 request holds its text, so that the companion can count the characters. Neither the text nor
-uploaded audio goes into the audit log. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
+uploaded audio goes into the audit log. The gateway check's entries are the token's claims and
+type (`agw-plus-token`, `agw-plus-token-type`); a key arrives in its header. Its allowing answer
+removes the credential headers and names the caller, which each server check receives as
+`agw-plus-identity: "extauthz.identity"`. Set `maxRequestBytes` equal to `maxBufferSize`. Both must be at most 16 MiB with multipart authorization enabled. The authorization
 message limit is 17 MiB including metadata. Each check service admits up to 64 MiB of decoded upload bytes across active checks. It drops excess upload bytes immediately and records a capacity refusal (503) for eligible callers. This bound excludes transport buffers and messages being decoded.
 
 Each server of a group's `ai` backend has the same policy with `context: {server: <label>}` and
@@ -566,10 +575,10 @@ and, with every group and path rule, in the behaviour tests' `model_groups`.
 
 The service answers agentgateway's `ExtMcp` hook on the check address. Use the routes in the [MCP example](../../examples/agentgateway/mcp.yaml), which its [tests](../behaviour-tests/tests/companion/mcp.rs) run. They serve clients of protocol 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 on one address, without sessions. `initialize`, `tools/list` and `tools/call` come to this hook. The gateway answers every other method itself, so none reaches a server unchecked. The hook also accepts `server/discover`, for gateways that pass it on, and refuses any other method that arrives. See [which clients and servers work](../../examples/agentgateway/README.md#which-clients-and-servers-work).
 
-- **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as an incoming audience. The companion accepts a token for MCP if any of its audiences is that URL or is listed in the issuer's `mcp_audiences`, whatever else the token names. With `mcp_api_keys = true` it also accepts the API keys listed on the gateway's route for keys. A named key is the caller `key:<team>#<name>`, and one without a name is its team's. See [Credentials for MCP](../../examples/agentgateway/README.md#credentials-for-mcp). The processor forwards the verified claims and token type, or the key's metadata, on every request. Blocked callers and teams are refused.
-- **Discovery and tool lists.** After sign-in, `initialize` and `tools/list` can run. The companion does not see `server/discover`, because [the gateway answers it itself](../../examples/agentgateway/README.md#the-gateway-answers-discovery-itself). Tool names start with the server's name and an underscore, as in `tickets_read`. The metadata entry `namesPrefixed` tells the companion so. Without it, the companion takes the names in a list from one server as that server's own (see [Tool names](../../examples/agentgateway/README.md#tool-names)). The companion lists a tool if Cedar could permit the caller to call it and [review](#review-mcp-tool-definitions) does not withhold it. By default, review withholds only rejected tools. When agentgateway leaves out a server that failed, callers are not told. Administrators see it in the [metrics](#metrics).
+- **Sign-in.** Set `sign_in.mcp_resource` to the public gateway MCP URL. Use the same URL for the route's protected resource metadata and as an incoming audience. The companion accepts a token for MCP if any of its audiences is that URL or is listed in the issuer's `mcp_audiences`, whatever else the token names. It also accepts [API keys](#api-keys) with `tool_access`. A key is the caller `key:<name>`. See [Credentials for MCP](../../examples/agentgateway/README.md#credentials-for-mcp). The gateway asks once for each request who is calling (`extAuthz` with `check: mcp`, [`src/mcp/route_check.rs`](src/mcp/route_check.rs)), with the verified token's claims and type and the request's headers. The answer names the caller, or refuses a request that has no valid credential or more than one, and always tells the gateway to remove the credential. The gateway sends that caller with every request to this hook, which refuses one that comes without. Blocked callers and teams are refused.
+- **Discovery and tool lists.** After sign-in, `initialize` and `tools/list` can run. The hook does not see `server/discover`, because [the gateway answers it itself](../../examples/agentgateway/README.md#the-gateway-answers-discovery-itself). Tool names start with the server's name and an underscore, as in `tickets_read`. The metadata entry `namesPrefixed` tells the companion so. Without it, the companion takes the names in a list from one server as that server's own (see [Tool names](../../examples/agentgateway/README.md#tool-names)). The companion lists a tool if Cedar could permit the caller to call it and [review](#review-mcp-tool-definitions) does not withhold it. By default, review withholds only rejected tools. When agentgateway leaves out a server that failed, callers are not told. Administrators see it in the [metrics](#metrics).
 - **Calls.** On each `tools/call`, the companion asks Cedar to evaluate the caller, server, tool, and arguments, and then checks that review does not withhold the tool. A policy that permits the server is enough: neither tools nor arguments need a declaration. The tool need not be listed first, unless its server requires approval. A refused caller is told [why and what to do next](#why-an-mcp-request-was-refused). If the policy refuses a tool that review withholds too, the audit log gives the policy's reason. See [MCP tools](../cedar-pdp/README.md#mcp-tools).
-- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per tool list, omitting arguments and results. The record of a list counts the tools of each server and does not name them. To find out why a caller does not see a certain tool, ask [`GET /tool-access`](#the-admin-interface) or open **Tool access** in the dashboard. Earlier releases wrote one `mcp_list` record per listed tool; these stay as they are. The reason of a refused call names a policy that could not be decided and an argument that is missing or has another type, and a call can be recorded as `allowed; policies skipped because an argument has another type than they expect: ...` (see [Missing arguments and other types](../cedar-pdp/README.md#missing-arguments-and-other-types)). A person's own history (`GET /my/requests`) does not show these reasons, or which tools a list left out. Tool calls and lists require Cedar. If the policy service, the database or the audit log fails, the companion refuses the request as `temporarily_unavailable`. If the companion itself cannot be reached or takes longer than the processor's `requestTimeout`, the default `failClosed` setting refuses it with JSON-RPC error -32603, `guardrail check failed`.
+- **Records and failures.** The audit log stores one `mcp` record per checked request and one `mcp_list` record per tool list, omitting arguments and results. A request refused for its credential is recorded with the reason and, if known, the caller, but without the server and tool: the check that refuses it is not sent the message. The record of a list counts the tools of each server and does not name them. To find out why a caller does not see a certain tool, ask [`GET /tool-access`](#the-admin-interface) or open **Tool access** in the dashboard. Earlier releases wrote one `mcp_list` record per listed tool; these stay as they are. The reason of a refused call names a policy that could not be decided and an argument that is missing or has another type, and a call can be recorded as `allowed; policies skipped because an argument has another type than they expect: ...` (see [Missing arguments and other types](../cedar-pdp/README.md#missing-arguments-and-other-types)). A person's own history (`GET /my/requests`) does not show these reasons, or which tools a list left out. Tool calls and lists require Cedar. If the policy service, the database or the audit log fails, the companion refuses the request as `temporarily_unavailable`. If the companion itself cannot be reached, the gateway refuses every request with status 503. If it stops answering after it named the caller, the default `failClosed` setting of the processor refuses with JSON-RPC error -32603, `guardrail check failed`.
 
 The `mcpGuardrails` section of the example has two processors. One checks each tool call. The other checks everything else and filters the returned tool list, which can take longer.
 
@@ -592,7 +601,10 @@ A program can rely on the codes. These are all of them, with their texts:
 | `awaiting_review` | This tool is not approved yet. An administrator has to approve it before you can use it. Do not retry until then. | The policy permits the call, and the server [requires approval](#review-mcp-tool-definitions). |
 | `rejected_in_review` | An administrator rejected this tool. Do not retry; use another tool or ask an administrator. | The policy permits the call. |
 | `caller_blocked` | An administrator has blocked your user or team. Do not retry; ask an administrator. | |
-| `credential_not_valid` | Your access token or API key is not valid for MCP. Sign in again; if that does not help, ask an administrator. | The gateway accepted the credential and the companion does not, for example because of the token's type. |
+| `caller_blocked` | This API key is blocked. Ask an administrator to unblock it. | The key itself is blocked, not its team. |
+| `credential_not_valid` | Says what is wrong with the credential, for example: This API key has expired or was replaced. Ask an administrator for a new one. | The request has no credential or two, the API key is unknown, revoked or expired, or the gateway accepted the token and the companion does not, for example because of its type. |
+| `credential_not_valid` | Your access token or API key is not valid for MCP. Sign in again; if that does not help, ask an administrator. | The gateway did not say who is calling, because its configuration lacks the check that finds out. |
+| `no_tool_access` | This API key may not use tools. Ask an administrator to allow it. | The key has no `tool_access`. |
 | `temporarily_unavailable` | The gateway could not check this request. Wait a few seconds and try again; if it keeps failing, ask an administrator. | The policy service, the database or the audit log did not answer. |
 | `list_too_large` | The tool list is over a limit of the gateway. Do not retry; ask an administrator. | The list has more tools than [`mcp.max_tools_per_list`](#limits-for-mcp). |
 | `invalid_request` | Says what is wrong with the request. | For example, the arguments are not a JSON object, or the request has a session ID. The example gateway answers these itself, so clients rarely see this code. |
@@ -600,9 +612,9 @@ A program can rely on the codes. These are all of them, with their texts:
 
 An argument is named only when it is the one reason: no other policy refuses the call, and the policies that cannot use an argument all want the same of the same one. A missing argument is named only if a single `permit` misses it. Otherwise the caller reads `not_permitted`, as it does when a value is wrong: with `context.input.id == 7`, the text `"7"` is another value and no error.
 
-**How it arrives.** A refused `tools/call` is a tool result with `isError: true`, which client libraries hand to the program for the model to read. Any other refused method gets a JSON-RPC error whose `data` also holds `code` and `requestId`: -32603 for `temporarily_unavailable`, and -32001 for the rest. A missing or invalid token gets HTTP 401 from the gateway itself, so that clients start sign-in.
+**How it arrives.** A refused `tools/call` is a tool result with `isError: true`, which client libraries hand to the program for the model to read. Any other refused method gets a JSON-RPC error whose `data` also holds `code` and `requestId`: -32603 for `temporarily_unavailable`, and -32001 for the rest. A request whose credential is refused is an HTTP error with such a JSON-RPC error as its body: 401 for `credential_not_valid`, with the header that tells clients where to sign in, 403 for `no_tool_access` and for a blocked API key, and 503 if the check failed. The gateway itself refuses a token that is expired or not genuine with 401.
 
-**Finding a refusal.** Look up the request ID on the dashboard, in the [admin interface](#the-admin-interface) or through the [MCP interface](#agents-and-the-mcp-interface). The record can say more than the caller learned, such as which policy could not be decided, or that the caller is not shown the tool. If the audit log could not be written, there is no record and the text has no request ID.
+**Finding a refusal.** Look up the request ID on the dashboard, in the [admin interface](#the-admin-interface) or through the [MCP interface](#agents-and-the-mcp-interface). The record can say more than the caller learned, such as which policy could not be decided, or that the caller is not shown the tool. If the audit log could not be written, there is no record and the text has no request ID. The same is true of a request with no credential or an unknown key, which is only counted in the [metrics](#metrics): otherwise anyone who can reach the address could fill the log.
 
 **What a caller cannot learn.** The text never holds the value of an argument, a policy, or anything about another caller. A tool the policy hides and a tool that does not exist get the same answer, and review is mentioned only to callers whom the policy permits the call. One difference remains where a policy permits a whole server except some tools. Any other name goes to the server, which answers for itself, unless the server requires approval. So `unknown_tool` there means that a policy refuses the name. It does not say whether the tool exists. The gateway does not refuse names it has not seen in a list, because that would lock permitted callers out of new tools.
 
@@ -679,7 +691,7 @@ an hour, a day, a week (from Monday), a month, or a custom length counted from a
 ([`src/ledger.rs`](src/ledger.rs), [`src/period.rs`](src/period.rs)).
 
 - **Several budgets apply at once.** At each server check, every budget of the caller's user,
-  team, and organization is read (an API key has a team and maybe an organization, but no user),
+  team, and organization is read (a key's user is the key, `key:<name>`, and it may have no team),
   and one owner may have several, for example $5 an hour and $100 a week. If any is used up the
   attempt is refused with 429 before it reaches a model. When several are used up, the refusal
   names the one that resets last. Every charge counts toward every budget the check read, and each
@@ -1265,7 +1277,7 @@ an [API key](#signing-in-with-an-api-key) with admin access, or a browser sessio
 | `GET /requests?user=` or `?team=` | `read` | Recent model and MCP requests for a caller, newest first. Each request lists the start time, outcome, and last decision when available. Model requests also show the model, gateway check, and cost once charged. |
 | `GET /decisions?request_id=` | `read` | All audit decisions for one request with retained charges and price versions. Use `user` or `team` instead to view decisions for the latest requests from a caller. For MCP, `action` holds the method. A tool call lists the server, tool, and policy version when recorded. |
 | `GET /decisions?view=decisions` | `read` | Search decisions by `user`, `team`, `model`, `server`, `tool`, `outcome` (allowed or refused), `reason`, `from` (inclusive) and `until` (exclusive), in Unix seconds. Page with `before` and `limit`. Use `view=refusals` for totals by UTC day and reason. Team leads see their teams only. |
-| `GET /tool-access?user=&server=&tool=` | `read` | Why a caller does or does not see one MCP tool: whether they are blocked, what the policy says, and whether review withholds the tool. It asks the same questions as a tool list, with the team and roles of the caller's latest MCP request, and records nothing. A change at the identity provider therefore shows here only after the caller's next MCP request. Name a key with a name as `user` (`key:support#ticket-bot`), and use `team` for a team's keys without one. Not for team leads. |
+| `GET /tool-access?user=&server=&tool=` | `read` | Why a caller does or does not see one MCP tool: whether they are blocked, what the policy says, and whether review withholds the tool. It asks the same questions as a tool list, and records nothing. For a person it takes the team and roles of their latest MCP request, so a change at the identity provider shows here only after their next one. For a key, named by its id such as `key:ticket-bot`, it takes the key's record as it is now, so a key that was never used can be asked about too. A key that is revoked, has expired, is blocked or may not use tools is said to be so. Not for team leads. |
 | `GET /tool-reviews` | `read` | Lists pending reviews, newest first. Filter by `server`, or use `state=rejected` for rejected tools. Page with `before` and `limit`. With `server`, `pending_set` identifies everything pending for it. |
 | `GET /tool-reviews/{id}` | `read` | Returns the current definition and the last approved definition for comparison. |
 | `POST /tool-reviews/{id}/approve`, `/reject` | `review_tool_definitions` | Approves or rejects a pending definition. To reverse a decision, send the `version` you saw: `{"version": 2}`. Returns 409 if the review changed since. |
@@ -1389,9 +1401,11 @@ is refused whole: create a deployment's keys before importing their budgets.
 ### API keys
 
 An API key is an identity of its own, kept in `users` with the id `key:<name>` beside people
-([`src/admin/keys.rs`](src/admin/keys.rs), [`src/keys.rs`](src/keys.rs)). The gateway does not
-yet accept these keys on requests: it accepts the keys listed in its own configuration. A key with
-a dashboard role or permission sets [signs in to the admin interface](#signing-in-with-an-api-key).
+([`src/admin/keys.rs`](src/admin/keys.rs), [`src/keys.rs`](src/keys.rs)). Model requests accept a
+key that has `model_access`, sent as `x-api-key` (see [The check pipeline](#the-check-pipeline)),
+and MCP requests one that has `tool_access` (see [The MCP hook](#the-mcp-hook)). A key with a
+dashboard role or permission sets [signs in to the admin interface](#signing-in-with-an-api-key).
+Model servers whose access needs the caller's own token, through token exchange, refuse a key.
 
 ```sh
 curl -X POST http://127.0.0.1:9200/api/v1/keys \
@@ -1452,7 +1466,7 @@ docker compose exec companion-1 /usr/local/bin/companion --create-admin-key
 ```
 
 It creates a key with the `admin` role and no model or tool access, records that in the change
-history (`key.create` by `command-line`, interface `command`), and writes the secret, and nothing
+history (`key.create` by `command-line`, interface `settings`), and writes the secret, and nothing
 else, to standard output. It works against the configured database whether or not the service is
 running; on a new database it first applies the migrations and the settings' budgets, as a
 starting instance does. Each run makes another key, so a lost key never locks a deployment. A name
@@ -1470,7 +1484,9 @@ dashboard role, gets one and the same refusal. A sign-in form from another site 
 A key's session ends at both instances from the next request after the key is revoked, blocked or
 expired, the secret that started it stops working, or its dashboard role is changed or removed,
 and does not come back when the key is unblocked or given the role again. Other changes keep the
-session, which holds what the key holds at each request.
+session, which holds what the key holds at each request. A session never lasts past an expiry the
+key has had since it began, so giving a key a later expiry, or none, does not lengthen its
+sessions: sign in again.
 
 **Programs and agents** send the key as `Authorization: Bearer <key>` or in `x-api-key`, to the
 admin API and to `/mcp`. A request that sends a key beside an
@@ -1497,10 +1513,11 @@ for a key in the team as for a person in it: block the key itself to stop it.
 **Without an identity provider**, leave out `[[admin.issuers]]` and `[[sign_in.admin_claims]]`
 (a mapping for an issuer the admin interface does not accept is refused). `[admin]` needs
 its `resource`, the address of the admin interface. Browsers keep the session cookie only from
-https, or from plain http at `localhost`, `127.0.0.1` or `[::1]`, so at any other address the
-sign-in page asks for no key. Where people open the interface
-at another address than `resource`, set it as `public_url` under `[admin.browser_sign_in]`, which
-may also set the session lifetimes there:
+https, or from plain http at `localhost`, `127.0.0.1` or `[::1]`, and the sign-in page asks for a
+key only over such a connection: it looks for the `Sec-Fetch-Site` header, which browsers send
+over nothing else, so a proxy in front of the service must pass it on. Where people open the
+interface at another address than `resource`, set it as `public_url` under
+`[admin.browser_sign_in]`, which may also set the session lifetimes there:
 
 ```toml
 [admin]
@@ -1781,7 +1798,7 @@ curl -s http://127.0.0.1:9200/mcp -H "Authorization: Bearer $token" \
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP `temporarily_unavailable`), or a tool list is over `mcp.max_tools_per_list`. |
+| `companion_checks_total` | `point` (`gateway`, `server`, `mcp`), `outcome` (`allowed`, `refused`, `failed`) | Checks answered, `mcp` counting the MCP hook's requests and tool lists, and the MCP requests refused for their credential. `failed` means a stage failed or the audit record could not be written, and the request was refused (503, or for MCP `temporarily_unavailable`), or a tool list is over `mcp.max_tools_per_list`. |
 | `companion_check_duration_seconds` | `point` | Time from receiving a check to answering it. |
 | `companion_stage_errors_total` | `stage` (`request`, `identity`, `policy`, `budget`, `audit`) | Checks refused because a stage failed. `request` counts check requests the gateway's configuration made unreadable, and tool lists over `mcp.max_tools_per_list`. |
 | `companion_mcp_tool_changes_total` | `server`, `change` (`new`, `wording`, `behaviour`) | New and changed MCP tool definitions recorded for review. |
@@ -1805,7 +1822,7 @@ curl -s http://127.0.0.1:9200/mcp -H "Authorization: Bearer $token" \
 | `companion_mcp_server_last_missing_timestamp` | `server` | When a list last lacked the tools of each MCP server, in seconds since 1970 (zero if none has since this instance started). |
 | `companion_reconciliation_intervals_not_compared_total` | | Intervals left out of the comparison because an agentgateway instance restarted in them. |
 
-In the spending metrics, `user` is `issuer#subject` and is empty for an API key; `team` and
+In the spending metrics, `user` is `issuer#subject`, or `key:<name>` for an API key; `team` and
 `organization` are empty when the caller has none; `model` is the configured model name. Each
 instance counts the charges it made, from when it started, so sum them across instances
 (`sum by (team) (rate(companion_spend_dollars_total[1h]))`, for example). They have one series for
@@ -1846,7 +1863,7 @@ private network: the service has no authentication of its own on these ports.
 Logs go to standard error. They carry the request id the service handed out, the check point,
 the failing stage, and SQLSTATE codes with a fixed category. The warning about usage that could not
 be priced also names the model and the server label. The logs never hold a token, a claim, an API
-key's metadata, or Postgres's own message or error detail, which can quote stored values.
+key, or Postgres's own message or error detail, which can quote stored values.
 
 ## Tests
 
@@ -1917,9 +1934,6 @@ chat and KServe models of these settings behind agentgateway.
 
 ## Not built yet
 
-- **Keys created through the admin API on requests**: they are stored, managed and sign in to
-  the admin interface (see [API keys](#api-keys)), and are not yet accepted on model or tool
-  requests.
 - **Linking refusals and timeouts to requests**: a model request refused at the gateway check gets
   an id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.
