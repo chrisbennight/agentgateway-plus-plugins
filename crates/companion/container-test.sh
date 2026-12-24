@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Starts the companion service image with Postgres, waits until the container reports healthy,
-# restarts it on the same database (its migrations must be safe to run again), waits until it is
-# healthy again, and removes everything it started.
+# restarts it on the same database (its migrations must be safe to run again), and waits until it
+# is healthy again. Then starts it without a settings file, with environment variables only, and
+# creates a model group with a new admin key. Removes everything it started.
 #
 #   crates/companion/container-test.sh IMAGE
 set -euo pipefail
@@ -13,24 +14,24 @@ name="companion-container-test-$$"
 settings="$(mktemp -d)"
 
 cleanup() {
-  docker rm --force --volumes "$name" "$name-postgres" > /dev/null 2>&1 || true
+  docker rm --force --volumes "$name" "$name-variables" "$name-postgres" > /dev/null 2>&1 || true
   docker network rm "$name" > /dev/null 2>&1 || true
   rm -rf "$settings"
 }
 trap cleanup EXIT
 
-# Waits until the container's health check passes, or fails after 90 seconds.
+# Waits until the health check of the container $1 passes, or fails after 90 seconds.
 wait_until_healthy() {
   local status
   for _ in $(seq 90); do
-    status="$(docker inspect --format '{{.State.Health.Status}}' "$name")"
+    status="$(docker inspect --format '{{.State.Health.Status}}' "$1")"
     if [ "$status" = healthy ]; then
       return 0
     fi
     sleep 1
   done
   echo "the companion container did not become healthy (last status: $status)" >&2
-  docker logs "$name" >&2 || true
+  docker logs "$1" >&2 || true
   return 1
 }
 
@@ -64,7 +65,7 @@ chmod 0644 "$settings/companion.toml"
 docker create --name "$name" --network "$name" "$image" > /dev/null
 docker cp "$settings/." "$name:/etc/companion"
 docker start "$name" > /dev/null
-wait_until_healthy
+wait_until_healthy "$name"
 echo "the companion container is healthy"
 
 # Every migration in the source tree, as the service logs them: "1, 2, 3". The image must hold
@@ -80,7 +81,7 @@ if ! grep -qF "applied=[$migrations] already_applied=[]" <<<"$logs"; then
 fi
 
 docker restart "$name" > /dev/null
-wait_until_healthy
+wait_until_healthy "$name"
 # The logs are read in full first: with pipefail, grep -q stopping early would fail docker logs.
 logs="$(docker logs "$name" 2>&1)"
 if ! grep -qF "applied=[] already_applied=[$migrations]" <<<"$logs"; then
@@ -89,3 +90,20 @@ if ! grep -qF "applied=[] already_applied=[$migrations]" <<<"$logs"; then
   exit 1
 fi
 echo "the companion container is healthy again after a restart, with nothing left to migrate"
+
+# Without a settings file: the database, the admin interface's address, and addresses that reach
+# outside the container.
+docker exec "$name-postgres" createdb --username companion variables_only
+docker run --detach --name "$name-variables" --network "$name" --publish 127.0.0.1::9200 \
+  --env COMPANION_DATABASE_URL=postgres://companion@postgres:5432/variables_only \
+  --env COMPANION_ADMIN_RESOURCE=http://localhost:9200 \
+  --env COMPANION_ADMIN_LISTEN=0.0.0.0:9200 \
+  --env COMPANION_LISTEN_HTTP=0.0.0.0:9100 "$image" > /dev/null
+wait_until_healthy "$name-variables"
+key="$(docker exec "$name-variables" /usr/local/bin/companion --create-admin-key)"
+admin="$(docker port "$name-variables" 9200/tcp | head -n 1)"
+# The key goes to curl on standard input, so it is in no process's arguments.
+printf 'Authorization: Bearer %s\n' "$key" | curl --silent --show-error --fail-with-body \
+  --header @- --header 'Content-Type: application/json' --data '{"name":"group-a"}' \
+  "http://$admin/api/v1/model-groups" > /dev/null
+echo "the companion container runs with environment variables only, and an admin key made a model group"

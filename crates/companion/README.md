@@ -19,19 +19,125 @@ The service agentgateway calls before each request and before each server attemp
 ## Running
 
 ```sh
+# With environment variables only.
+COMPANION_DATABASE_URL=postgres://companion@localhost:5432/companion \
+COMPANION_ADMIN_RESOURCE=http://localhost:9200 \
+  cargo run --release -p companion
+
+# With a settings file, which variables can add to and override.
 cargo run --release -p companion -- --config companion.toml
 ```
 
-| Flag | Environment variable | Meaning |
-|---|---|---|
-| `--config` | `COMPANION_CONFIG` | The settings file, in TOML. Required. |
-| `--check` | | Check the settings file and exit. |
-| `--ready` | | Ask the running service (at the HTTP address in the settings) whether it is ready, and exit with success only if it is. The container image uses this as its health check. |
-| `--create-admin-key [NAME]` | | Create an [API key](#signing-in-with-an-api-key) with the admin role, print its secret once, and exit. |
-| | `COMPANION_DATABASE_PASSWORD` | The database password, if Postgres needs one. Passwords are never read from the settings file; a database URL there that contains one is refused. |
-| | `COMPANION_SIGN_IN_CLIENT_SECRET` | The client secret for [browser sign-in](#browser-sign-in). Required when the settings name its identity provider. |
+| Flag | Meaning |
+|---|---|
+| `--config` | The settings file, in TOML. Also `COMPANION_CONFIG`. Without either, the service reads `/etc/companion/companion.toml` if there is a file there, and otherwise needs none. |
+| `--check` | Check the settings and exit. |
+| `--ready` | Ask the running service (at `listen.http`) whether it is ready, and exit with success only if it is. The container image uses this as its health check. |
+| `--create-admin-key [NAME]` | Create an [API key](#signing-in-with-an-api-key) with the admin role, print its secret once, and exit. |
+
+### A deployment without an identity provider
+
+It needs no settings file, only these variables:
+
+| Variable | What to give |
+|---|---|
+| `COMPANION_DATABASE_URL` | The Postgres database, without a password. |
+| `COMPANION_DATABASE_PASSWORD` | The database password, if Postgres needs one. |
+| `COMPANION_ADMIN_RESOURCE` | The address people open the admin interface at. Keys sign in to the dashboard at an https address, or at plain http on `localhost`, `127.0.0.1` or `[::1]` (see [Signing in with an API key](#signing-in-with-an-api-key)). Without it there is no admin interface. |
+
+The service listens on this machine only, so in a container also set
+`COMPANION_LISTEN_CHECKS=0.0.0.0:9000`, `COMPANION_LISTEN_COST_REPORTS=0.0.0.0:4317`,
+`COMPANION_LISTEN_HTTP=0.0.0.0:9100` and `COMPANION_ADMIN_LISTEN=0.0.0.0:9200`. Access rules are
+decided by the [Cedar policy service](#the-policy-check), looked for at
+`http://127.0.0.1:8180`; set `COMPANION_POLICY_URL` where it runs elsewhere. Until it answers,
+model requests are refused.
+
+It starts with no model groups. After `--create-admin-key`, the admin adds groups and models in
+the [dashboard](#dashboard) or the API, and approves them.
 
 ## Settings
+
+Settings come from environment variables and an optional settings file. **A variable wins over
+the file.** At startup the service logs each setting that both give, by the variable's name, and
+`--check` prints the same. A setting's variable that is empty counts as not set. A variable
+starting with `COMPANION_` that is not a setting is logged, printed by `--check` and ignored, so
+look there for a misspelt name. `COMPANION_POLICY_KIND=allow-signed-in` replaces the file's whole
+`[policy]` section, whose other settings belong to the Cedar policy.
+
+A setting's variable is its name in capitals, with `_` for each `.` and `COMPANION_` in front.
+Lists are comma-separated. Lists whose entries have several parts, and tables with names of your
+choosing, are in the file only; a deployment without an identity provider needs none of them.
+Secrets come from variables only, never from the file.
+
+A missing or wrong setting stops startup with a message naming the setting and its variable, and
+never its value. A mistake the file holds by itself, such as a wrong type or an unknown setting,
+is reported with the file's line and column instead.
+
+"First start" means the value is written to the database at a deployment's first start; after
+that the database holds it, admins change it there, and the setting is ignored. Every other
+setting is read at every start.
+
+| Setting | Variable | Default | First start only |
+|---|---|---|---|
+| `database.url` | `COMPANION_DATABASE_URL` | Required | No |
+| Database password | `COMPANION_DATABASE_PASSWORD` | None | No |
+| `database.pool_size` | `COMPANION_DATABASE_POOL_SIZE` | 48 | No |
+| `database.audit_writers` | `COMPANION_DATABASE_AUDIT_WRITERS` | 4 | No |
+| `database.startup_wait_seconds` | `COMPANION_DATABASE_STARTUP_WAIT_SECONDS` | 60 | No |
+| `database.charge_pool_size` | `COMPANION_DATABASE_CHARGE_POOL_SIZE` | 4 | No |
+| `listen.checks` | `COMPANION_LISTEN_CHECKS` | `127.0.0.1:9000` | No |
+| `listen.cost_reports` | `COMPANION_LISTEN_COST_REPORTS` | `127.0.0.1:4317` | No |
+| `listen.http` | `COMPANION_LISTEN_HTTP` | `127.0.0.1:9100` | No |
+| `policy.kind` | `COMPANION_POLICY_KIND` | `cedar` | No |
+| `policy.url` | `COMPANION_POLICY_URL` | `http://127.0.0.1:8180` | No |
+| `policy.timeout_ms` | `COMPANION_POLICY_TIMEOUT_MS` | 150 | No |
+| `policy.tool_call_timeout_ms` | `COMPANION_POLICY_TOOL_CALL_TIMEOUT_MS` | 1500 | No |
+| `policy.tool_list_timeout_ms` | `COMPANION_POLICY_TOOL_LIST_TIMEOUT_MS` | 5000 | No |
+| `sign_in.model_resource` | `COMPANION_SIGN_IN_MODEL_RESOURCE` | None; required with admin issuers or MCP | No |
+| `sign_in.mcp_resource` | `COMPANION_SIGN_IN_MCP_RESOURCE` | None | No |
+| `sign_in.claims.user` | `COMPANION_SIGN_IN_CLAIMS_USER` | `sub` | No |
+| `sign_in.claims.team` | `COMPANION_SIGN_IN_CLAIMS_TEAM` | `team` | No |
+| `sign_in.claims.organization` | `COMPANION_SIGN_IN_CLAIMS_ORGANIZATION` | `organization` | No |
+| `sign_in.claims.roles` | `COMPANION_SIGN_IN_CLAIMS_ROLES` | `roles` | No |
+| `sign_in.issuers` | File only | None | No |
+| `sign_in.admin_claims` | File only | None | Yes, the first start with an admin interface |
+| `admin.resource` | `COMPANION_ADMIN_RESOURCE` | None; without it there is no admin interface | No |
+| `admin.listen` | `COMPANION_ADMIN_LISTEN` | `127.0.0.1:9200` | No |
+| `admin.mcp_agents_only` | `COMPANION_ADMIN_MCP_AGENTS_ONLY` | `false` | No |
+| `admin.issuers` | File only | None | No |
+| `admin.browser_sign_in.public_url` | `COMPANION_ADMIN_BROWSER_SIGN_IN_PUBLIC_URL` | The origin of `admin.resource`; required with any other `browser_sign_in` setting | No |
+| `admin.browser_sign_in.issuer` | `COMPANION_ADMIN_BROWSER_SIGN_IN_ISSUER` | None: keys only | No |
+| `admin.browser_sign_in.client_id` | `COMPANION_ADMIN_BROWSER_SIGN_IN_CLIENT_ID` | None | No |
+| `admin.browser_sign_in.display_name` | `COMPANION_ADMIN_BROWSER_SIGN_IN_DISPLAY_NAME` | None | No |
+| `admin.browser_sign_in.additional_scopes` | `COMPANION_ADMIN_BROWSER_SIGN_IN_ADDITIONAL_SCOPES` | None | No |
+| Sign-in client secret | `COMPANION_SIGN_IN_CLIENT_SECRET` | Required with a sign-in issuer | No |
+| `admin.browser_sign_in.idle_minutes` | `COMPANION_ADMIN_BROWSER_SIGN_IN_IDLE_MINUTES` | 30 | No |
+| `admin.browser_sign_in.max_hours` | `COMPANION_ADMIN_BROWSER_SIGN_IN_MAX_HOURS` | 12 | No |
+| `model_groups` | File only | None | Yes |
+| `budgets.time_zone` | `COMPANION_BUDGETS_TIME_ZONE` | `UTC` | No |
+| `budgets.defaults` | File only | None | Yes |
+| `budgets.initial` | File only | None | Yes |
+| `mcp.max_tools_per_list` | `COMPANION_MCP_MAX_TOOLS_PER_LIST` | 10000 | No |
+| `mcp.max_message_bytes` | `COMPANION_MCP_MAX_MESSAGE_BYTES` | 17825792 | No |
+| `mcp.tool_reviews.mode` | `COMPANION_MCP_TOOL_REVIEWS_MODE` | `record` | No; a mode an admin chooses wins |
+| `mcp.tool_reviews.servers` | File only | None | No; a mode an admin chooses wins |
+| `live_voice.model` | `COMPANION_LIVE_VOICE_MODEL` | None: no live voice | No |
+| `live_voice.endpoint` | `COMPANION_LIVE_VOICE_ENDPOINT` | None | No |
+| `live_voice.max_seconds` | `COMPANION_LIVE_VOICE_MAX_SECONDS` | 3600 | No |
+| `reconciliation.gateways` | `COMPANION_RECONCILIATION_GATEWAYS` | None: no reconciliation | No |
+| `reconciliation.interval_seconds` | `COMPANION_RECONCILIATION_INTERVAL_SECONDS` | 15 | No |
+| `reconciliation.settle_seconds` | `COMPANION_RECONCILIATION_SETTLE_SECONDS` | 60 | No |
+| `reconciliation.horizon_seconds` | `COMPANION_RECONCILIATION_HORIZON_SECONDS` | 86400 | No |
+| `reconciliation.tolerance_reports` | `COMPANION_RECONCILIATION_TOLERANCE_REPORTS` | 0 | No |
+| `reconciliation.tolerance_tokens` | `COMPANION_RECONCILIATION_TOLERANCE_TOKENS` | 0 | No |
+| `price_sources.<name>` | File only | None | No |
+| `retention.detail_days` | `COMPANION_RETENTION_DETAIL_DAYS` | 7 | No |
+| `retention.daily_months` | `COMPANION_RETENTION_DAILY_MONTHS` | 14 | No |
+| `retention.weekly_months` | `COMPANION_RETENTION_WEEKLY_MONTHS` | 27 | No |
+| `retention.monthly_months` | `COMPANION_RETENTION_MONTHLY_MONTHS` | 38 | No |
+| `log.level` | `COMPANION_LOG_LEVEL` | `info` | No |
+
+### The settings file
 
 ```toml
 [listen]                      # all optional; the defaults listen on 127.0.0.1 only
@@ -46,7 +152,7 @@ audit_writers = 4             # optional; must be smaller than pool_size
 startup_wait_seconds = 60     # optional: how long to wait for Postgres at startup
 charge_pool_size = 4          # optional: connections of their own for charging cost reports
 
-# Each server group and the models it serves, imported once at the first start, with every
+# Optional. Each server group and the models it serves, imported once at the first start, with every
 # model pending approval (see "Model groups" below). A model belongs to at most one group. Group names become the value of the x-agw-plus-model-group header,
 # so they are printable ASCII without spaces. Neither group nor model names may hold control
 # characters, quotes, or backslashes.
@@ -54,11 +160,11 @@ charge_pool_size = 4          # optional: connections of their own for charging 
 group-a = ["model-a", "model-b"]
 group-k = ["fraud-detector"]
 
-# Required, with no default. "cedar" asks the Cedar policy service on every check (see
+# Optional. "cedar", the default, asks the Cedar policy service on every check (see
 # "The policy check" below).
 [policy]
 kind = "cedar"
-url = "http://cedar-pdp:8180"   # http://host:port only; plain HTTP on a private network
+url = "http://cedar-pdp:8180"   # optional: http://host:port only; plain HTTP on a private network
 timeout_ms = 150              # optional; 1 to 250, well inside the time agentgateway allows a check
 tool_call_timeout_ms = 1500   # optional: for the question about one MCP tool call
 tool_list_timeout_ms = 5000   # optional: for all questions about one MCP tool list together
@@ -312,16 +418,18 @@ made by the settings. An admin then approves each model before it is served (`GE
 same time, import nothing; edit the registry through the admin API instead. The settings file
 names no server labels, so provider routes are added through the API. The registry holds at most
 1,000 pending and approved models; disabled models do not count, so disabling one makes room.
-The `[model_groups]` section must still list at least one group, but changing it after the first
-start has no effect.
+The `[model_groups]` section is optional, and changing it after the first start has no effect.
+Without it, a deployment starts with no groups and no models: every model request is refused as
+not registered, and the model list is empty, until an admin adds a group, registers a model in it
+and approves the model.
 
 **Upgrading from a release before 1.0.0.** Such a deployment has no model registry yet. Its first
 start with 1.0.0 or later imports the models of its settings file as pending, and serves none of
 them until an admin approves each. Requests are charged from the companion's price catalog (see
 [Prices](#prices)), not from agentgateway's `modelCatalog`. Right after the upgrade, save a price
 for each provider route you want charged: usage without one is served and recorded as unpriced,
-never charged later. Remove the `[prices]` and `[realtime]` sections from the settings: they are
-ignored, with a warning in the log.
+never charged later. Remove the `[prices]` and `[realtime]` sections from the settings: a file
+that still has one stops startup.
 
 ### Users, teams, and organizations
 
@@ -1183,7 +1291,9 @@ Compose stack does (`companion-1` and `companion-2`), and follow three rules:
 3. **A release whose migration changes or removes something says "stop all instances" in its
    release notes**, and is upgraded that way.
 
-During a roll both versions read the same settings file, so it must be one both accept. The one
+During a roll both versions read the same settings file, so it must be one both accept. A file
+with a `[prices]` or `[realtime]` section is not accepted by this release: remove them, and use
+`[live_voice]` for live voice, before the roll. The one
 exception is `mode = "require"` for [tool reviews](#review-mcp-tool-definitions): to keep strict
 review, add it before the roll that brings review modes, or pending tools become usable.
 
@@ -1205,7 +1315,7 @@ The admin interface is on a port of its own; see [The admin interface](#the-admi
 
 ## The admin interface
 
-With an `[admin]` section in the settings, the service serves an HTTP JSON API for budgets,
+With `admin.resource` set (an `[admin]` section or `COMPANION_ADMIN_RESOURCE`), the service serves an HTTP JSON API for budgets,
 users, teams, organizations, the model registry, and the price catalog on `admin.listen` (127.0.0.1:9200 by default), described in
 OpenAPI at `/api/v1/openapi.json` ([`src/admin/openapi.json`](src/admin/openapi.json)), the
 [dashboard](#dashboard) at `/`, and the same operations as tools of an
@@ -1455,7 +1565,7 @@ A deployment needs no identity provider to be administered. A key that was given
 identity provider's sign-in.
 
 **The first key.** Run the service's own binary with `--create-admin-key`, with the settings the
-service uses; in the Compose stack:
+service uses (the same variables, settings file, or both); in the Compose stack:
 
 ```sh
 docker compose exec companion-1 /usr/local/bin/companion --create-admin-key
@@ -1506,18 +1616,17 @@ A key's `roles` are for access policies. They grant no admin access, not through
 either. A blocked team stops its members' requests to models and tools, not their administration,
 for a key in the team as for a person in it: block the key itself to stop it.
 
-**Without an identity provider**, leave out `[[admin.issuers]]` and `[[sign_in.admin_claims]]`
-(a mapping for an issuer the admin interface does not accept is refused). `[admin]` needs
-its `resource`, the address of the admin interface. Browsers keep the session cookie only from
-https, or from plain http at `localhost`, `127.0.0.1` or `[::1]`, and the sign-in page asks for a
-key only over such a connection: it looks for the `Sec-Fetch-Site` header, which browsers send
-over nothing else, so a proxy in front of the service must pass it on. Where people open the
-interface at another address than `resource`, set it as `public_url` under
+**Without an identity provider**, give no `[[admin.issuers]]` and no `[[sign_in.admin_claims]]`
+(a mapping for an issuer the admin interface does not accept is refused). The admin interface needs
+only `admin.resource` (`COMPANION_ADMIN_RESOURCE`), its address. Browsers keep the session cookie
+only from https, or from plain http at `localhost`, `127.0.0.1` or `[::1]`, and the sign-in page
+asks for a key only over such a connection: it looks for the `Sec-Fetch-Site` header, which
+browsers send over nothing else, so a proxy in front of the service must pass it on. Where people
+open the interface at another address than `resource`, set it as `public_url` under
 `[admin.browser_sign_in]`, which may also set the session lifetimes there:
 
-```toml
-[admin]
-resource = "http://127.0.0.1:9200"
+```sh
+COMPANION_ADMIN_RESOURCE=http://127.0.0.1:9200
 ```
 
 ### Dashboard
@@ -1835,11 +1944,12 @@ that answer, the change may appear for review without being counted.
 
 ```sh
 docker build -f crates/companion/Dockerfile -t companion .
-crates/companion/container-test.sh companion   # starts it with Postgres and checks its health
+crates/companion/container-test.sh companion   # starts it with Postgres, with a file and without
 ```
 
-The image is distroless and runs as an unprivileged user. Mount the settings file at
-`/etc/companion/companion.toml` (or set `COMPANION_CONFIG`), with the listen addresses set to
+The image is distroless and runs as an unprivileged user. Give it
+[environment variables](#settings), or mount a settings file at
+`/etc/companion/companion.toml` (or set `COMPANION_CONFIG`). Set the listen addresses to
 `0.0.0.0` so the service is reachable from outside the container, and keep the container on a
 private network: the service has no authentication of its own on these ports.
 

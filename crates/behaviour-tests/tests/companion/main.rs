@@ -8,6 +8,7 @@ mod audit;
 mod budgets;
 mod callers;
 mod charging;
+mod environment;
 mod first_slice;
 mod foundations;
 mod gateway;

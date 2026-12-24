@@ -109,13 +109,6 @@ pub async fn start_with_indexes(
     shutdown: impl Future<Output = ()> + Send + 'static,
     indexes: &'static [crate::migrations::IndexStep],
 ) -> Result<Started, Error> {
-    for (section, replaced_by) in config.ignored_sections() {
-        tracing::warn!(
-            section,
-            "the [{section}] settings section is ignored: {replaced_by}; remove it once every \
-             instance runs this version"
-        );
-    }
     let metrics = Arc::new(Metrics::default());
     let health = Arc::new(crate::health::Health::new()?);
     let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
@@ -137,10 +130,22 @@ pub async fn start_with_indexes(
     )?;
     let readiness = Arc::new(Readiness::new(pool.clone()));
     let models = Arc::new(std::sync::OnceLock::new());
-    let http_listener = TcpListener::bind(config.listen.http).await?;
+    let http_listener = TcpListener::bind(config.listen.http)
+        .await
+        .map_err(|error| cannot_listen("listen.http", config.listen.http, error))?;
     let admin_listener = match &config.admin {
-        Some(admin) => Some(TcpListener::bind(admin.listen).await?),
-        None => None,
+        Some(admin) => Some(
+            TcpListener::bind(admin.listen)
+                .await
+                .map_err(|error| cannot_listen("admin.listen", admin.listen, error))?,
+        ),
+        None => {
+            tracing::info!(
+                "no admin interface: set admin.resource (COMPANION_ADMIN_RESOURCE) to the \
+                 address people open it at to have one"
+            );
+            None
+        }
     };
     let admin = admin_listener
         .as_ref()
@@ -149,8 +154,10 @@ pub async fn start_with_indexes(
     // The check and cost report ports are taken now but accept connections only once the
     // service is ready: until then a connection is refused at once, so agentgateway's check
     // relay and the collector send to another instance instead of waiting on this one.
-    let checks_socket = reserve(config.listen.checks)?;
-    let cost_reports_socket = reserve(config.listen.cost_reports)?;
+    let checks_socket = reserve(config.listen.checks)
+        .map_err(|error| cannot_listen("listen.checks", config.listen.checks, error))?;
+    let cost_reports_socket = reserve(config.listen.cost_reports)
+        .map_err(|error| cannot_listen("listen.cost_reports", config.listen.cost_reports, error))?;
     let http = http_listener.local_addr()?;
     let checks = checks_socket.local_addr()?;
     let cost_reports = cost_reports_socket.local_addr()?;
@@ -313,7 +320,8 @@ pub async fn start_with_indexes(
         // The settings' role mappings are written at the first start with an admin interface;
         // after that the database holds them.
         if config.admin.is_some() {
-            if crate::admin::roles::seed(&pool, &config.sign_in.admin_claims).await? {
+            let first = crate::admin::roles::seed(&pool, &config.sign_in.admin_claims).await?;
+            if first && !config.sign_in.admin_claims.is_empty() {
                 tracing::info!(
                     mappings = config.sign_in.admin_claims.len(),
                     "the settings' role mappings (sign_in.admin_claims) are written; from now on \
@@ -328,7 +336,7 @@ pub async fn start_with_indexes(
         }
 
         // A new deployment imports the settings file's model groups once, as models pending
-        // approval.
+        // approval. Without any, it starts with none and an admin creates them.
         let seeded = {
             let mut client = pool.get().await?;
             let cancel = client.cancel_token();
@@ -347,7 +355,7 @@ pub async fn start_with_indexes(
                 }
             }
         };
-        if seeded {
+        if seeded && !config.model_groups.is_empty() {
             tracing::info!(
                 "the settings' model groups are imported, with their models pending approval; \
                  from now on the database holds them"
@@ -578,6 +586,12 @@ pub async fn start_with_indexes(
         cost_reports,
         finished,
     })
+}
+
+/// Why the address of the setting `path` could not be taken.
+fn cannot_listen(path: &str, address: SocketAddr, error: std::io::Error) -> Error {
+    crate::environment::name_variables(&format!("cannot listen on {path}, {address}: {error}"))
+        .into()
 }
 
 /// How long a stop waits for the calls in progress to finish. Checks take at most the gateway's

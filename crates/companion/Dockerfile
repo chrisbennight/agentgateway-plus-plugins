@@ -40,10 +40,10 @@ FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872
 ARG TARGETARCH
 COPY --chmod=755 --from=executables /${TARGETARCH}/companion /usr/local/bin/companion
 USER nonroot:nonroot
-# Mount the settings file here, or point COMPANION_CONFIG elsewhere. The file must set the listen
-# addresses to 0.0.0.0 to be reachable from outside the container; keep the container itself on a
-# private network. The database password, if any, goes in COMPANION_DATABASE_PASSWORD.
-ENV COMPANION_CONFIG=/etc/companion/companion.toml
+# Give settings as environment variables, in a file mounted at /etc/companion/companion.toml (read
+# when it is there), or both; COMPANION_CONFIG names a file elsewhere. Set the listen addresses to
+# 0.0.0.0 to be reachable from outside the container, and keep the container itself on a private
+# network. The database password, if any, goes in COMPANION_DATABASE_PASSWORD.
 # ext_authz checks (gRPC), cost reports (OTLP over gRPC), HTTP (health, readiness, metrics), and
 # the admin interface, when the settings turn it on.
 EXPOSE 9000 4317 9100 9200
