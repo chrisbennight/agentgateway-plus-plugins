@@ -144,7 +144,9 @@
       }
       const [first,states] = await Promise.all([api(reportPath(page)), by==='user' ? keysListed(me) : null]);
       const named = (dimension,value) => dimension==='team' ? esc(teamLabel(value)) : esc(value??'Unknown');
-      const rowName = r => by==='user' && r.user!=null ? withState(person('user',r.user),r.user,states) : named(by,r[by]);
+      // A finance viewer reads spending but has no page for a person or key to go to.
+      const individualName = id => full(me)||lead(me) ? person('user',id) : esc(id);
+      const rowName = r => by==='user' && r.user!=null ? withState(individualName(r.user),r.user,states) : named(by,r[by]);
       params.from = first.from;
       params.to = first.to;
       const next = new URLSearchParams({...params,month,after:first.next_after});
@@ -305,7 +307,7 @@
   const expiry = key => key.expires_at ? date(key.expires_at) : 'Never';
 
   function keyFacts(key) {
-    const earlier = key.replaced_secrets.map(s=>`ends in ${esc(s.hint)}, works until ${date(s.ends_at)}`);
+    const earlier = key.replaced_secrets.map(s=>`ends in ${esc(s.hint)}, stops at ${date(s.ends_at)}`);
     return section('Key',facts([
       ['Team',teamCell(key.team)],
       ['Organization',key.organization ? person('organization',key.organization) : 'None'],
@@ -314,7 +316,7 @@
       ['Roles for access policies',esc(key.roles.join(', ') || 'None')],
       ['Expires',expiry(key)],
       ['Secret',key.hint ? 'ends in '+esc(key.hint) : 'None'],
-      ...(earlier.length ? [['Replaced secrets still working',earlier.join('<br>')]] : []),
+      ...(earlier.length ? [['Replaced secrets',earlier.join('<br>')]] : []),
       ['Created',date(key.created_at)],
       ...(key.revoked_at ? [['Revoked',date(key.revoked_at)]] : [])
     ]));

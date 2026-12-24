@@ -15,7 +15,7 @@
   const options = (choices, current) => Object.entries(choices).map(([value, label]) =>
     `<option value="${esc(value)}" ${value === current ? 'selected' : ''}>${esc(label)}</option>`).join('');
   const teamField = (teams, current) => `<label class="field">Team<select name="team" class="input">
-    ${options({'':'Personal (no team)', ...Object.fromEntries(teams.map(id => [id, teamLabel(id)]))}, current || '')}</select></label>`;
+    ${options({'':teamLabel(null), ...Object.fromEntries(teams.map(id => [id, teamLabel(id)]))}, current || '')}</select></label>`;
   const teamIds = async () => (await all('/teams?limit=500')).map(team => team.id);
   const box = (field, value, label, checked) => `<label class="checkbox">
     <input type="checkbox" name="${field}" value="${esc(value)}" ${checked ? 'checked' : ''}> ${esc(label)}</label>`;
@@ -33,7 +33,7 @@
         ${box('tool_access', 'on', 'MCP tools', key.tool_access)}</fieldset>
       <label class="field">Expires (UTC, optional)<input class="input" type="datetime-local" name="expires_at" value="${esc(key.expires_at?.slice(0, 16) || '')}"></label>
       <label class="field">Roles for access policies (optional, one per line)<textarea class="input" name="roles" aria-describedby="roles-hint">${esc((key.roles || []).join('\n'))}</textarea></label>
-      <p class="hint" id="roles-hint">Names your access policies can match. They give no dashboard or admin access.</p>
+      <p class="hint" id="roles-hint">Names your access policies can match, exactly as written. They give no dashboard or admin access.</p>
       <fieldset class="choices"><legend>Admin access</legend>
         <label class="field">Kind of access<select class="input" name="admin_kind">${options({'':'None', role:'Dashboard role', sets:'Limited admin permissions'}, kind)}</select></label>
         <div class="choices-part" data-kind="role">
@@ -62,6 +62,10 @@
     update();
   }
 
+  // One role on each line that holds anything, with its spaces: access policies match a role
+  // exactly as it is written.
+  const lines = text => text.split(/\r?\n/).filter(line => line.trim());
+
   // The settings a form holds, as the API takes them.
   function read(data) {
     const kind = data.get('admin_kind');
@@ -70,7 +74,7 @@
     return {
       model_access: data.has('model_access'),
       tool_access: data.has('tool_access'),
-      roles: data.get('roles').split('\n').map(role => role.trim()).filter(Boolean),
+      roles: lines(data.get('roles')),
       dashboard_role: kind === 'role' ? data.get('dashboard_role') : null,
       permission_sets: sets,
     };
@@ -146,8 +150,11 @@
       const body = {};
       for (const field of ['model_access', 'tool_access', 'dashboard_role'])
         if (next[field] !== key[field]) body[field] = next[field];
-      for (const field of ['roles', 'permission_sets'])
-        if (!same([...next[field]].sort(), [...key[field]].sort())) body[field] = next[field].length ? next[field] : null;
+      // Compared with what the field was filled with, so that roles nobody touched are not sent.
+      if (!same([...next.roles].sort(), lines(key.roles.join('\n')).sort()))
+        body.roles = next.roles.length ? next.roles : null;
+      if (!same([...next.permission_sets].sort(), [...key.permission_sets].sort()))
+        body.permission_sets = next.permission_sets.length ? next.permission_sets : null;
       const expires = data.get('expires_at');
       if (expires !== (key.expires_at?.slice(0, 16) || '')) body.expires_at = expires ? utc(expires) : null;
       if (!Object.keys(body).length) return 'Nothing changed.';

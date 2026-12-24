@@ -466,8 +466,9 @@ spending, the audit log and the change history name them the same way.
   history, in logs, in errors or in what is kept to answer a repeated request.
 - **KEY-8** The dashboard manages keys and teams. An admin creates them, and on a key's page
   moves it, limits it, changes its access, replaces its secret, blocks and revokes it. A new
-  secret is shown once and is gone when the page is left. Wherever keys are listed, the dashboard
-  says whether each is active, blocked, expired or revoked. A person's team and role come from
+  secret is shown once and is gone when the page is left. A key's page and the lists of keys, team
+  members, budgets and spending by individual say whether a key is active, blocked, expired or
+  revoked, to those who may read it. A person's team and role come from
   the identity provider and cannot be changed in the dashboard.
 
 A key that may use models works for model requests, and one that may use tools for MCP requests.

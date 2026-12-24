@@ -499,7 +499,7 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
 
     // Every list of keys says what state each is in.
     for body in [
-        json!({"name": "held-job"}),
+        json!({"name": "held-job", "roles": ["researcher "]}),
         json!({"name": "old-job", "team": "research"}),
     ] {
         api(
@@ -565,6 +565,34 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     page.capture("keys-access-dark").await;
     activate(&page, "#dialog .actions button[type=button]").await;
     theme(&page, "light").await;
+
+    // A change of something else leaves a key's roles as they are, spaces included, and so does
+    // adding one.
+    activate(&page, "[data-key=access]").await;
+    page.dialog("Change access of key:held-job").await;
+    enter(&page, "#dialog input[name=tool_access]", SPACE).await;
+    send_dialog(&page, "Changed key:held-job.").await;
+    let key = api(&admin, &erin, "GET", "/keys/held-job", None, StatusCode::OK).await;
+    assert_eq!(key["tool_access"], true);
+    assert_eq!(key["roles"], json!(["researcher "]));
+    activate(&page, "[data-key=access]").await;
+    page.dialog("Change access of key:held-job").await;
+    let field = page.find("//dialog//textarea[@name='roles']").await;
+    page.post(
+        &format!("/element/{field}/value"),
+        json!({"text": format!("{ENTER}auditor")}),
+    )
+    .await;
+    send_dialog(&page, "Changed key:held-job.").await;
+    let key = api(&admin, &erin, "GET", "/keys/held-job", None, StatusCode::OK).await;
+    let mut roles: Vec<&str> = key["roles"]
+        .as_array()
+        .expect("roles")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    roles.sort_unstable();
+    assert_eq!(roles, ["auditor", "researcher "]);
     page.screen("keys-key-expired", "people/key/old-job", "key:old-job")
         .await;
     states(&page, "Expired").await;
@@ -703,6 +731,27 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     addresses.extend(requested(&page).await);
     page.close().await;
 
+    // A finance viewer reads spending by individual, with nothing that leads where it may not go.
+    let finance = api(
+        &admin,
+        &erin,
+        "POST",
+        "/keys",
+        Some(json!({"name": "books", "dashboard_role": "finance_viewer"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let finance = finance["secret"].as_str().expect("a secret").to_owned();
+    let page = browser(&driver).await;
+    page.go(&format!("{PUBLIC}/auth/sign-in")).await;
+    sign_in_with_key(&page, &finance).await;
+    page.screen("keys-finance-spending", "spending?by=user", "Spending")
+        .await;
+    page.contains("key:bot").await;
+    absent(&page, "main a[href^='#/people']").await;
+    addresses.extend(requested(&page).await);
+    page.close().await;
+
     // A viewer reads everything and changes nothing.
     let page = browser(&driver).await;
     page.go(&format!("{PUBLIC}/dashboard")).await;
@@ -723,7 +772,7 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     page.close().await;
 
     let logs = stack.companion_logs();
-    for secret in [&first, &second, &third, &bot, &lead] {
+    for secret in [&first, &second, &third, &bot, &lead, &finance] {
         assert!(!logs.contains(secret.as_str()), "a secret in the log");
         assert!(
             !addresses
