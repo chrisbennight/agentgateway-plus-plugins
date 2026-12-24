@@ -1,7 +1,7 @@
 // Operations pages share the dashboard's authenticated API and navigation.
 (() => {
   'use strict';
-  const {register, api, $, esc, status, pageHeader, table, dialog, notify, refresh, count, teamLabel, permissionSets} = window.dashboard;
+  const {register, api, $, esc, status, pageHeader, table, dialog, notify, refresh, count, teamLabel, checkTeamName, permissionSets} = window.dashboard;
   const roles = ['admin','viewer'];
   const admin = me => me.roles.includes('admin');
   const text = value => esc(value ?? '—');
@@ -329,6 +329,7 @@
         const body = Object.fromEntries(form);
         if (body.teams) body.teams = body.teams.split('\n').filter(Boolean);
         else delete body.teams;
+        body.teams?.forEach(checkTeamName);
         if (!body.team_claim) delete body.team_claim;
         await api('/role-mappings',{method:'POST',body});
         return 'Role mapping added.';

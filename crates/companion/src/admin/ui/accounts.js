@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  const {register, api, all, $, pageHeader, hbars, esc, money, count, table, meterFluid, status, dialog, notify, teamLabel, keyState, keyWords} = window.dashboard;
+  const {register, api, all, $, pageHeader, hbars, esc, money, count, table, meterFluid, status, dialog, notify, teamLabel, checkTeamName, keyState, keyWords} = window.dashboard;
   const keys = window.keys;
   const read = ['admin','viewer','team_lead'];
   const spending = [...read, 'finance_viewer'];
@@ -212,6 +212,7 @@
       `<div id="custom" hidden>${field('length','Duration (for example 6h)')}${field('start','First start with time zone offset')}</div>` +
       field('limit','Limit in dollars','inputmode="decimal"'), 'Create', async data=>{
         const body = {...Object.fromEntries(data), ...(holder ? {owner:'user',id:holder} : {})};
+        if (!defaults && body.owner==='team') checkTeamName(body.id);
         await api(defaults?'/default-budgets':'/budgets',{method:'POST',body});
         return 'Created '+target+'.';
       });
@@ -444,18 +445,14 @@
   }
 
   function newTeam() {
-    const modal = dialog('New team',field('id','Team name') +
+    dialog('New team',field('id','Team name') +
       '<p class="hint">It gets the default budgets of a team. People join it through the identity provider; keys are moved into it here.</p>',
       'Create team', async data=>{
-        const form = $('form',modal);
         const id = data.get('id');
+        checkTeamName(id);
         await api('/teams',{method:'POST',body:{id}});
-        const message = 'Created the team '+teamLabel(id)+'.';
-        // Going to the team's page closes any dialog, perhaps one showing a secret, so not when
-        // this form has given way to another.
-        if (form.isConnected) location.hash = '/people/team/'+encode(id);
-        else notify(message);
-        return message;
+        location.hash = '/people/team/'+encode(id);
+        return 'Created the team '+teamLabel(id)+'.';
       });
   }
 
