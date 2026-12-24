@@ -31,8 +31,10 @@ use crate::check::service::{allowed, denied, identity_metadata};
 use crate::config::Config;
 use crate::metrics::{CheckOutcome, Metrics, Point, Stage};
 
-/// The JSON-RPC error code of every refusal; the text says what is wrong.
+/// The JSON-RPC error codes that agentgateway gives the hook's answers: one for a refusal, and one
+/// for a check that failed, after which a retry may work.
 const REFUSED_CODE: i32 = -32001;
+const FAILED_CODE: i32 = -32603;
 
 /// The header in which the gateway puts the method of the request, for the audit log.
 const METHOD_HEADER: &str = "x-agw-plus-mcp-method";
@@ -129,10 +131,10 @@ impl<A: AuditStage> RouteCheck<A> {
     /// The refusal as an MCP client expects it: a JSON-RPC error with the same codes as the
     /// hook's (see [`super::refusal`]), and where to sign in.
     fn for_client(&self, (mut refusal, request_id): Refused) -> Refusal {
-        let code = match refusal.status {
-            401 => "credential_not_valid",
-            403 => "no_tool_access",
-            _ => "temporarily_unavailable",
+        let (code, number) = match refusal.status {
+            401 => ("credential_not_valid", REFUSED_CODE),
+            403 => ("no_tool_access", REFUSED_CODE),
+            _ => ("temporarily_unavailable", FAILED_CODE),
         };
         let message = refusal.body["error"]["message"].as_str();
         let mut text = format!("{code}: {}", message.unwrap_or_default());
@@ -140,7 +142,7 @@ impl<A: AuditStage> RouteCheck<A> {
             text.push_str(&format!(" Request ID: {id}"));
         }
         refusal.body = json!({"jsonrpc": "2.0", "id": null, "error": {
-            "code": REFUSED_CODE, "message": text,
+            "code": number, "message": text,
             "data": {"code": code, "requestId": request_id},
         }});
         if let Some(challenge) = &self.challenge {

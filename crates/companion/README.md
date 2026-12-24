@@ -593,7 +593,7 @@ A program can rely on the codes. These are all of them, with their texts:
 | `awaiting_review` | This tool is not approved yet. An administrator has to approve it before you can use it. Do not retry until then. | The policy permits the call, and the server [requires approval](#review-mcp-tool-definitions). |
 | `rejected_in_review` | An administrator rejected this tool. Do not retry; use another tool or ask an administrator. | The policy permits the call. |
 | `caller_blocked` | An administrator has blocked your user or team. Do not retry; ask an administrator. | |
-| `credential_not_valid` | Says what is wrong with the credential, for example: This API key has expired. Ask an administrator for a new one. | The request has no credential or two, the API key is unknown, revoked or expired, or the gateway accepted the token and the companion does not, for example because of its type. |
+| `credential_not_valid` | Says what is wrong with the credential, for example: This API key has expired or was replaced. Ask an administrator for a new one. | The request has no credential or two, the API key is unknown, revoked or expired, or the gateway accepted the token and the companion does not, for example because of its type. |
 | `credential_not_valid` | Your access token or API key is not valid for MCP. Sign in again; if that does not help, ask an administrator. | The gateway did not say who is calling, because its configuration lacks the check that finds out. |
 | `no_tool_access` | This API key may not use tools. Ask an administrator to allow it. | The key has no `tool_access`. |
 | `temporarily_unavailable` | The gateway could not check this request. Wait a few seconds and try again; if it keeps failing, ask an administrator. | The policy service, the database or the audit log did not answer. |
@@ -1429,8 +1429,8 @@ curl -X POST http://127.0.0.1:9200/api/v1/keys \
   stop it for good: a revoked key cannot be changed or given a secret.
 - **Admin access.** Only a full admin, a caller with the `admin` role, can create a key with a
   `dashboard_role` or `permission_sets`, or change, block or revoke one in any way. An agent is
-  not a full admin, whatever permission sets it holds. A tool call's record keeps its arguments
-  with every key secret removed, so one sent by mistake is not stored.
+  not a full admin, whatever permission sets it holds. A tool call's record keeps the tool's name
+  and its arguments with every key secret removed, so one sent by mistake is not stored.
 - **Versions.** A change states the key's `version` as read, and is refused with 409 if the key
   has changed since.
 - **History.** Changes are recorded as `key.create`, `key.change`, `key.secret_replace` and

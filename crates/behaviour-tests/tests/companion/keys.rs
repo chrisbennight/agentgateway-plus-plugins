@@ -976,6 +976,24 @@ async fn a_secret_is_not_accepted_in_a_request_body() {
         .await;
         assert_absent(&refused.to_string(), &secret, "the refusal");
     }
+    // A JSON escape spells the same text, and is stored as that text.
+    let escaped = format!(r#"{{"id":"{}"}}"#, secret.replacen('_', r"\u005f", 1));
+    assert!(!escaped.contains(&secret));
+    let refused = reqwest::Client::new()
+        .post(format!(
+            "{}{}/teams",
+            pair.instances[0].admin(),
+            companion::admin::API
+        ))
+        .bearer_auth(&admin)
+        .header("Content-Type", "application/json")
+        .body(escaped)
+        .send()
+        .await
+        .expect("the admin API answers");
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let refused = refused.text().await.expect("body");
+    assert_absent(&refused, &secret, "the refusal");
     assert_eq!(
         count(&pair, "SELECT count(*) FROM admin_changes").await,
         changes
@@ -1405,6 +1423,16 @@ async fn only_a_full_admin_creates_or_changes_a_key_with_admin_access() {
     assert_eq!(sent.result()["isError"], true, "{}", sent.body);
     let searched = mcp.call_tool("list_keys", json!({"search": secret})).await;
     assert_eq!(searched.result()["isError"], false, "{}", searched.body);
+    let named = mcp.call_tool(&secret, json!({})).await;
+    assert_absent(&named.body.to_string(), &secret, "the answer");
+    assert_eq!(
+        count(
+            &pair,
+            "SELECT count(*) FROM agent_calls WHERE tool = 'agwp_[removed]'"
+        )
+        .await,
+        1
+    );
     assert_eq!(
         count(
             &pair,

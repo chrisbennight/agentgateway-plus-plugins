@@ -740,8 +740,8 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
             "expires_at = now() - interval '1 second'",
             "expires_at = NULL",
             StatusCode::UNAUTHORIZED,
-            "This API key has expired. Ask an administrator for a new one.",
-            "the API key has expired",
+            "This API key has expired or was replaced. Ask an administrator for a new one.",
+            "the API key has expired or its secret was replaced",
         ),
         (
             "revoked_at = now()",

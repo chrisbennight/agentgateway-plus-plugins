@@ -296,8 +296,26 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
     let nobody = "https://issuer.example#nobody";
     let unknown = explain(pool, &policy, &tool_reviews, nobody, "docs", "search").await;
     assert!(matches!(unknown, Err(StoreError::NotFound(_))));
+    // A key of an earlier release, which is known only from old records, no longer works.
+    slice
+        .database
+        .execute(
+            "INSERT INTO audit_log (recorded_at, point, caller_kind, user_id, team_id, allowed, status, reason)
+             VALUES (now(), 'mcp', 'api_key', 'key:support#old', 'support', true, 200, 'allowed')",
+        )
+        .await;
+    let old = explain(
+        pool,
+        &policy,
+        &tool_reviews,
+        "key:support#old",
+        "tickets",
+        "read",
+    )
+    .await;
+    assert!(matches!(old, Err(StoreError::NotFound(_))));
     // Asking records nothing.
-    assert_eq!(slice.audit().await.len(), 6);
+    assert_eq!(slice.audit().await.len(), 7);
 
     let history = decisions_of_caller(pool, &Caller::User(dave.clone()), None, i64::MAX, 10)
         .await

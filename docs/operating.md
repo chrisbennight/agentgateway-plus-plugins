@@ -114,13 +114,19 @@ groups:
       sum(increase(companion_checks_total{point="mcp",outcome="failed"}[10m])) > 0
       or
       sum(increase(agentgateway_requests_total{status="503",reason="ExtAuth",route=~"default/tool.*"}[10m])) > 0
+      or
+      sum(
+        agentgateway_requests_total{status="503",reason="ExtAuth",route=~"default/tool.*"}
+        unless
+        agentgateway_requests_total{status="503",reason="ExtAuth",route=~"default/tool.*"} offset 10m
+      ) > 0
     annotations:
       summary: "The companion could not check MCP requests, so it refused them"
 ```
 
 Keep the two times in `McpServerMissing` equal, or it can alert for a server that is already back. The alert ends ten minutes after the last list that lacked the server, also when nobody lists tools any more. It also names a server that has no tools at all, and one that [supports only older protocol versions](../examples/agentgateway/README.md#which-clients-and-servers-work) while only clients of 2026-07-28 list tools.
 
-The second half of `McpToolListsFail` is for the first failed list after agentgateway starts. The counter appears only then, already at 1, and `increase` does not see that. If lists failed at some time and Prometheus later missed ten minutes of samples, this half can fire for up to ten minutes after the gap although lists work.
+The last part of `McpToolListsFail` and of `McpChecksFail` is for the first failure after agentgateway starts. The counter appears only then, already at 1, and `increase` does not see that. If requests failed at some time and Prometheus later missed ten minutes of samples, this part can fire for up to ten minutes after the gap although everything works.
 
 `McpToolListsFail` has three causes:
 
