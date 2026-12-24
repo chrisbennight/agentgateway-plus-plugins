@@ -39,9 +39,9 @@
 //!
 //! # MCP tools
 //!
-//! A tool call is asked about with the same subject, except that a named API key is
-//! `key:<team>#<name>`, so a policy can permit one key as well as its team; the tool as the action (its name as the
-//! server knows it), the resource `{"type": "mcp_server", "id": <server>}`, and the call's
+//! A tool call is asked about with the same subject, except that an API key has its own id,
+//! `key:<name>`, so a policy can permit one key as well as its team; the tool as the action (its
+//! name as the server knows it), the resource `{"type": "mcp_server", "id": <server>}`, and the call's
 //! arguments as the context's `input` (see [`tool_call_request`]). A tool list asks, in batches,
 //! whether each tool could be permitted: the same questions without a context (see
 //! [`tool_listing_request`]). The Cedar policy service's README describes how it decides both.

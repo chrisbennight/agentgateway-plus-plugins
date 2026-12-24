@@ -3,10 +3,8 @@
 //!
 //! For every request the processor sends (`CheckRequest`):
 //!
-//! 1. **Who is calling.** agentgateway has verified the caller's token or API key. The processor
-//!    sends the token's claims and type header ([`CLAIMS_ENTRY`] and [`TOKEN_TYPE_ENTRY`]), or the
-//!    key's metadata ([`KEY_ENTRY`]), which counts only when the settings turn keys on for MCP. The sign-in rule applies as for a model request (see
-//!    [`SignInRule::identify_mcp`]), and a blocked user or team is refused.
+//! 1. **Who is calling.** The check of the route ([`route_check`]) has found the caller, and the
+//!    processor sends what it answered ([`IDENTITY_ENTRY`]). A blocked user, key or team is refused.
 //! 2. **No sessions.** The route answers requests carrying a session id before they get here.
 //!    The hook also refuses them.
 //! 3. **What it may do.** Cedar decides each `tools/call` with the caller, the server, the
@@ -35,6 +33,7 @@
 pub mod definitions;
 pub mod refusal;
 pub mod reviews;
+pub mod route_check;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -49,10 +48,10 @@ use serde_json::{Map, Value};
 use tonic::Status;
 
 use crate::Error;
-use crate::check::identity::{Caller, SignInRule};
-use crate::check::input::{Token, struct_to_json};
+use crate::check::identity::Caller;
+use crate::check::input::struct_to_json;
 use crate::check::pipeline::{
-    AuditRecord, AuditStage, Identified, PolicyDecision, ToolCounts, Verdict, WrongArgument,
+    AuditRecord, AuditStage, PolicyDecision, ToolCounts, Verdict, WrongArgument,
 };
 use crate::check::policy::{ConfiguredPolicy, Listing};
 use crate::metrics::{CheckOutcome, McpListOutcome, Metrics, Point, Stage};
@@ -60,18 +59,13 @@ use refusal::Cause;
 use reviews::{Reviewed, Withheld};
 use wire::{ExtMcp, McpRequest, McpRequestResult, McpResponse, McpResponseResult, Outcome, Pass};
 
-/// The processor's `metadata` entry carrying the verified token's claims (`jwt`).
-pub const CLAIMS_ENTRY: &str = "claims";
-/// The processor's `metadata` entry carrying the verified token's type header. Left out when the
-/// token has none.
-pub const TOKEN_TYPE_ENTRY: &str = "tokenType";
+/// The metadata entry of the route check's answer that holds the caller, and the processor's
+/// `metadata` entry that passes it on (`extauthz.identity`). A caller cannot write it.
+pub const IDENTITY_ENTRY: &str = "identity";
 /// The processor's `metadata` entry that is `true` when the gateway puts the server's name before
 /// every tool name (`prefixMode: always`). A list cannot show this itself: a later page names only
 /// the servers that have more tools, so it can name one server although the route has several.
 pub const PREFIXED_ENTRY: &str = "namesPrefixed";
-/// The processor's `metadata` entry carrying the verified API key's metadata (`apiKey`), on a
-/// route that accepts keys.
-pub const KEY_ENTRY: &str = "apiKey";
 /// The header carrying the MCP session id.
 pub const SESSION_HEADER: &str = "mcp-session-id";
 
@@ -187,7 +181,6 @@ impl ToolPolicy for ConfiguredPolicy {
 
 /// The hook (see the module documentation).
 pub struct McpHook<S, P, A> {
-    pub sign_in: SignInRule,
     pub standing: S,
     pub policy: P,
     pub audit: A,
@@ -210,6 +203,19 @@ struct Failure {
     cause: Cause,
 }
 
+/// The caller the route check found, from the processor's metadata.
+fn caller(metadata: Option<&Struct>) -> Option<Caller> {
+    let identity = metadata?.fields.get(IDENTITY_ENTRY)?;
+    let Some(Kind::StructValue(identity)) = &identity.kind else {
+        return None;
+    };
+    serde_json::from_value(Value::Object(struct_to_json(identity))).ok()
+}
+
+/// What an operator is told when the processor sends no caller.
+const NO_CALLER: &str =
+    "the gateway sent no caller: the route needs extAuthz, and the processor extauthz.identity";
+
 fn failed(stage: Stage) -> impl FnOnce(Error) -> Failure {
     move |error| Failure {
         stage,
@@ -219,26 +225,6 @@ fn failed(stage: Stage) -> impl FnOnce(Error) -> Failure {
 }
 
 impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
-    /// Identifies the caller from the processor's metadata.
-    fn identify(&self, metadata: Option<&Struct>) -> Identified {
-        let field = |name: &str| metadata.and_then(|metadata| metadata.fields.get(name));
-        let token = match field(CLAIMS_ENTRY).and_then(|value| value.kind.as_ref()) {
-            Some(Kind::StructValue(claims)) => Some(Token {
-                claims: struct_to_json(claims),
-                token_type: match field(TOKEN_TYPE_ENTRY).and_then(|value| value.kind.as_ref()) {
-                    Some(Kind::StringValue(typ)) => Some(typ.clone()),
-                    _ => None,
-                },
-            }),
-            _ => None,
-        };
-        let api_key = match field(KEY_ENTRY).and_then(|value| value.kind.as_ref()) {
-            Some(Kind::StructValue(key)) => Some(struct_to_json(key)),
-            _ => None,
-        };
-        self.sign_in.identify_mcp(token.as_ref(), api_key.as_ref())
-    }
-
     /// Decides one request, filling in `record`.
     async fn decide(
         &self,
@@ -256,12 +242,9 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
                 .unwrap_or_default();
             record.tool = tool_name(&params);
         }
-        let caller = match self.identify(request.metadata_context.as_ref()) {
-            Identified::Caller(caller) => caller,
-            Identified::Refused(refusal) | Identified::Blocked { refusal, .. } => {
-                record.reason = refusal.reason;
-                return Ok(Decided::Refuse(Cause::CredentialNotValid));
-            }
+        let Some(caller) = caller(request.metadata_context.as_ref()) else {
+            NO_CALLER.clone_into(&mut record.reason);
+            return Ok(Decided::Refuse(Cause::CredentialNotValid));
         };
         record.name_caller(&caller);
         if let Some(reason) = self
@@ -405,13 +388,8 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
         record.action = Some("tools/list");
         record.request_id =
             Some(crate::check::pipeline::new_request_id().map_err(failed(Stage::Request))?);
-        let caller = match self.identify(response.metadata_context.as_ref()) {
-            Identified::Caller(caller) => caller,
-            Identified::Refused(refusal) | Identified::Blocked { refusal, .. } => {
-                // The request was checked before the list was fetched, so this is a fault in
-                // the gateway's configuration rather than a caller to refuse politely.
-                return Err(failed(Stage::Identity)(refusal.reason.into()));
-            }
+        let Some(caller) = caller(response.metadata_context.as_ref()) else {
+            return Err(failed(Stage::Identity)(NO_CALLER.into()));
         };
         record.name_caller(&caller);
         let Some(Value::Array(tools)) = result.get_mut("tools") else {
@@ -560,7 +538,7 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> McpHook<S, P, A> {
         if let [server] = response.service_names.as_slice() {
             record.server_label = Some(server.clone());
         }
-        if let Identified::Caller(caller) = self.identify(response.metadata_context.as_ref()) {
+        if let Some(caller) = caller(response.metadata_context.as_ref()) {
             record.name_caller(&caller);
         }
         record.status = 403;
@@ -761,9 +739,7 @@ impl<S: Standing, P: ToolPolicy, A: AuditStage> ExtMcp for McpHook<S, P, A> {
                 record.action = Some("tools/list");
                 let mut request_id = crate::check::pipeline::new_request_id().ok();
                 record.request_id.clone_from(&request_id);
-                if let Identified::Caller(caller) =
-                    self.identify(response.metadata_context.as_ref())
-                {
+                if let Some(caller) = caller(response.metadata_context.as_ref()) {
                     record.name_caller(&caller);
                 }
                 record.status = cause.status();
@@ -795,12 +771,11 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Mutex;
 
-    use envoy_types::pb::google::protobuf::{ListValue, Value as ProtoValue};
     use serde_json::json;
 
     use super::*;
+    use crate::check::input::json_to_struct;
     use crate::check::pipeline::Refusal;
-    use crate::config::SignIn;
 
     const ALICE: &str = "https://issuer.example#alice";
 
@@ -928,11 +903,6 @@ mod tests {
 
     fn hook(world: &Arc<World>) -> McpHook<Fake, Fake, Fake> {
         McpHook {
-            sign_in: SignInRule::new(&SignIn {
-                model_resource: Some("https://models.example".to_owned()),
-                mcp_resource: Some("https://mcp.example/mcp".to_owned()),
-                ..SignIn::default()
-            }),
             standing: Fake(world.clone()),
             policy: Fake(world.clone()),
             audit: Fake(world.clone()),
@@ -941,41 +911,13 @@ mod tests {
         }
     }
 
-    fn proto(value: &Value) -> ProtoValue {
-        let kind = match value {
-            Value::Null => Kind::NullValue(0),
-            Value::Bool(flag) => Kind::BoolValue(*flag),
-            Value::Number(number) => Kind::NumberValue(number.as_f64().unwrap_or_default()),
-            Value::String(text) => Kind::StringValue(text.clone()),
-            Value::Array(items) => {
-                let mut list = ListValue::default();
-                list.values = items.iter().map(proto).collect();
-                Kind::ListValue(list)
-            }
-            Value::Object(fields) => Kind::StructValue(proto_struct(fields)),
-        };
-        let mut value = ProtoValue::default();
-        value.kind = Some(kind);
-        value
-    }
-
-    fn proto_struct(fields: &Map<String, Value>) -> Struct {
-        let mut converted = Struct::default();
-        converted.fields = fields
-            .iter()
-            .map(|(key, value)| (key.clone(), proto(value)))
-            .collect();
-        converted
-    }
-
     /// The metadata the processor sends for alice's access token.
     fn alice() -> Option<Struct> {
         let metadata = json!({
-            CLAIMS_ENTRY: {"iss": "https://issuer.example", "sub": "alice",
-                           "aud": "https://mcp.example/mcp", "team": "blue"},
-            TOKEN_TYPE_ENTRY: "at+jwt",
+            IDENTITY_ENTRY: {"kind": "token", "user": ALICE, "team": "blue", "org": null,
+                             "roles": []},
         });
-        Some(proto_struct(metadata.as_object().unwrap()))
+        Some(json_to_struct(metadata.as_object().unwrap()))
     }
 
     fn request(method: &str, servers: &[&str], params: Value, session: Option<&str>) -> McpRequest {
@@ -1193,70 +1135,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_key_is_the_caller_only_when_the_settings_turn_keys_on() {
-        let world = world(|world| {
-            world.permitted.insert("files/read".to_owned());
-        });
-        let mut hook = hook(&world);
-        let with_key = |beside_a_token: bool| {
+    async fn a_request_without_a_caller_or_of_a_blocked_one_is_refused_and_recorded() {
+        let world = world(|_| {});
+        let sent = |metadata: Value| {
             let mut request = call("read", json!({}));
-            let key = json!({KEY_ENTRY: {"team": "blue", "name": "ci"}});
-            let mut metadata = proto_struct(key.as_object().unwrap());
-            if beside_a_token {
-                metadata.fields.extend(alice().unwrap().fields);
-            }
-            request.metadata_context = Some(metadata);
+            request.metadata_context = metadata.as_object().map(json_to_struct);
             request
         };
-        for beside_a_token in [false, true] {
-            let answer = hook.check_request(with_key(beside_a_token)).await;
-            let answer = answer.expect("answered");
-            assert_eq!(refused(answer.result.as_ref()).0, "credential_not_valid");
-        }
-        hook.sign_in = SignInRule::new(&SignIn {
-            model_resource: Some("https://models.example".to_owned()),
-            mcp_resource: Some("https://mcp.example/mcp".to_owned()),
-            mcp_api_keys: true,
-            ..SignIn::default()
-        });
-        for beside_a_token in [false, true] {
-            let answer = hook.check_request(with_key(beside_a_token)).await;
-            assert!(passed(&answer.expect("answered")));
+        for metadata in [
+            Value::Null,
+            json!({}),
+            json!({IDENTITY_ENTRY: null}),
+            json!({IDENTITY_ENTRY: ALICE}),
+            json!({IDENTITY_ENTRY: {"user": ALICE, "roles": []}}),
+        ] {
+            let code = refused_as(&world, sent(metadata)).await;
+            assert_eq!(code, "credential_not_valid");
         }
         let records = world.records.lock().unwrap().clone();
-        assert_eq!(
-            records
-                .iter()
-                .map(|record| (
-                    record.status,
-                    record.user.as_deref(),
-                    record.team.as_deref()
-                ))
-                .collect::<Vec<_>>(),
-            [
-                (401, None, None),
-                (401, None, None),
-                (200, Some("key:blue#ci"), Some("blue")),
-                (200, Some("key:blue#ci"), Some("blue")),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn callers_without_a_usable_token_or_blocked_are_refused_and_recorded() {
-        let world = world(|_| {});
-        let mut anonymous = call("read", json!({}));
-        anonymous.metadata_context = None;
-        let code = refused_as(&world, anonymous).await;
-        assert_eq!(code, "credential_not_valid");
-        let mut untyped = call("read", json!({}));
-        if let Some(metadata) = untyped.metadata_context.as_mut() {
-            metadata.fields.remove(TOKEN_TYPE_ENTRY);
-        }
-        let code = refused_as(&world, untyped).await;
-        assert_eq!(code, "credential_not_valid");
-        let records = world.records.lock().unwrap().clone();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 5);
         assert!(
             records
                 .iter()
@@ -1463,7 +1360,7 @@ mod tests {
         let metadata = prefixed.metadata_context.as_mut().expect("metadata");
         metadata
             .fields
-            .insert(PREFIXED_ENTRY.to_owned(), proto(&json!(true)));
+            .extend(json_to_struct(json!({PREFIXED_ENTRY: true}).as_object().unwrap()).fields);
         let answer = hook.check_response(prefixed).await.expect("answered");
         let shown = shown(&answer)["tools"].take();
         let names: Vec<_> = shown

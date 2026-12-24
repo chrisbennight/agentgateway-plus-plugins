@@ -76,9 +76,18 @@ AGW_PLUS_MCP_PORT="$(published_port agentgateway-mcp 3000)"
 python3 -m venv "${scratch}/venv"
 "${scratch}/venv/bin/pip" install --quiet --disable-pip-version-check \
   "$(grep --only-matching --max-count=1 'mcp==[0-9.]*' "${root}/examples/mcp/connect.py")"
+# An admin creates an API key that may use tools, as examples/mcp/README.md describes. The secret
+# and erin's token are only in variables and never printed.
+token="$(curl --silent --show-error --fail \
+  "http://127.0.0.1:${AGW_PLUS_KEYCLOAK_PORT}/realms/agw-plus/protocol/openid-connect/token" \
+  --data grant_type=password --data client_id=agw-plus-admin-cli \
+  --data username=erin --data password=erin-demo-password | jq --exit-status --raw-output .access_token)"
+key="$(curl --silent --show-error --fail "http://127.0.0.1:${AGW_PLUS_ADMIN_PORT}/api/v1/keys" \
+  --header @<(printf 'authorization: Bearer %s\n' "$token") \
+  --data '{"name": "demo-agent", "team": "support", "tool_access": true}' | jq --exit-status --raw-output .secret)"
 # The last call asks the public Terraform registry. Neither its answer nor a failure to get one
 # decides the result, so the exit status is only reported.
-"${scratch}/venv/bin/python" "${root}/examples/mcp/connect.py" --key agw-plus-demo-tools-key \
+"${scratch}/venv/bin/python" "${root}/examples/mcp/connect.py" --key "$key" \
   --url "http://127.0.0.1:${AGW_PLUS_MCP_PORT}/mcp" > "${scratch}/mcp.txt" \
   || echo "the MCP demo's client ended with an error" >&2
 cat "${scratch}/mcp.txt"

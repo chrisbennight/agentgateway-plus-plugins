@@ -10,7 +10,10 @@ use crate::tool_reviews::{decide, set_mode};
 /// Checks that `answer` is the refusal `code`, that its text holds each of `says`, and that its
 /// request id finds the refused call in the audit log.
 async fn assert_refused(slice: &Slice, answer: &Answer, code: &str, says: &[&str]) {
-    let (text, id) = answer.refusal();
+    assert_recorded(slice, answer.refusal(), code, says).await;
+}
+
+async fn assert_recorded(slice: &Slice, (text, id): (String, String), code: &str, says: &[&str]) {
     assert!(text.starts_with(&format!("{code}: ")), "{text}");
     for part in says {
         assert!(text.contains(part), "{text}");
@@ -67,8 +70,11 @@ async fn a_refused_caller_is_told_why_and_what_to_do_next() {
 
         let mut stranger = generations::client(&slice, Some(&id_token), version);
         let unusable = stranger.call_tool("docs_search", json!({})).await;
-        let says = ["Sign in again"];
-        assert_refused(&slice, &unusable, "credential_not_valid", &says).await;
+        assert_eq!(unusable.status, StatusCode::UNAUTHORIZED);
+        let error = told(&unusable);
+        let part = |part: &Value| part.as_str().expect("text").to_owned();
+        let refusal = (part(&error["message"]), part(&error["data"]["requestId"]));
+        assert_recorded(&slice, refusal, "credential_not_valid", &["Sign in"]).await;
 
         let mut alice = generations::client(&slice, Some(&platform), version);
         let close = json!({"id": "T-1", "reason": "done"});

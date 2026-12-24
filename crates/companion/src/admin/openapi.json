@@ -2213,18 +2213,11 @@
           {
             "name": "user",
             "in": "query",
+            "required": true,
             "schema": {
               "type": "string"
             },
-            "description": "A person, as issuer#subject. Name either a user or a team."
-          },
-          {
-            "name": "team",
-            "in": "query",
-            "schema": {
-              "type": "string"
-            },
-            "description": "A team, for the callers that use its API keys without a name. Name another key as user, such as key:support#ticket-bot."
+            "description": "A person, as issuer#subject, or an API key, as key:name."
           },
           {
             "name": "server",
@@ -7371,7 +7364,7 @@
         "properties": {
           "visible": {
             "type": "boolean",
-            "description": "Whether a tool list shows the caller this tool now, if the server offers it."
+            "description": "Whether blocking, the policy and tool review let the caller see this tool now. The server must also offer it, and the gateway's file must offer the server to the caller."
           },
           "explanation": {
             "type": "string",
@@ -7379,7 +7372,7 @@
           },
           "caller": {
             "type": "object",
-            "description": "Who the answer is about: the team, organization and roles of the caller's latest recorded MCP request, made at seen_at.",
+            "description": "Who the answer is about. The team, organization and roles of a person are those of their latest recorded MCP request, made at seen_at. Those of an API key are what its record says now, and seen_at is null.",
             "properties": {
               "caller_kind": {
                 "enum": [
@@ -7412,7 +7405,10 @@
                 }
               },
               "seen_at": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             }
           },

@@ -11,6 +11,7 @@
 
 use deadpool_postgres::Pool;
 use sha2::{Digest, Sha256};
+use tokio_postgres::Row;
 
 use crate::Error;
 use crate::check::identity::NAMED_KEY_PREFIX;
@@ -43,8 +44,8 @@ pub fn key_id(name: &str) -> String {
 }
 
 /// Whether the user id `id` is that of a key, which only creating the key may make a record for.
-/// The id of a key listed in the gateway's own configuration holds a `#`, which no name of a key
-/// kept here can.
+/// An id with a `#` is not: earlier releases recorded keys listed in the gateway's configuration as
+/// `key:<team>#<name>`, and no name of a key kept here can hold one.
 pub fn is_key_id(id: &str) -> bool {
     id.strip_prefix(NAMED_KEY_PREFIX)
         .is_some_and(|name| !name.contains('#'))
@@ -87,7 +88,7 @@ pub fn hint(secret: &str) -> &str {
     &secret[secret.len().saturating_sub(4)..]
 }
 
-/// The key a presented secret belongs to, and whether it may be used.
+/// A key as its record says, and whether it may be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     /// `key:<name>`.
@@ -104,7 +105,8 @@ pub struct Found {
     /// [`crate::callers`]).
     pub blocked: bool,
     pub revoked: bool,
-    /// The key has passed its expiry, or this secret was replaced and its time is over.
+    /// The key has passed its expiry, or the secret it was found by was replaced and its time is
+    /// over.
     pub expired: bool,
 }
 
@@ -126,6 +128,14 @@ const FIND: &str = "SELECT u.id, u.team_id, u.org_id, u.roles, u.model_access, u
      LEFT JOIN agents a ON a.key_id = u.id
      WHERE s.hash = $1";
 
+/// The statement of [`by_id`], with the columns of [`FIND`]. No secret is asked about.
+const BY_ID: &str = "SELECT u.id, u.team_id, u.org_id, u.roles, u.model_access, u.tool_access,
+            u.dashboard_role, coalesce(a.permission_sets, '{}'), u.blocked,
+            u.revoked_at IS NOT NULL, coalesce(u.expires_at <= now(), false)
+     FROM users u
+     LEFT JOIN agents a ON a.key_id = u.id
+     WHERE u.id = $1 AND u.kind = 'key'";
+
 /// The key `secret` belongs to, if it is a key's secret, whether or not it may still be used.
 /// Times are compared with the database's clock, which every instance shares.
 pub async fn find(pool: &Pool, secret: &str) -> Result<Option<Found>, Error> {
@@ -134,11 +144,20 @@ pub async fn find(pool: &Pool, secret: &str) -> Result<Option<Found>, Error> {
     }
     let client = pool.get().await?;
     let statement = client.prepare_cached(FIND).await?;
-    let Some(row) = client.query_opt(&statement, &[&hash(secret)]).await? else {
-        return Ok(None);
-    };
+    let row = client.query_opt(&statement, &[&hash(secret)]).await?;
+    row.as_ref().map(found).transpose()
+}
+
+/// The key with the id `id`, if there is one, to say what [`find`] would say of its secret.
+pub async fn by_id(pool: &Pool, id: &str) -> Result<Option<Found>, Error> {
+    let row = pool.get().await?.query_opt(BY_ID, &[&id]).await?;
+    row.as_ref().map(found).transpose()
+}
+
+/// A row of [`FIND`] or [`BY_ID`].
+fn found(row: &Row) -> Result<Found, Error> {
     let dashboard_role: Option<&str> = row.try_get(6)?;
-    Ok(Some(Found {
+    Ok(Found {
         id: row.try_get(0)?,
         team: row.try_get(1)?,
         org: row.try_get(2)?,
@@ -150,7 +169,7 @@ pub async fn find(pool: &Pool, secret: &str) -> Result<Option<Found>, Error> {
         blocked: row.try_get(8)?,
         revoked: row.try_get(9)?,
         expired: row.try_get(10)?,
-    }))
+    })
 }
 
 #[cfg(test)]

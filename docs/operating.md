@@ -112,17 +112,25 @@ groups:
   - alert: McpChecksFail
     expr: |-
       sum(increase(companion_checks_total{point="mcp",outcome="failed"}[10m])) > 0
+      or
+      sum(increase(agentgateway_requests_total{status="503",reason="ExtAuth",route=~"default/tool.*"}[10m])) > 0
+      or
+      sum(
+        agentgateway_requests_total{status="503",reason="ExtAuth",route=~"default/tool.*"}
+        unless
+        agentgateway_requests_total{status="503",reason="ExtAuth",route=~"default/tool.*"} offset 10m
+      ) > 0
     annotations:
       summary: "The companion could not check MCP requests, so it refused them"
 ```
 
 Keep the two times in `McpServerMissing` equal, or it can alert for a server that is already back. The alert ends ten minutes after the last list that lacked the server, also when nobody lists tools any more. It also names a server that has no tools at all, and one that [supports only older protocol versions](../examples/agentgateway/README.md#which-clients-and-servers-work) while only clients of 2026-07-28 list tools.
 
-The second half of `McpToolListsFail` is for the first failed list after agentgateway starts. The counter appears only then, already at 1, and `increase` does not see that. If lists failed at some time and Prometheus later missed ten minutes of samples, this half can fire for up to ten minutes after the gap although lists work.
+The last part of `McpToolListsFail` and of `McpChecksFail` is for the first failure after agentgateway starts. The counter appears only then, already at 1, and `increase` does not see that. If requests failed at some time and Prometheus later missed ten minutes of samples, this part can fire for up to ten minutes after the gap although everything works.
 
 `McpToolListsFail` has three causes:
 
-- **The companion refused the list before the servers were asked, or did not answer.** If the database or the audit log fails, `McpChecksFail` fires too, and `McpToolListsFail` names every route on which somebody listed tools. If only `McpToolListsFail` does and the companion is up, look in the audit log: the caller may be blocked, or their token not valid for MCP, which concerns only them.
+- **The companion refused the list before the servers were asked.** If the database or the audit log fails, `McpChecksFail` fires too, and `McpToolListsFail` names every route on which somebody listed tools. If only `McpToolListsFail` does, look in the audit log: the caller may be blocked, which concerns only them.
 - **No server of the route answered.**
 - **One server started its answer and then went silent,** which [takes the whole list with it](../examples/agentgateway/README.md#a-server-that-goes-silent).
 
@@ -132,20 +140,20 @@ A server that goes silent in the handshake keeps clients of older versions from 
 2. After about 10 seconds, read agentgateway's metrics (port 15020 in the example). The MCP demo does not publish this port. There, replace `curl -s` with `docker compose --profile mcp exec agentgateway-mcp /probe/busybox wget -q -O -`:
 
    ```sh
-   curl -s http://127.0.0.1:15020/metrics | grep -E 'requests_active.*tools(-api-key)?/backend0/.* [1-9][0-9]*$'
+   curl -s http://127.0.0.1:15020/metrics | grep -E 'requests_active.*tools/backend0/.* [1-9][0-9]*$'
    ```
 
    ```text
    agentgateway_requests_active{backend="/mcp//gateway/default/default/tools/backend0/0"} 1
    ```
 
-3. The last number is the server's position under `targets`, counted from 0: here the first one. `tools` before it is the name of the route, and `tools-api-key` has a list of its own. A value of 1 or more means that a request is waiting. Other people's lists show here too, so repeat the command: the silent server is the one that stays.
+3. The last number is the server's position under `targets`, counted from 0: here the first one. `tools` before it is the name of the route. A value of 1 or more means that a request is waiting. Other people's lists show here too, so repeat the command: the silent server is the one that stays.
 
 Restart that server, or remove it from `targets`, to give everyone their tools back. If it keeps happening, give the server [routes of its own](../examples/agentgateway/README.md#routes-of-its-own-for-a-server-that-causes-trouble). It is then left out like any other failed server, and the first alert names it. `McpToolListsFail` and `McpToolListsUnreadable` can then name its own route, such as `default/docs-lists`: only that server fails, and everyone else has their tools.
 
 `McpToolListsUnreadable` usually means that one server lists a [tool that breaks the protocol](../examples/agentgateway/README.md#when-a-server-fails), which fails the list for everyone. agentgateway's log then says ``upstream returned a result incompatible with `tools/list` ``, without the server's name. Without that line, the companion refused every list after the servers had answered, and `McpChecksFail` fires too. `McpToolListsFail` does not see any of this, because agentgateway counts it as a protocol error. The alert starts about ten minutes after the last list that worked. Until the server is fixed, [routes of its own](../examples/agentgateway/README.md#routes-of-its-own-for-a-server-that-causes-trouble) give everyone else their tools back, and `McpServerMissing` then names it.
 
-`McpChecksFail` usually means that the policy service, the database or the audit log did not answer, or that a list is over [`mcp.max_tools_per_list`](../crates/companion/README.md#limits-for-mcp). The companion's log gives the reason in a line with `an MCP check step failed`, `could not write the audit record of an MCP check` or `an MCP tool list could not be filtered`. It is the only rule that also sees this for clients of 2025-11-25 and older when the database or the audit log fails: agentgateway then fails in its own `initialize`, before it counts a list.
+`McpChecksFail` usually means that the policy service, the database, the audit log or every companion instance did not answer, or that a list is over [`mcp.max_tools_per_list`](../crates/companion/README.md#limits-for-mcp). The companion's log gives the reason in a line with `an MCP check step failed`, `could not write the audit record of an MCP check` or `an MCP tool list could not be filtered`. It is the only rule that also sees this for clients of 2025-11-25 and older when the database or the audit log fails: agentgateway then fails in its own `initialize`, before it counts a list.
 
 ## Applying gateway changes
 

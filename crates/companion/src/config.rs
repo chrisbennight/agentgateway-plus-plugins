@@ -481,10 +481,6 @@ pub struct SignIn {
     pub model_resource: Option<String>,
     /// The public MCP URL, shared by every tool and server behind the gateway.
     pub mcp_resource: Option<String>,
-    /// Accept API keys for MCP as well as access tokens. Off unless set, so a key that works for
-    /// models does not reach tools by itself.
-    #[serde(default)]
-    pub mcp_api_keys: bool,
     /// Issuer-specific token types and additional model audience identifiers.
     #[serde(default)]
     pub issuers: Vec<Issuer>,
@@ -861,14 +857,6 @@ impl Config {
                         .into(),
                 );
             }
-            if config.sign_in.mcp_api_keys && matches!(config.policy, Policy::AllowSignedIn {}) {
-                return Err(
-                    "sign_in.mcp_api_keys needs the Cedar policy, which alone decides who may use \
-                     a tool: set policy.kind to \"cedar\" and policy.url to the Cedar service, or \
-                     remove the setting"
-                        .into(),
-                );
-            }
         } else {
             let unused = |setting: &str| {
                 format!(
@@ -876,9 +864,6 @@ impl Config {
                      remove the setting"
                 )
             };
-            if config.sign_in.mcp_api_keys {
-                return Err(unused("sign_in.mcp_api_keys").into());
-            }
             for (index, issuer) in config.sign_in.issuers.iter().enumerate() {
                 for (name, set) in [
                     ("mcp_audiences", !issuer.mcp_audiences.is_empty()),
@@ -1403,11 +1388,6 @@ mod tests {
         let error = |text: &str| Config::parse(text).expect_err("a mistake").to_string();
         for (sign_in, issuer, expected) in [
             (
-                "mcp_api_keys = true",
-                "",
-                "sign_in.mcp_api_keys needs sign_in.mcp_resource: set it to the public MCP URL",
-            ),
-            (
                 "",
                 r#"mcp_audiences = ["shared-id"]"#,
                 "sign_in.issuers[0].mcp_audiences needs sign_in.mcp_resource",
@@ -1439,23 +1419,6 @@ mod tests {
         let without_model = mcp_settings(MCP_URL, "").replace("model_resource", "# ");
         let error = error(&without_model);
         assert!(error.contains("set it to the public model URL"), "{error}");
-        // Keys need a policy that can decide tool use.
-        let both = mcp_settings(
-            &format!("{MCP_URL}\nmcp_api_keys = true"),
-            r#"mcp_required_claims = { scope = "tools" }"#,
-        );
-        let error = Config::parse(&both).expect_err("a mistake").to_string();
-        assert!(error.contains("set policy.kind to \"cedar\""), "{error}");
-        // Both settings together, with the MCP URL and the Cedar policy, start.
-        let config = Config::parse(&both.replace(
-            "kind = \"allow-signed-in\"",
-            "kind = \"cedar\"\nurl = \"http://cedar-pdp:8180\"",
-        ))
-        .expect("settings");
-        assert!(config.sign_in.mcp_api_keys);
-        // Keys are off unless turned on.
-        let config = Config::parse(&mcp_settings(MCP_URL, "")).expect("settings");
-        assert!(!config.sign_in.mcp_api_keys);
     }
 
     #[test]

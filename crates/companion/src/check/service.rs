@@ -13,10 +13,11 @@ use envoy_types::pb::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
 use envoy_types::pb::google::rpc;
 use tonic::{Request, Response, Status};
 
-use crate::check::input::CheckInput;
+use crate::check::input::{CHECK_CONTEXT, CheckInput, MCP_CHECK};
 use crate::check::pipeline::{
     Answer, AuditStage, BudgetStage, IdentityStage, Outcome, Pipeline, PolicyStage, Refusal,
 };
+use crate::mcp::route_check::RouteCheck;
 use crate::metrics::{Metrics, Stage};
 
 /// Allow a 16 MiB upload plus space for headers and the authorization message.
@@ -29,6 +30,7 @@ const SLOW_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
 pub struct CheckService<I, P, B, A> {
     pipeline: Arc<Pipeline<I, P, B, A>>,
     metrics: Arc<Metrics>,
+    mcp: Option<RouteCheck<A>>,
     upload_bytes: tokio::sync::Semaphore,
 }
 
@@ -37,8 +39,15 @@ impl<I, P, B, A> CheckService<I, P, B, A> {
         Self {
             pipeline,
             metrics,
+            mcp: None,
             upload_bytes: tokio::sync::Semaphore::new(64 * 1024 * 1024),
         }
+    }
+
+    /// Answers the checks of MCP routes too. Without this they are refused.
+    pub fn with_mcp(mut self, check: RouteCheck<A>) -> Self {
+        self.mcp = Some(check);
+        self
     }
 
     fn record_check(&self, input: &CheckInput, outcome: &Outcome, started: Instant) {
@@ -76,6 +85,15 @@ where
         request: Request<CheckRequest>,
     ) -> Result<Response<CheckResponse>, Status> {
         let started = Instant::now();
+        if let Some(mcp) = &self.mcp
+            && let Some(attributes) = &request.get_ref().attributes
+            && attributes
+                .context_extensions
+                .get(CHECK_CONTEXT)
+                .is_some_and(|check| check == MCP_CHECK)
+        {
+            return Ok(Response::new(mcp.check(attributes).await));
+        }
         let input = match CheckInput::read(request.get_ref()) {
             Ok(input) => input,
             Err(error) => {
