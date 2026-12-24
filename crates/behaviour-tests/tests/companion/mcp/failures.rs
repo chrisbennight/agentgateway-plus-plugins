@@ -157,7 +157,7 @@ fn assert_tools_named_correctly(records: &[AuditRow]) {
 }
 
 /// The value of a metric of the companion service with `labels`, or 0 if it has none yet.
-async fn metric(slice: &Slice, name: &str, labels: &[&str]) -> f64 {
+pub(super) async fn metric(slice: &Slice, name: &str, labels: &[&str]) -> f64 {
     let text = reqwest::get(format!("http://{}/metrics", slice.companion_http))
         .await
         .expect("metrics")

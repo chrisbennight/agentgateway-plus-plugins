@@ -161,7 +161,7 @@ Use this file only with a companion of the same version. Earlier releases do not
 
 1. Remove `mcp_api_keys` from `companion.toml` and upgrade the companion.
 2. Replace the gateway file. The routes `tools-api-key` and `tool-calls-api-key` and their `keys` are gone. Servers under `key-servers` need no entry of their own any more.
-3. Create a new key for each program that used one, as in [Credentials for MCP](#credentials-for-mcp). The old keys no longer work for tools. Change policies and blocks that name `key:<team>#<name>` to the new `key:<name>`.
+3. Create a new key for each program that used one, as in [Credentials for MCP](#credentials-for-mcp). The old keys no longer work for tools. Change policies and blocks that name `key:<team>#<name>` to the new `key:<name>`. For tools, also change policies that name `apikey:<team>`, the caller that a key without a name used to be: permit the new `key:<name>`, or the team.
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 

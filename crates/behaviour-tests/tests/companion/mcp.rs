@@ -900,8 +900,6 @@ async fn a_stopped_key_is_refused_at_both_instances_within_a_second() {
 async fn refused_strangers_cannot_fill_the_audit_log() {
     let slice = Slice::start(Transport::Dual).await;
     let made_up = new_key();
-    let before = failures::gateway_metrics(&slice).await.len();
-    assert!(before > 0);
     for key in [None, Some(made_up.as_str()), Some("sk-of-another-product")] {
         let mut stranger = McpClient::stateless(&slice.gateway, None);
         stranger.api_key = key.map(str::to_owned);
@@ -917,6 +915,9 @@ async fn refused_strangers_cannot_fill_the_audit_log() {
             assert!(!answer.body.contains(&made_up));
         }
     }
+    let refused = ["point=\"mcp\"", "outcome=\"refused\""];
+    let refused = failures::metric(&slice, "companion_checks_total", &refused).await;
+    assert!((refused - 6.0).abs() < f64::EPSILON, "{refused}");
     assert!(slice.audit().await.is_empty());
     assert!(slice.tickets.requests().is_empty() && slice.docs.requests().is_empty());
 }
