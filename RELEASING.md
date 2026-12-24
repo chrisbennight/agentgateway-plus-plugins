@@ -67,10 +67,12 @@ delete one.
 4. **Watch the workflow** under Actions, "Release". When it succeeds, the GitHub release exists
    with the image digests and the agentgateway image in its notes, and `images.json`, which
    records the released digests, attached.
-5. **Check that anyone can pull the images.** Packages the publish workflow creates take this
+5. **Add what an operator has to do.** When the release has breaking changes, edit the release on
+   GitHub and add them, with the upgrade steps, above the notes the workflow wrote.
+6. **Check that anyone can pull the images.** Packages the publish workflow creates take this
    public repository's visibility, so they are public. If a package shows as private (your profile,
    Packages), change its visibility to public in its settings.
-6. **Update the README quick start** after a full release. In a pull request, change the tag in
+7. **Update the README quick start** after a full release. In a pull request, change the tag in
    its `git clone` line, the release link below the commands, the release named under Status, and
    the two image digests to the values in the release's `images.json`, and run the quick start once to check them.
 

@@ -222,7 +222,7 @@ Scheduled changes are versions whose effective time is in the future; they need 
 
 | Stays in agentgateway's configuration file | Becomes data in the companion |
 |---|---|
-| Listeners, sign-in (`jwtAuth`, `apiKey`), the check relay | Models and their approval status |
+| Listeners, token sign-in (`jwtAuth`), the check relay | Models and their approval status |
 | One route per model group, matching the group header | Which group serves each model |
 | Each group's providers: address, provider type, credentials, server label, retries and failover | Provider routes (model × server label), their upstream model names and prices |
 | The access log fields and OTLP export | Role mappings, agent permissions |

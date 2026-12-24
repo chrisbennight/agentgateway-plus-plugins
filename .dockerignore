@@ -5,5 +5,7 @@
 target/
 .env
 .env.*
+**/.env
+deploy/small/certs/
 **/.venv
 **/__pycache__

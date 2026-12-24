@@ -21,9 +21,10 @@
 //! The first stage that refuses decides; later stages do not run, except the audit record, which
 //! is written for every decision but one: a credential header that signs nobody in, sent without a
 //! verified token, is refused and only counted, because anyone who can reach the gateway could
-//! fill the log with such requests. If any stage fails (returns an error) the request is refused
-//! with 503, and if the audit record cannot be written the request is refused with 503 even when
-//! the decision was to allow: the service never allows a request without a durable record.
+//! fill the log with such requests. That includes a key that could not be looked up, as on MCP
+//! routes. If any stage fails (returns an error) the request is refused with 503, and if the audit
+//! record cannot be written the request is refused with 503 even when the decision was to allow:
+//! the service never allows a request without a durable record.
 
 use std::future::Future;
 use std::time::SystemTime;
@@ -106,6 +107,22 @@ pub enum Identified {
         refusal: Refusal,
     },
 }
+
+/// A failure of the identity stage after the sign-in named the caller. It is recorded like any
+/// other, under that caller, unlike a sign-in that failed.
+#[derive(Debug)]
+pub struct AfterSignIn {
+    pub caller: Caller,
+    pub error: Error,
+}
+
+impl std::fmt::Display for AfterSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for AfterSignIn {}
 
 /// What a request is for: which check, the model, and its server group.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,6 +401,11 @@ where
         let (answer, failed_stage) = match decided.await {
             Ok(answer) => (answer, None),
             Err(StageFailure { stage, error }) => {
+                // The wrapper only says when it failed; the log describes what failed.
+                let error = match error.downcast::<AfterSignIn>() {
+                    Ok(after) => after.error,
+                    Err(error) => error,
+                };
                 tracing::warn!(
                     stage = stage.name(),
                     error = %crate::db::describe_any(&error),
@@ -467,17 +489,25 @@ where
             },
         }
 
-        let (caller, blocked) = match self
-            .identity
-            .identify(input)
-            .await
-            .map_err(failure(Stage::Identity))?
+        // Without a verified token, a credential names nobody until it has been looked up, so a
+        // refusal before then, for an unknown key or a lookup that failed, is only counted. A
+        // failure after the lookup named the caller is recorded.
+        let unnamed = input.token.is_none() && input.credentials.sent();
+        let identified = self.identity.identify(input).await;
+        *counted_only = unnamed
+            && match &identified {
+                Ok(Identified::Refused(_)) => true,
+                Err(error) => !error.is::<AfterSignIn>(),
+                Ok(_) => false,
+            };
+        if let Err(error) = &identified
+            && let Some(after) = error.downcast_ref::<AfterSignIn>()
         {
+            record.name_caller(&after.caller);
+        }
+        let (caller, blocked) = match identified.map_err(failure(Stage::Identity))? {
             Identified::Caller(caller) => (caller, None),
-            Identified::Refused(refusal) => {
-                *counted_only = input.token.is_none() && input.credentials.sent();
-                return Ok(Answer::Refuse(refusal));
-            }
+            Identified::Refused(refusal) => return Ok(Answer::Refuse(refusal)),
             Identified::Blocked { caller, refusal } => (caller, Some(refusal)),
         };
         record.name_caller(&caller);
@@ -1050,6 +1080,50 @@ mod tests {
             assert_eq!(outcome.outcome, CheckOutcome::Refused, "still counted");
             assert_eq!(log.records().len(), usize::from(recorded));
         }
+    }
+
+    #[tokio::test]
+    async fn a_key_that_could_not_be_looked_up_is_counted_and_not_recorded() {
+        let sent = CREDENTIAL_HEADERS.map(|name| (name.to_owned(), "no-such-key".to_owned()));
+        let log = Log::default();
+        let mut check = gateway_check("/v1/chat/completions", Some("model-a"));
+        check.credentials = crate::check::input::Credentials::read(&HashMap::from(sent));
+        let outcome = pipeline(&log, &[("identity", Behaviour::Fail)])
+            .check(&check, now())
+            .await;
+        assert_eq!(refusal(&outcome).status, 503);
+        assert_eq!(outcome.outcome, CheckOutcome::Failed, "still counted");
+        assert_eq!(outcome.failed_stage, Some(Stage::Identity));
+        assert_eq!(log.records().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_key_that_was_looked_up_is_recorded_when_its_records_fail() {
+        let sent = CREDENTIAL_HEADERS.map(|name| (name.to_owned(), "a-key".to_owned()));
+        let log = Log::default();
+        let mut check = gateway_check("/v1/chat/completions", Some("model-a"));
+        check.credentials = crate::check::input::Credentials::read(&HashMap::from(sent));
+        // The sign-in names the caller, and no database answers for the caller's records.
+        let database: tokio_postgres::Config =
+            "postgres://nobody@127.0.0.1:1/none".parse().expect("url");
+        let fakes = pipeline(&log, &[]);
+        let pipeline = Pipeline {
+            identity: crate::callers::CallerRecords {
+                sign_in: fakes.identity,
+                pool: crate::db::pool(database, 1).expect("pool"),
+            },
+            routing: fakes.routing,
+            policy: fakes.policy,
+            budget: fakes.budget,
+            audit: fakes.audit,
+        };
+        let outcome = pipeline.check(&check, now()).await;
+        assert_eq!(refusal(&outcome).status, 503);
+        assert_eq!(outcome.failed_stage, Some(Stage::Identity));
+        let records = log.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].user, alice().user);
+        assert_eq!(records[0].team, alice().team);
     }
 
     #[tokio::test]

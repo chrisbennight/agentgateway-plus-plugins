@@ -1,7 +1,9 @@
 # Operating the stack
 
 How to run the Docker Compose stack day to day: ports, data, secrets, and applying changes. The
-[README](../README.md#quick-start) covers starting it.
+[README](../README.md#quick-start) covers starting it. The deployment with one companion and no
+identity provider has [a guide of its own](../deploy/small/README.md), which covers its ports,
+HTTPS, backups and upgrades.
 
 ## Ports and access
 
@@ -10,19 +12,12 @@ Keycloak and [9200 for administration](http://127.0.0.1:9200/dashboard). The adm
 forwards requests to both companion instances. If one stops, sign-in and existing sessions
 continue at the same address. To use other ports, set `AGW_PLUS_GATEWAY_PORT`,
 `AGW_PLUS_KEYCLOAK_PORT` and `AGW_PLUS_ADMIN_PORT` in `.env`, and export them before
-running the client examples. Signing in to the admin page works only while Keycloak's port is 8080.
+running the client examples. Signing in to the admin page through Keycloak works only while
+Keycloak's port is 8080.
 
 With `--profile mcp`, the stack also runs [three MCP servers for agents](../examples/mcp/README.md)
 at `http://127.0.0.1:3100/mcp`. Set `AGW_PLUS_MCP_PORT` for another port. Its guide names the
 settings to change with it.
-
-An [API key with a dashboard role](../crates/companion/README.md#signing-in-with-an-api-key) also
-signs in: open `http://127.0.0.1:9200/auth/sign-in` and paste it. This makes a first admin key,
-also when Keycloak is down:
-
-```sh
-docker compose exec companion-1 /usr/local/bin/companion --create-admin-key
-```
 
 Sign in to the admin interface in a browser at
 [http://127.0.0.1:9200/dashboard](http://127.0.0.1:9200/dashboard): it sends you to Keycloak and
@@ -30,15 +25,25 @@ back, as Erin (edit) or Frank (view). The example Keycloak's address is `http://
 the name the containers use, so add `127.0.0.1 keycloak` to your machine's hosts file once for
 your browser to reach it. If you change the admin port, update the public URL in the
 companion settings and the dashboard client's redirect addresses in Keycloak. See
-[Browser sign-in](../crates/companion/README.md#browser-sign-in) for the settings. Programs use a
-[separate admin token](../examples/keycloak/README.md#separate-api-audiences) for Erin or Frank. For deployed clients, use
+[Browser sign-in](../crates/companion/README.md#browser-sign-in) for the settings. Programs call
+the admin API with a [separate admin token](../examples/keycloak/README.md#separate-api-audiences)
+for Erin or Frank, or with an API key that has admin access. For deployed clients that sign in at
+the identity provider, use
 [authorization code with PKCE for people and client credentials for programs](../examples/clients/README.md#registered-mcp-clients).
 The local scripts use the password grant only as a demo shortcut.
 
+An [API key with a dashboard role](../crates/companion/README.md#signing-in-with-an-api-key) also
+signs in, without Keycloak: open `http://127.0.0.1:9200/auth/sign-in` and paste it. This makes a
+first admin key, also when Keycloak is down:
+
+```sh
+docker compose exec companion-1 /usr/local/bin/companion --create-admin-key
+```
+
 AI agents administer the gateway through the MCP interface at `http://127.0.0.1:9200/mcp`, signed
-in with their own client credentials, with the permission sets an admin grants them. The stack's
-Keycloak has a [demo agent](../examples/keycloak/README.md#demo-agent); to register another and
-grant it permissions, see
+in with their own client credentials or an API key, with the permission sets an admin grants them.
+The stack's Keycloak has a [demo agent](../examples/keycloak/README.md#demo-agent); to register
+another and grant it permissions, see
 [Agents and the MCP interface](../crates/companion/README.md#agents-and-the-mcp-interface).
 
 ## Data and secrets

@@ -906,9 +906,10 @@ are in [`crates/behaviour-tests`](../crates/behaviour-tests/README.md) unless ma
   connections to it directly, not only through the port published on 127.0.0.1. Restricting
   the listener to one network would need a fixed address on that network, which Compose can
   only give with a fixed subnet that may collide with the host's own networks, so it is not
-  done. Every request still needs a verified token with an admin or viewer claim: a request
-  without one from another container gets 401 (`compose::admin` stack test). Keep the admin
-  port off networks shared with anything not trusted to try tokens against it.
+  done. Every API request still needs a sign-in, with a verified token, an API key with admin
+  access or a browser session: a request without one from another container gets 401
+  (`compose::admin` stack test). Keep the admin port off networks shared with anything not
+  trusted to try tokens or keys against it.
 - **Changing the configuration agentgateway loads.** agentgateway loads its configuration file
   directly, mounted read-only, and reloads it when it is written in place (if file-change
   notifications reach the container), so an edit takes effect within seconds. Anyone who can
@@ -925,19 +926,20 @@ blocks users and teams and issues API keys, so it is closed to everyone but admi
   to both companion instances with the same connection failover as the check relay. The model
   listener has no route to it (`compose::admin` stack test). Requests to the admin listener
   stay out of access logs and usage reports because sign-in callbacks include temporary codes.
-- **Its own sign-in.** The companion service verifies each
-  admin's access token itself: a signature by a key the issuer publishes over https (plain http
-  only with a per-issuer opt-in meant for the demo stack, warned about at startup), used only
-  with the algorithms that key is for; the issuer, audience, expiry, and start of validity; and
+- **Its own sign-in.** Each request carries a browser session, an [API key with admin
+  access](#identities-and-api-keys) or an access token, and no identity provider is needed for
+  keys. The companion service verifies each access token itself: a signature by a key the issuer
+  publishes over https (plain http only with a per-issuer opt-in meant for the demo stack, warned
+  about at startup), used only with the algorithms that key is for; the issuer, audience, expiry, and start of validity; and
   the accepted token types per issuer, as for callers. Keys are cached and fetched again after 15
   minutes or for an unknown key (at most once a minute); when they cannot be had, it refuses with
   503 rather than guess. Only a claim value that a [role
   mapping](../crates/companion/README.md#role-mappings) names grants a role; the mappings are in the
   database, filled from `sign_in.admin_claims` at the first start. Every API operation
-  names the permission it needs. Every API endpoint refuses a request without a
-  valid token with 401, a valid token without a listed claim with 403, and a viewer on every
-  changing endpoint with 403 (tested for every endpoint the OpenAPI document lists, against
-  Postgres with a fake identity provider, `companion::admin`, and end to end with Keycloak,
+  names the permission it needs. Every API endpoint refuses with 401 a request that signs nobody
+  in, with 403 a token or key that holds no admin role or permission, and with 403 a viewer on
+  every changing endpoint (tested for every endpoint the OpenAPI document lists, against Postgres
+  with a fake identity provider, `companion::admin`, and end to end with Keycloak,
   `compose::admin`).
 - **Every change is recorded** in a table next to the audit log, under the same rule (no change,
   no removal of a record younger than six months), in the same transaction as the change, with

@@ -59,8 +59,23 @@ impl Browser {
         Self::start_with(driver, &[host], logging).await
     }
 
+    /// Opens a session for a server with a certificate that signs itself, at `host`, which the
+    /// browser's container resolves.
+    pub(crate) async fn start_secure(driver: &str, host: &str) -> Self {
+        Self::open_session(driver, &[host], json!({}), true).await
+    }
+
     /// Opens a session in which Chromium resolves no host name but `hosts`.
     pub(crate) async fn start_with(driver: &str, hosts: &[&str], logging: Value) -> Self {
+        Self::open_session(driver, hosts, logging, false).await
+    }
+
+    async fn open_session(
+        driver: &str,
+        hosts: &[&str],
+        logging: Value,
+        accept_insecure_certificates: bool,
+    ) -> Self {
         let mut ready = false;
         for _ in 0..120 {
             if let Ok(response) = client().get(format!("http://{driver}/status")).send().await
@@ -83,6 +98,7 @@ impl Browser {
         ];
         let capabilities = json!({"capabilities": {"alwaysMatch": {
             "browserName": "chrome",
+            "acceptInsecureCerts": accept_insecure_certificates,
             "goog:loggingPrefs": logging,
             "goog:chromeOptions": {"args": arguments},
         }}});

@@ -194,8 +194,8 @@ second" means every companion instance applies the change within two seconds, wi
   registry, is pending approval, or is disabled is refused at the gateway check with a reason the
   caller can read. A missing price is never a reason to refuse (see PRC-9).
 - **MDL-4** A new deployment imports the models in its settings file's groups, if any, once, as
-  proposals an admin approves. There is no upgrade path from earlier releases to preserve: nothing is in
-  production.
+  proposals an admin approves. An upgrade from 1.x keeps the database, with its models and their
+  approvals (NFR-6).
 - **MDL-5** The gateway's own routes stay in its configuration file. The dashboard shows models
   the gateway was asked for that the registry lacks, so the two cannot silently drift apart.
 
@@ -342,12 +342,13 @@ still in flight), version checks on edits, export and import.
 ### 3.6 Audit and refusals
 
 The audit log keeps its current guarantees: every decision recorded before the caller is
-answered, and records that cannot be edited or deleted for six months. These MCP requests write
-no record: one without a credential, with an unknown key or with two keys, so that strangers cannot
-fill the log; one whose key could not be looked up; and one that only connects and is accepted.
-Nor does a model request without a verified token whose credential signs nobody in, such as an
-unknown key or two keys. The companion's metrics count the refused ones. A token that is expired or not genuine is refused
-by the gateway itself, without a record or a count in the companion.
+answered, and records that cannot be edited or deleted for six months. A request without a verified
+token whose credential signs nobody in writes no record, so that strangers cannot fill the log: an
+unknown key, two keys, or a key that could not be looked up. It is the same for model and MCP
+requests. Two other kinds of MCP request write none either: one without a credential, and one that
+only connects and is accepted. The companion's metrics count the refused ones. A token that is
+expired or not genuine is refused by the gateway itself, without a record or a count in the
+companion.
 
 - **AUD-1** Search decisions by caller, team, model, MCP server or tool, outcome, refusal reason
   and time range, with paging. An MCP request refused for its credential is recorded without its
@@ -484,7 +485,7 @@ Screens and the tasks each serves.
 | Screen | Purpose | Tasks |
 |---|---|---|
 | **Sign-in** | With an identity provider, straight to it. Without one, and after signing out, a page with a field for an API key, and the provider's button if there is one. | PA-1 |
-| **Overview** | This period's spending, top teams and models, and items needing attention: unpriced usage, completeness warnings, pending price proposals, failing sources, models pending approval, pending tool reviews, budgets over a threshold, lost-report alerts. | PA-2, PA-5, TL-1 |
+| **Overview** | For an admin, until a new deployment is set up, what is left to do: approve a model, give approved models prices, and create a key that may use models or tools, with a note that unpriced use never counts against a budget. The list is read from the records and goes away when all three are done. This period's spending, top teams and models, and items needing attention: unpriced usage, completeness warnings, pending price proposals, failing sources, models pending approval, pending tool reviews, budgets over a threshold, lost-report alerts. | PA-2, PA-5, TL-1 |
 | **Spending** | Spending by user, team, organization, model, route and group over time, with drill-down and CSV export. | PA-2, TL-1, FV-1 |
 | **Budgets** | Every budget with use and reset time; create, change and remove; defaults for new owners; export and import. | PA-3, TL-2 |
 | **People and teams** | People, API keys, teams and organizations; each with budgets, spending, recent requests and block control. A person's or key's page shows its team's budgets beside its own. New teams and keys, and every change to a key, start here. | PA-12, TL-2, TL-3, KEY-8 |
@@ -549,7 +550,9 @@ with the design artwork). The design review must fix two known weaknesses before
   dashboard. Restarting or upgrading one at a time refuses no requests (as today). The only
   exception is the upgrade from 1.x to the next major version: requests to model and MCP servers,
   also those of people who sign in, may be refused until both the companion and the gateway file
-  are changed.
+  are changed. The small deployment without an identity provider ([deploy/small](../../deploy/small/README.md))
+  starts with one instance and refuses requests while it is down, unless a second one is added; two
+  instances remain the recommendation for production.
 - **NFR-7** Data changes (prices, models, groups, budgets, roles, permissions) need no restart and
   apply on every instance within about a second.
 - **NFR-8** A failing price source, roll-up job or charging problem never affects request checks.
@@ -650,9 +653,9 @@ The owner's answers to the review questions, 2026-12-20.
 12. **Retention.** Request detail for a week, then daily, weekly and monthly roll-ups with
     retention per level, based on established practice (SPD-5, SPD-6).
 13. **Price granularity.** Per provider route, charged by the route that answered.
-14. **Unregistered models.** Refused; a model must be approved before it is served. No upgrade
-    from earlier releases is supported; a new deployment imports its settings file's models as
-    proposals.
+14. **Unregistered models.** Refused; a model must be approved before it is served. A new
+    deployment imports its settings file's models as proposals; an upgrade from 1.x keeps the
+    database (NFR-6).
 15. **Image platforms.** x86-64 and ARM64.
 16. **Acceptance.** Automated tests in the project's own continuous integration only, including
     real browser sign-in against Keycloak in the test stack and dashboard tests that capture

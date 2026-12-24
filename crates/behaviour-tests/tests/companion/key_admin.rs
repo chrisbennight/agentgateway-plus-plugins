@@ -1059,6 +1059,13 @@ async fn a_team_lists_its_people_and_its_keys() {
     let lead = deployment
         .key(json!({"name": "lead", "dashboard_role": "team_lead", "team": "blue"}))
         .await;
+    deployment
+        .admin_does(
+            "POST",
+            "/budgets",
+            json!({"owner": "user", "id": "key:new", "period": "day", "limit": "0"}),
+        )
+        .await;
     let person = "https://issuer.example#pat";
     deployment
         .database
@@ -1099,6 +1106,10 @@ async fn a_team_lists_its_people_and_its_keys() {
         listed["items"][3]["key"],
         json!({"blocked": false, "expires_at": null, "revoked_at": null})
     );
+    // A lead learns that a member's own budget is nearly used up, and nothing more about it: a
+    // key is no different from a person here.
+    assert_eq!(listed["items"][3]["near_limit"], true, "{listed}");
+
     // People and keys page as one list.
     let first = members("&limit=2").await;
     assert_eq!(ids(&first), [person, "key:gone"]);
@@ -1114,6 +1125,9 @@ async fn a_team_lists_its_people_and_its_keys() {
     };
     for path in ["/requests?user=key:new", "/spending?user=key:new"] {
         assert_eq!(read(path).await, StatusCode::OK, "{path}");
+    }
+    for path in ["/budgets?owner=user&owner_id=key:new", "/keys/new"] {
+        assert_eq!(read(path).await, StatusCode::FORBIDDEN, "{path}");
     }
     assert_eq!(
         read("/requests?user=key:elsewhere").await,
