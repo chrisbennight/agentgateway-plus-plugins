@@ -34,7 +34,7 @@ use deadpool_postgres::Pool;
 use crate::Error;
 use crate::check::identity::Caller;
 use crate::check::input::{CheckInput, Point};
-use crate::check::pipeline::{Identified, IdentityStage, Refusal};
+use crate::check::pipeline::{AfterSignIn, Identified, IdentityStage, Refusal};
 
 /// Creates the records of a user (`$1`), team (`$2`), and organization (`$3`), each optional,
 /// that do not exist yet, with the default budgets of each record created; returns whether the
@@ -197,7 +197,9 @@ impl<I: IdentityStage> IdentityStage for CallerRecords<I> {
         if check.point != Point::Gateway {
             return Ok(Identified::Caller(caller));
         }
-        let standing = record_caller(&self.pool, &caller).await?;
+        let standing = record_caller(&self.pool, &caller)
+            .await
+            .map_err(AfterSignIn)?;
         Ok(match standing.refusal() {
             None => Identified::Caller(caller),
             Some(refusal) => Identified::Blocked { caller, refusal },

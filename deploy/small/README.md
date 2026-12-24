@@ -133,7 +133,8 @@ budget and history.
 
 ## Add a model provider or an MCP server
 
-Both are edits to `gateway.yaml`, followed by a restart of the gateway.
+Both are edits to `gateway.yaml`, followed by
+[`docker compose up --wait --force-recreate agentgateway`](#apply-the-changes).
 
 ### An OpenAI-compatible model server
 
@@ -244,14 +245,18 @@ way:
 ```
 
 A server that needs a credential takes `policies: {backendAuth: {key: "$MY_SERVER_KEY"}}` beside
-`mcp`, with `MY_SERVER_KEY=` in `.env`. An `https` server also needs `backendTLS: {}` there.
-Callers see each tool as `<server>_<tool>`.
+`mcp`, with `MY_SERVER_KEY=` in `.env`. A server that takes a stored key must be reached over
+`https`, and its certificate checked: write `https://` in its `host` and add `backendTLS: {}` to
+those `policies`. Callers see each tool as `<server>_<tool>`.
 
-Restart the gateway:
+#### Apply the changes
 
-<!-- test: restart-gateway -->
+This applies every change to `gateway.yaml` and to `.env`. A restart of the container would keep
+the old settings.
+
+<!-- test: apply-gateway -->
 ```sh
-docker compose restart agentgateway
+docker compose up --wait --force-recreate agentgateway
 ```
 
 A key with **MCP tools** access lists the tools like this:

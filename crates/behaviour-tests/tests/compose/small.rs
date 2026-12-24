@@ -501,8 +501,8 @@ fn settings(deployment: &mut Deployment) {
 }
 
 /// Adds the model server, the KServe server and the MCP server to the gateway file from the
-/// guide's text, points their addresses and live voice at the test servers, and restarts the
-/// gateway as the guide says.
+/// guide's text, gives the MCP server a stored key from the environment file, points their
+/// addresses and live voice at the test servers, and applies the changes as the guide says.
 fn add_servers(deployment: &mut Deployment) {
     let local = deployment.guide.block("local-provider", "yaml");
     let kserve = deployment.guide.block("kserve-provider", "yaml");
@@ -519,6 +519,11 @@ fn add_servers(deployment: &mut Deployment) {
     );
     let tools = replaced(&tools, "my-mcp-server.example:3001", "memory-mcp:3001");
 
+    // The test's tool server is on a private network and speaks plain HTTP, so it can show only
+    // that the key in the environment file reaches the gateway, which does not start without it.
+    deployment.set("MY_SERVER_KEY", "a-key-for-the-test-server");
+    let tools = format!("{tools}        policies: {{backendAuth: {{key: \"$MY_SERVER_KEY\"}}}}\n");
+
     deployment.change("gateway.yaml", "      targets: []\n", &tools);
     let gateway = deployment.read("gateway.yaml");
     deployment.write("gateway.yaml", &format!("{gateway}\n{local}\n{kserve}"));
@@ -528,8 +533,7 @@ fn add_servers(deployment: &mut Deployment) {
         "    urlRewrite:\n      authority: {full: api.openai.com}\n    backendAuth: {key: \"$OPENAI_API_KEY\"}\n    backendTLS: {}\n  backends:\n  - host: api.openai.com:443\n",
         "    backendAuth: {key: \"$OPENAI_API_KEY\"}\n  backends:\n  - host: mock-model:8000\n",
     );
-    deployment.run("restart-gateway");
-    deployment.compose_ok(&["up", "--wait"]);
+    deployment.run("apply-gateway");
 }
 
 /// The status of a chat with `key`, and the answer.

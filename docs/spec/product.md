@@ -194,8 +194,8 @@ second" means every companion instance applies the change within two seconds, wi
   registry, is pending approval, or is disabled is refused at the gateway check with a reason the
   caller can read. A missing price is never a reason to refuse (see PRC-9).
 - **MDL-4** A new deployment imports the models in its settings file's groups, if any, once, as
-  proposals an admin approves. There is no upgrade path from earlier releases to preserve: nothing is in
-  production.
+  proposals an admin approves. An upgrade from 1.x keeps the database, with its models and their
+  approvals (NFR-6).
 - **MDL-5** The gateway's own routes stay in its configuration file. The dashboard shows models
   the gateway was asked for that the registry lacks, so the two cannot silently drift apart.
 
@@ -653,9 +653,9 @@ The owner's answers to the review questions, 2026-12-20.
 12. **Retention.** Request detail for a week, then daily, weekly and monthly roll-ups with
     retention per level, based on established practice (SPD-5, SPD-6).
 13. **Price granularity.** Per provider route, charged by the route that answered.
-14. **Unregistered models.** Refused; a model must be approved before it is served. No upgrade
-    from earlier releases is supported; a new deployment imports its settings file's models as
-    proposals.
+14. **Unregistered models.** Refused; a model must be approved before it is served. A new
+    deployment imports its settings file's models as proposals; an upgrade from 1.x keeps the
+    database (NFR-6).
 15. **Image platforms.** x86-64 and ARM64.
 16. **Acceptance.** Automated tests in the project's own continuous integration only, including
     real browser sign-in against Keycloak in the test stack and dashboard tests that capture

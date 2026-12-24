@@ -2,8 +2,8 @@
 # API keys and no identity provider. README.md beside this file is the guide.
 #
 # THIS IS THE ONE FILE YOU EDIT to add a model provider or an MCP server. Model providers go at
-# the end of the file and MCP servers under `targets`. After an edit, run
-# `docker compose restart agentgateway`.
+# the end of the file and MCP servers under `targets`. After an edit of this file or of .env, run
+# `docker compose up --wait --force-recreate agentgateway`.
 #
 # A name written with a dollar sign is replaced by that environment variable, also in comments,
 # and agentgateway does not start while one is not set. Every variable in the environment file

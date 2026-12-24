@@ -108,6 +108,19 @@ pub enum Identified {
     },
 }
 
+/// A failure of the identity stage after the sign-in named the caller. It is recorded like any
+/// other, unlike a sign-in that failed.
+#[derive(Debug)]
+pub struct AfterSignIn(pub Error);
+
+impl std::fmt::Display for AfterSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for AfterSignIn {}
+
 /// What a request is for: which check, the model, and its server group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target<'a> {
@@ -469,10 +482,16 @@ where
         }
 
         // Without a verified token, a credential names nobody until it has been looked up, so a
-        // refusal before then, for an unknown key or a lookup that failed, is only counted.
+        // refusal before then, for an unknown key or a lookup that failed, is only counted. A
+        // failure after the lookup named the caller is recorded.
         let unnamed = input.token.is_none() && input.credentials.sent();
         let identified = self.identity.identify(input).await;
-        *counted_only = unnamed && matches!(identified, Ok(Identified::Refused(_)) | Err(_));
+        *counted_only = unnamed
+            && match &identified {
+                Ok(Identified::Refused(_)) => true,
+                Err(error) => !error.is::<AfterSignIn>(),
+                Ok(_) => false,
+            };
         let (caller, blocked) = match identified.map_err(failure(Stage::Identity))? {
             Identified::Caller(caller) => (caller, None),
             Identified::Refused(refusal) => return Ok(Answer::Refuse(refusal)),
@@ -1063,6 +1082,32 @@ mod tests {
         assert_eq!(outcome.outcome, CheckOutcome::Failed, "still counted");
         assert_eq!(outcome.failed_stage, Some(Stage::Identity));
         assert_eq!(log.records().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_key_that_was_looked_up_is_recorded_when_its_records_fail() {
+        let sent = CREDENTIAL_HEADERS.map(|name| (name.to_owned(), "a-key".to_owned()));
+        let log = Log::default();
+        let mut check = gateway_check("/v1/chat/completions", Some("model-a"));
+        check.credentials = crate::check::input::Credentials::read(&HashMap::from(sent));
+        // The sign-in names the caller, and no database answers for the caller's records.
+        let database: tokio_postgres::Config =
+            "postgres://nobody@127.0.0.1:1/none".parse().expect("url");
+        let fakes = pipeline(&log, &[]);
+        let pipeline = Pipeline {
+            identity: crate::callers::CallerRecords {
+                sign_in: fakes.identity,
+                pool: crate::db::pool(database, 1).expect("pool"),
+            },
+            routing: fakes.routing,
+            policy: fakes.policy,
+            budget: fakes.budget,
+            audit: fakes.audit,
+        };
+        let outcome = pipeline.check(&check, now()).await;
+        assert_eq!(refusal(&outcome).status, 503);
+        assert_eq!(outcome.failed_stage, Some(Stage::Identity));
+        assert_eq!(log.records().len(), 1);
     }
 
     #[tokio::test]
