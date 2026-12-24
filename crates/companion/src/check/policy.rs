@@ -12,13 +12,10 @@
 //!
 //! Each question is one AuthZEN evaluation request, built from the caller and the target:
 //!
-//! - **Subject**: type `user`. A caller with an access token is `issuer#subject`, the same user
-//!   the audit log and the budgets name. agentgateway passes on an API key's metadata but nothing
-//!   that identifies the key itself, and every key names its team, so a caller with an API key is
-//!   `apikey:<team>`: all keys of one team are one subject, and policies should allow keys by
-//!   team (`principal in Team::"..."`). Token users never have that form, because an issuer is a
-//!   URL. The properties are `team` and `organization` when the caller has them, and `roles`
-//!   (possibly empty).
+//! - **Subject**: type `user`, with the id the audit log and the budgets name: `issuer#subject`
+//!   for a person and `key:<name>` for an API key. Neither can take the other's form, because an
+//!   issuer is a URL. The properties are `kind` (`person` or `key`), `team` and `organization`
+//!   when the caller has them, and `roles` (possibly empty).
 //! - **Action**, from the request path (see [`action_for_path`]): `/v1/chat/completions` is
 //!   `chat`, `/v1/responses` (the Responses API) is `responses`, `/v1/embeddings` is
 //!   `embeddings`, audio uses `speech` or `transcribe`, `/v1/messages` is `messages`, a KServe inference
@@ -39,9 +36,8 @@
 //!
 //! # MCP tools
 //!
-//! A tool call is asked about with the same subject, except that a named API key is
-//! `key:<team>#<name>`, so a policy can permit one key as well as its team; the tool as the action (its name as the
-//! server knows it), the resource `{"type": "mcp_server", "id": <server>}`, and the call's
+//! A tool call is asked about with the same subject, the tool as the action (its
+//! name as the server knows it), the resource `{"type": "mcp_server", "id": <server>}`, and the call's
 //! arguments as the context's `input` (see [`tool_call_request`]). A tool list asks, in batches,
 //! whether each tool could be permitted: the same questions without a context (see
 //! [`tool_listing_request`]). The Cedar policy service's README describes how it decides both.
@@ -59,7 +55,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::Error;
-use crate::check::identity::{API_KEY_SUBJECT_PREFIX, Caller, CallerKind};
+use crate::check::identity::{Caller, CallerKind};
 use crate::check::input::Point;
 use crate::check::pipeline::{
     PolicyDecision, PolicyStage, Refusal, Target, Verdict, WrongArgument,
@@ -581,14 +577,16 @@ pub fn tool_listing_request(caller: &Caller, tools: &[(String, String)]) -> Resu
 
 /// The AuthZEN subject for `caller` (see the module documentation).
 fn subject(caller: &Caller) -> Result<Value, Error> {
-    let id = match (caller.kind, &caller.user, &caller.team) {
-        // A token user, or a named key on an MCP request.
-        (_, Some(user), _) => user.clone(),
-        (CallerKind::ApiKey, None, Some(team)) => format!("{API_KEY_SUBJECT_PREFIX}{team}"),
-        // The identity stage never lets such a caller through; refuse rather than guess.
-        _ => return Err("the caller has no user or team to ask the policy service about".into()),
+    // Sign-in names every caller; refuse rather than guess about one it did not.
+    let Some(id) = &caller.user else {
+        return Err("the caller has no id to ask the policy service about".into());
+    };
+    let kind = match caller.kind {
+        CallerKind::Token => "person",
+        CallerKind::ApiKey => "key",
     };
     let mut subject = Map::new();
+    subject.insert("kind".to_owned(), json!(kind));
     if let Some(team) = &caller.team {
         subject.insert("team".to_owned(), json!(team));
     }
@@ -781,7 +779,7 @@ mod tests {
     fn api_key() -> Caller {
         Caller {
             kind: CallerKind::ApiKey,
-            user: None,
+            user: Some("key:ci".to_owned()),
             team: Some("batch".to_owned()),
             org: None,
             roles: Vec::new(),
@@ -847,7 +845,8 @@ mod tests {
             list_request(&alice(), &models()).expect("request"),
             json!({
                 "subject": {"type": "user", "id": "https://issuer#alice", "properties": {
-                    "team": "ml-platform", "organization": "acme", "roles": ["researcher"],
+                    "kind": "person", "team": "ml-platform", "organization": "acme",
+                    "roles": ["researcher"],
                 }},
                 "action": {"name": "list"},
                 "evaluations": [
@@ -1060,7 +1059,8 @@ mod tests {
             request,
             json!({
                 "subject": {"type": "user", "id": "https://issuer#alice", "properties": {
-                    "team": "ml-platform", "organization": "acme", "roles": ["researcher"],
+                    "kind": "person", "team": "ml-platform", "organization": "acme",
+                    "roles": ["researcher"],
                 }},
                 "action": {"name": "infer"},
                 "resource": {"type": "model", "id": "fraud-detector", "properties": {
@@ -1078,27 +1078,31 @@ mod tests {
     }
 
     #[test]
-    fn an_api_key_caller_is_its_team() {
-        let request = evaluation_request(
-            &api_key(),
-            "chat",
-            "general-chat",
-            "general",
-            &Point::Gateway,
-        )
-        .expect("request");
+    fn an_api_key_caller_is_itself_in_a_team_or_in_none() {
+        let subject = |caller: &Caller| {
+            evaluation_request(caller, "chat", "general-chat", "general", &Point::Gateway)
+                .map(|request| request["subject"].clone())
+        };
         assert_eq!(
-            request["subject"],
-            json!({"type": "user", "id": "apikey:batch", "properties": {
-                "team": "batch", "roles": [],
+            subject(&api_key()).expect("request"),
+            json!({"type": "user", "id": "key:ci", "properties": {
+                "kind": "key", "team": "batch", "roles": [],
             }})
         );
-        let nobody = Caller {
+        let teamless = Caller {
             team: None,
             ..api_key()
         };
+        assert_eq!(
+            subject(&teamless).expect("request"),
+            json!({"type": "user", "id": "key:ci", "properties": {"kind": "key", "roles": []}})
+        );
+        let nobody = Caller {
+            user: None,
+            ..api_key()
+        };
         assert!(
-            evaluation_request(&nobody, "chat", "m", "g", &Point::Gateway).is_err(),
+            subject(&nobody).is_err(),
             "a caller with nothing to name is an error, never a guess"
         );
     }
@@ -1113,7 +1117,8 @@ mod tests {
             tool_call_request(&alice(), "files", "read", &arguments).expect("request"),
             json!({
                 "subject": {"type": "user", "id": "https://issuer#alice", "properties": {
-                    "team": "ml-platform", "organization": "acme", "roles": ["researcher"],
+                    "kind": "person", "team": "ml-platform", "organization": "acme",
+                    "roles": ["researcher"],
                 }},
                 "action": {"name": "read"},
                 "resource": {"type": "mcp_server", "id": "files"},

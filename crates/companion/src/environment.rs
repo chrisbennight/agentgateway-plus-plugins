@@ -43,7 +43,6 @@ pub(crate) const SETTINGS: &[(&str, Form)] = &[
     ("database.charge_pool_size", Form::Number),
     ("sign_in.model_resource", Form::Text),
     ("sign_in.mcp_resource", Form::Text),
-    ("sign_in.mcp_api_keys", Form::Switch),
     ("sign_in.claims.user", Form::Text),
     ("sign_in.claims.team", Form::Text),
     ("sign_in.claims.organization", Form::Text),

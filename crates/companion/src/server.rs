@@ -15,7 +15,7 @@ use crate::Error;
 use crate::audit::AuditLog;
 use crate::callers::CallerRecords;
 use crate::charging::Receiver;
-use crate::check::identity::SignInRule;
+use crate::check::identity::{ModelSignIn, SignInRule};
 use crate::check::pipeline::Pipeline;
 use crate::check::policy::ConfiguredPolicy;
 use crate::check::routing::ModelRouting;
@@ -29,7 +29,7 @@ use crate::models::ModelList;
 
 /// The pipeline the service runs.
 pub type ServicePipeline =
-    Pipeline<CallerRecords<SignInRule>, ConfiguredPolicy, LedgerBudgets, AuditLog>;
+    Pipeline<CallerRecords<ModelSignIn>, ConfiguredPolicy, LedgerBudgets, AuditLog>;
 
 /// A started service: where it listens, and the task that finishes when it stops.
 pub struct Started {
@@ -65,7 +65,10 @@ pub fn pipeline(
     routing.live_voice = config.live_voice.as_ref().map(|voice| voice.model.clone());
     Ok(Pipeline {
         identity: CallerRecords {
-            sign_in: SignInRule::from_config(config),
+            sign_in: ModelSignIn {
+                rule: SignInRule::from_config(config),
+                pool: pool.clone(),
+            },
             pool: pool.clone(),
         },
         routing,
@@ -428,10 +431,15 @@ pub async fn start_with_indexes(
             pipeline.policy.clone(),
             pipeline.audit.clone(),
         ));
-        // The MCP hook answers on the same address as the checks, deciding with the same
-        // sign-in rule, policy, and audit log.
+        // MCP requests are checked at the same address: first who is calling, by the route check,
+        // and then what they may do, by the hook.
+        let mcp_route = crate::mcp::route_check::RouteCheck::new(
+            &config,
+            pool.clone(),
+            pipeline.audit.clone(),
+            metrics.clone(),
+        );
         let mcp_hook = crate::mcp::McpHook {
-            sign_in: SignInRule::from_config(&config),
             standing: crate::mcp::Records {
                 pool: pool.clone(),
                 reviews: config.mcp.tool_reviews.clone(),
@@ -452,7 +460,11 @@ pub async fn start_with_indexes(
                     crate::mcp::wire::ExtMcpService::new(Arc::new(mcp_hook))
                         .max_message_bytes(config.mcp.max_message_bytes),
                 )
-                .add_service(CheckService::new(pipeline, metrics.clone()).into_server())
+                .add_service(
+                    CheckService::new(pipeline, metrics.clone())
+                        .with_mcp(mcp_route)
+                        .into_server(),
+                )
                 .serve_with_incoming_shutdown(
                     TcpIncoming::from(checks_listener).with_nodelay(Some(true)),
                     stopped(stop.clone()),

@@ -63,16 +63,23 @@ async fn failed_requests(page: &Browser, addresses: &mut Vec<String>) -> Vec<(St
 /// Opens every screen the sidebar offers, each of which must show without a refused request, and
 /// returns their addresses within the dashboard.
 async fn every_screen(page: &Browser, role: &str, addresses: &mut Vec<String>) -> Vec<String> {
-    let links = page
-        .script(
-            "return [...document.querySelectorAll('#sidebar a.nav-link')] \
-             .map(link => link.getAttribute('href'));",
-            json!([]),
-        )
-        .await;
+    // The sidebar fills once the page has heard who is signed in.
+    let mut links = Vec::new();
+    for _ in 0..150 {
+        let found = page
+            .script(
+                "return [...document.querySelectorAll('#sidebar a.nav-link')] \
+                 .map(link => link.getAttribute('href'));",
+                json!([]),
+            )
+            .await;
+        links = found.as_array().expect("links").clone();
+        if !links.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let links: Vec<String> = links
-        .as_array()
-        .expect("links")
         .iter()
         .map(|link| link.as_str().expect("an address").to_owned())
         .collect();

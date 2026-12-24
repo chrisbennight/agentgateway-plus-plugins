@@ -289,10 +289,17 @@ impl Deployment {
     }
 }
 
-/// A client that keeps no cookies and follows no redirect, so a test sees every answer.
+/// A client that keeps no cookies and follows no redirect, so a test sees every answer. It says
+/// what a browser says over https, so a page asks it for a key.
 fn browser() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "sec-fetch-site",
+        reqwest::header::HeaderValue::from_static("none"),
+    );
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
         .build()
         .expect("a client")
 }
@@ -396,7 +403,7 @@ async fn a_command_makes_an_admin_key_each_time_with_or_without_the_service() {
         count(
             &database,
             "SELECT count(*) FROM admin_changes
-             WHERE action = 'key.create' AND admin = 'command-line' AND interface = 'command'"
+             WHERE action = 'key.create' AND admin = 'command-line' AND interface = 'settings'"
         )
         .await,
         3
@@ -782,6 +789,63 @@ async fn a_session_ended_while_it_is_being_read_gets_nothing_new() {
     assert_eq!(answered.0, StatusCode::UNAUTHORIZED, "{}", answered.1);
 }
 
+/// A session that ends while its key is being looked up gets nothing from the lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_while_it_is_being_read_gets_nothing() {
+    let deployment = Deployment::start().await;
+    let secret = deployment
+        .key(json!({"name": "ending", "dashboard_role": "viewer"}))
+        .await;
+    let session = deployment.sign_in(0, &secret).await;
+
+    // Holds the lookup of the key, which comes after the session is read, until the session is
+    // over.
+    let mut held = deployment.database.pool.get().await.expect("connection");
+    let held = held.transaction().await.expect("transaction");
+    held.batch_execute("LOCK TABLE key_secrets IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("locked");
+    let (answered, ()) = tokio::join!(
+        deployment.send(0, With::Cookie(&session), "GET", "/me", None),
+        async {
+            deployment.wait_for_a_lock("key_secrets").await;
+            held.batch_execute(
+                "UPDATE sessions SET idle_expires_at = now(), expires_at = now()
+                 WHERE key_id = 'key:ending'",
+            )
+            .await
+            .expect("ended");
+            held.commit().await.expect("committed");
+        }
+    );
+    assert_eq!(answered.0, StatusCode::UNAUTHORIZED, "{}", answered.1);
+}
+
+/// A key with another dashboard role than at sign-in has ended its sessions, also when whoever
+/// changed the role left them in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_when_its_key_has_another_role_however_that_happened() {
+    let deployment = Deployment::start().await;
+    let secret = deployment
+        .key(json!({"name": "promoted", "dashboard_role": "viewer"}))
+        .await;
+    let session = deployment.sign_in(0, &secret).await;
+    deployment.me(&session).await;
+
+    let client = deployment.database.pool.get().await.expect("connection");
+    client
+        .execute(
+            "UPDATE users SET dashboard_role = 'admin' WHERE id = 'key:promoted'",
+            &[],
+        )
+        .await
+        .expect("changed");
+    deployment.assert_ended(&session, "another role").await;
+    // Signing in again gives the role the key has now.
+    let session = deployment.sign_in(0, &secret).await;
+    deployment.me(&session).await;
+}
+
 /// A change that began before a key expired, and finishes after, does not bring back the key's
 /// sessions with a later expiry.
 #[tokio::test(flavor = "multi_thread")]
@@ -797,10 +861,11 @@ async fn an_expiry_extended_too_late_brings_no_session_back() {
         .await;
     let version = deployment.version("lapsing").await;
 
-    // Holds the key's record, so the extension waits until the key has expired.
+    // Holds the keys' data revision, the last thing a change writes, so the extension has done
+    // all the rest and waits to finish until the key has expired.
     let mut held = deployment.database.pool.get().await.expect("connection");
     let held = held.transaction().await.expect("transaction");
-    held.batch_execute("SELECT 1 FROM users WHERE id = 'key:lapsing' FOR UPDATE")
+    held.batch_execute("SELECT 1 FROM data_revisions WHERE area = 'keys' FOR UPDATE")
         .await
         .expect("locked");
     let (_, ()) = tokio::join!(
@@ -810,7 +875,7 @@ async fn an_expiry_extended_too_late_brings_no_session_back() {
             json!({"version": version, "expires_at": null}),
         ),
         async {
-            deployment.wait_for_a_lock("users").await;
+            deployment.wait_for_a_lock("data_revisions").await;
             deployment.pass(&soon).await;
             held.commit().await.expect("released");
         }
@@ -820,25 +885,110 @@ async fn an_expiry_extended_too_late_brings_no_session_back() {
         .await;
 }
 
-/// Over plain HTTP to another computer a browser would not keep the session, so the sign-in page
-/// does not ask for a key that would cross the network for nothing.
+/// A session never lasts past an expiry its key has had since it began: neither one the key had
+/// at sign-in nor one set later is lengthened by a later expiry, or none.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_key_is_asked_for_over_plain_http() {
-    let database = Database::migrated().await;
-    let settings = config_with(
-        &database.url,
-        "[admin]\nresource = 'http://admin.example'\nlisten = '127.0.0.1:0'\n",
-    );
-    let instance = Instance::start(settings, &[]).await;
-    let response = browser()
-        .get(format!("{}/auth/sign-in", instance.admin()))
-        .send()
-        .await
-        .expect("answers");
-    assert_eq!(response.status(), StatusCode::OK);
+async fn a_later_expiry_does_not_lengthen_a_session() {
+    let deployment = Deployment::start().await;
+    for (name, expiry_at_sign_in) in [("set-before", true), ("set-after", false)] {
+        let secret = deployment
+            .key(json!({"name": name, "dashboard_role": "viewer"}))
+            .await;
+        let soon = deployment.in_seconds(4).await;
+        let expiring = json!({"expires_at": soon});
+        if expiry_at_sign_in {
+            deployment.change_key(name, expiring.clone()).await;
+        }
+        let session = deployment.sign_in(0, &secret).await;
+        if !expiry_at_sign_in {
+            deployment.change_key(name, expiring).await;
+        }
+        deployment
+            .change_key(name, json!({"expires_at": null}))
+            .await;
+        deployment.me(&session).await;
+        deployment.pass(&soon).await;
+        deployment.assert_ended(&session, name).await;
+        let fresh = deployment.sign_in(1, &secret).await;
+        deployment.me(&fresh).await;
+    }
+}
+
+/// A browser says nothing of `Sec-Fetch-Site` over plain HTTP to another computer, whatever the
+/// configured address, so the sign-in page asks it for no key: the key would cross the network
+/// for others to read.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_key_is_asked_for_over_an_unprotected_connection() {
+    let deployment = Deployment::start().await;
+    let plain = reqwest::Client::new();
+    for path in ["/dashboard", "/auth/sign-in", "/auth/signed-out"] {
+        let response = plain
+            .get(deployment.url(0, path))
+            .send()
+            .await
+            .expect("answers");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let page = response.text().await.expect("text");
+        assert!(page.contains("needs an https:// address"), "{path}: {page}");
+        assert!(!page.contains("<input"), "{path}: {page}");
+        let (_, page) = deployment.page(0, path, None).await;
+        assert!(page.contains("id=\"key\""), "{path}: {page}");
+    }
+}
+
+/// A form that cannot be read is not reported as a key that may not sign in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_that_cannot_be_read_is_not_a_refused_key() {
+    let deployment = Deployment::start().await;
+    let long = "x".repeat(8 * 1024);
+    let response = deployment.post_key(0, &long, Some(PUBLIC), None).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let page = response.text().await.expect("text");
-    assert!(page.contains("needs an https:// address"), "{page}");
-    assert!(!page.contains("<input"), "{page}");
+    assert!(page.contains("The form could not be read."), "{page}");
+    assert!(!page.contains("This key cannot sign in."), "{page}");
+}
+
+/// A sign-in that is stored still gives the browser its cookie when removing other, expired
+/// sessions then fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_cleanup_does_not_lose_the_new_session() {
+    let deployment = Deployment::start().await;
+    deployment.sign_in(0, &deployment.admin).await;
+    deployment
+        .database
+        .execute(
+            "UPDATE sessions SET idle_expires_at = now() - interval '1 minute';
+             CREATE FUNCTION no_cleanup() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'cannot remove'; END $$;
+             CREATE TRIGGER no_cleanup BEFORE DELETE ON sessions
+                 FOR EACH ROW EXECUTE FUNCTION no_cleanup()",
+        )
+        .await;
+    let session = deployment.sign_in(0, &deployment.admin).await;
+    deployment.me(&session).await;
+    assert_eq!(deployment.count("SELECT count(*) FROM sessions").await, 2);
+}
+
+/// The command refuses a name no key can have before it writes anything, also on a database no
+/// instance has started on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_with_a_bad_name_writes_nothing() {
+    let database = Database::empty().await;
+    let refused = companion::admin::keys::create_admin_key(
+        &settings(&database),
+        Some("not a name".to_owned()),
+    )
+    .await
+    .expect_err("refused");
+    assert!(refused.to_string().contains("name must be"), "{refused}");
+    assert_eq!(
+        count(
+            &database,
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"
+        )
+        .await,
+        0
+    );
 }
 
 /// A `team_lead` key reads its own team only, and none if it has no team.
@@ -1251,6 +1401,25 @@ async fn a_full_admin_key_needs_nobody_else() {
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     }
+    // Over MCP too, with an operation only the admin role may run.
+    let endpoint = format!("{}/mcp", deployment.instances[0].admin());
+    let made = McpClient::at(reqwest::Client::new(), endpoint, Some(&admin))
+        .call_tool(
+            "create_key",
+            json!({"body": {"name": "third", "dashboard_role": "admin"}}),
+        )
+        .await;
+    assert_eq!(made.result()["isError"], false, "{}", made.body);
+    assert_eq!(
+        count(
+            &deployment.database,
+            "SELECT count(*) FROM admin_changes WHERE target_id = 'key:third'
+             AND admin = 'key:first' AND interface = 'mcp'"
+        )
+        .await,
+        1
+    );
+
     let changed = count(
         &deployment.database,
         "SELECT count(*) FROM admin_changes WHERE admin = 'key:first' AND interface = 'api'",

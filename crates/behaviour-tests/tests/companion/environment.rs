@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use behaviour_tests::wait::poll_until;
 use companion::check::input::build::check_request;
-use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK, KEY_ENTRY, MODEL_ENTRY};
+use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK, MODEL_ENTRY};
 use envoy_types::ext_authz::v3::pb::HttpResponse;
 use envoy_types::pb::envoy::service::auth::v3::authorization_client::AuthorizationClient;
 use reqwest::StatusCode;
@@ -71,20 +71,17 @@ fn logged_address(log: &str, what: &str) -> String {
         .to_owned()
 }
 
-/// The status of the gateway check of a chat request for `model`, and the refusal's type.
-async fn gateway_check(address: &str, model: &str) -> (i32, String) {
+/// The status of the gateway check of a chat request for `model` with the API key `secret`, and
+/// the refusal's type.
+async fn gateway_check(address: &str, secret: &str, model: &str) -> (i32, String) {
     let mut checks = AuthorizationClient::connect(format!("http://{address}"))
         .await
         .expect("connect");
-    let metadata = [
-        (KEY_ENTRY, json!({"apiKey": {"team": "blue"}})),
-        (MODEL_ENTRY, json!({"model": model})),
-    ];
     let request = check_request(
         &[(CHECK_CONTEXT, GATEWAY_CHECK)],
         "/v1/chat/completions",
-        &[],
-        &metadata,
+        &[("authorization", &format!("Bearer {secret}"))],
+        &[(MODEL_ENTRY, json!({"model": model}))],
     );
     let answer = checks.check(request).await.expect("answered").into_inner();
     match answer.http_response.expect("an HTTP answer") {
@@ -103,7 +100,8 @@ async fn gateway_check(address: &str, model: &str) -> (i32, String) {
 }
 
 /// The database, the admin interface's address and a key are all it takes: the service starts with
-/// no model groups, and the key the command made creates one.
+/// no model groups, the key the command made creates one, and a key it issues signs in model
+/// requests.
 #[tokio::test(flavor = "multi_thread")]
 async fn environment_variables_alone_start_a_deployment_an_admin_key_can_set_up() {
     let database = Database::empty().await;
@@ -143,12 +141,6 @@ async fn environment_variables_alone_start_a_deployment_an_admin_key_can_set_up(
     let admin = logged_address(&started, "admin interface listening");
     let checks = logged_address(&started, "check service listening");
 
-    // With no model groups, a model request is refused for what it is.
-    assert_eq!(
-        gateway_check(&checks, "model-a").await,
-        (403, "model_not_registered".to_owned())
-    );
-
     let (succeeded, secret, errors) = run(&["--create-admin-key", "first"], &variables).await;
     assert!(succeeded, "{errors}");
     let secret = secret.trim();
@@ -184,6 +176,22 @@ async fn environment_variables_alone_start_a_deployment_an_admin_key_can_set_up(
         serde_json::from_str::<Value>(&text).expect("JSON")["items"].clone()
     };
     assert_eq!(groups().await, json!([]));
+    let issued = http
+        .post(format!("http://{admin}{}/keys", companion::admin::API))
+        .bearer_auth(secret)
+        .json(&json!({"name": "app"}))
+        .send()
+        .await
+        .expect("the admin API answers");
+    assert_eq!(issued.status(), StatusCode::CREATED);
+    let issued = issued.text().await.expect("body");
+    let issued: Value = serde_json::from_str(&issued).expect("JSON");
+    let app = issued["secret"].as_str().expect("a secret");
+    // With no model groups, a model request is refused for what it is.
+    assert_eq!(
+        gateway_check(&checks, app, "model-a").await,
+        (403, "model_not_registered".to_owned())
+    );
     let created = http
         .post(format!(
             "http://{admin}{}/model-groups",

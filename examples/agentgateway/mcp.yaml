@@ -46,9 +46,10 @@ gateways:
       request:
         set:
           x-agw-plus-mcp-method: "coalesce(json(request.body).method, '')"
-# There are four routes on one address: `tools` for callers with a token, `tools-api-key` for callers
-# with an API key, and for each of them a second route that takes only the tool calls. The second
-# takes its sign-in, checks and servers from the first by reference, so change them in the first.
+# There are two routes on one address: `tools`, and `tool-calls` for the tool calls alone. They
+# differ in how long they wait and in what they do with answers, which agentgateway sets for each
+# route. The second takes its sign-in, checks and servers from the first by reference, so change
+# them in the first.
 routes:
 # The check relay's only route: every check to a companion instance that answers. A check is tried
 # again on another instance, after 25 milliseconds, when the connection to one fails (refused, not
@@ -71,7 +72,7 @@ routes:
       http: {version: HTTP/2.0}
       tcp: {connectTimeout: 50ms}
       health: {eviction: {duration: 2s}}
-# People and programs that sign in with the identity provider and send an access token.
+# Callers send an access token from the identity provider, or an API key in `x-api-key`.
 - name: tools
   matches:
   - path: {exact: /mcp}
@@ -84,8 +85,13 @@ routes:
   - {path: {exact: /.well-known/oauth-authorization-server/mcp/token}, method: POST}
   - {path: {exact: /.well-known/oauth-authorization-server/mcp/client-registration}, method: POST}
   policies:
+    # Without an identity provider, remove `mcpAuthentication` from both routes and the addresses
+    # under /.well-known above, and leave `mcp_resource` out of companion.toml. Then only API keys
+    # work, and clients can also send them as `Authorization: Bearer`.
     mcpAuthentication: &sign-in
-      mode: strict
+      # A token that is not valid is refused here. A request without one goes on to the check below,
+      # which accepts an API key and refuses anything else.
+      mode: optional
       issuer: https://identity.example.test
       jwks: {url: https://identity.example.test/jwks}
       resourceMetadata:
@@ -98,6 +104,22 @@ routes:
       # identifier in its tokens, such as a client ID, add it here and to `mcp_audiences` of the
       # issuer in companion.toml.
       audiences: [*resource]
+    # The companion finds out who is calling, and refuses a request that has no valid token or key
+    # or has both. It removes the token or key, so neither reaches a server.
+    extAuthz: &who
+      host: 127.0.0.1:9001
+      # When the companion cannot answer, refuse the request, with a status that clients do not
+      # take for a failed sign-in.
+      failureMode: {denyWithStatus: 503}
+      policies:
+        http: {requestTimeout: 2s}
+      protocol:
+        grpc:
+          context: {check: mcp}
+          metadata:
+            agw-plus-token: "{'claims': jwt}"
+            agw-plus-token-type: |-
+              {'typ': unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ}
     # Every request here has passed sign-in. agentgateway answers GET and DELETE on /mcp with 405,
     # because there are no sessions, and `directResponse` below answers every POST that no server
     # should see. A refusal here is a 403, which clients take for a failed sign-in.
@@ -188,7 +210,7 @@ routes:
           # without that server's own sign-in challenge.
           refused: |-
             response.code in [401, 403] &&
-            !(coalesce(proxy.error.reason, '') in ['JwtAuth', 'APIKeyAuth', 'Authorization'])
+            !(coalesce(proxy.error.reason, '') in ['JwtAuth', 'ExtAuth', 'Authorization'])
         set:
           ":status": "metadata.refused ? 502 : response.code"
           content-type: "metadata.refused ? 'application/json' : response.headers['content-type']"
@@ -214,9 +236,8 @@ routes:
         failureMode: failClosed
         methods: {tools/call: request}
         metadata: &metadata
-          claims: jwt
-          apiKey: apiKey
-          tokenType: 'unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ'
+          # The caller, as the check above answered it.
+          identity: extauthz.identity
           # Tells the companion about `prefixMode: always` below. Set both or neither.
           namesPrefixed: 'true'
         policies:
@@ -255,6 +276,8 @@ routes:
       failureMode: failOpen
       targets:
       - name: docs
+        # Token exchange needs a person's token, so callers with an API key do not get this server.
+        condition: jwt != null
         mcp: {host: http://docs:8080/mcp}
         policies:
           backendAuth:
@@ -264,8 +287,7 @@ routes:
               policies: {backendTLS: {}}
               subjectToken: {source: {expression: jwt.rawToken.unredacted()}}
               audiences: [docs-audience]
-      - &tickets
-        name: tickets
+      - name: tickets
         mcp: {host: https://tickets.example.test/mcp}
         policies:
           backendTLS: {root: /etc/agentgateway/tickets.crt}
@@ -278,6 +300,7 @@ routes:
       value: {exact: tools/call}
   policies:
     mcpAuthentication: *sign-in
+    extAuthz: *who
     authorization: *transport
     directResponse: *gateway-answers
     mcpGuardrails: *checks
@@ -298,7 +321,7 @@ routes:
           # The server that failed and its status, or null.
           failure: |-
             response.code >= 400 && coalesce(metadata.server, '') != '' &&
-            !(coalesce(proxy.error.reason, '') in ['JwtAuth', 'APIKeyAuth']) &&
+            !(coalesce(proxy.error.reason, '') in ['JwtAuth', 'ExtAuth']) &&
             !('mcp-session-id' in request.headers) && coalesce(json(request.body).id, null) != null &&
             !(response.code in [400, 422] &&
               coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28' &&
@@ -329,54 +352,3 @@ routes:
       # How long a tool may take to begin its answer. Without this, agentgateway stops at 10 s.
       http: {requestTimeout: 600s}
     mcp: *servers
-# Callers that send an API key in `x-api-key`. No key works until you add one to `keys` here and set
-# `mcp_api_keys = true` under [sign_in] in companion.toml.
-- name: tools-api-key
-  matches:
-  - path: {exact: /mcp}
-    headers: [{name: x-api-key, value: {regex: ".*"}}]
-  policies:
-    apiKey: &keys
-      mode: strict
-      location: {header: {name: x-api-key}}
-      # One entry for each key. Policies can permit the team, or this key alone as
-      # `key:<team>#<name>`. The README shows how to make the hash.
-      #   - keyHash: sha256:<digest of the key>
-      #     metadata: {team: support, name: ticket-bot}
-      keys: []
-    # A token sent beside a key is not used, and must not reach a server.
-    requestHeaderModifier: &no-token {remove: [authorization]}
-    authorization: *transport
-    directResponse: *gateway-answers
-    transformations: *list-answers
-    mcpGuardrails: *checks
-    timeout: *list-silence
-  backends:
-  - policies: *list-limit
-    mcp: &key-servers
-      statefulMode: stateless
-      prefixMode: always
-      failureMode: failOpen
-      # The servers that keys can use: mark an entry above with `&name` and list it here as
-      # `*name`. Any server with a stored credential, or none, can be here. Only servers with token
-      # exchange, such as docs, cannot: that needs a user's token.
-      targets:
-      - *tickets
-- name: tool-calls-api-key
-  matches:
-  # A tool call with a key fits the two routes above as well. This one matches both headers, so it
-  # takes the call.
-  - path: {exact: /mcp}
-    headers:
-    - {name: x-api-key, value: {regex: ".*"}}
-    - {name: x-agw-plus-mcp-method, value: {exact: tools/call}}
-  policies:
-    apiKey: *keys
-    requestHeaderModifier: *no-token
-    authorization: *transport
-    directResponse: *gateway-answers
-    mcpGuardrails: *checks
-    transformations: *failed-server
-  backends:
-  - policies: *call-limit
-    mcp: *key-servers

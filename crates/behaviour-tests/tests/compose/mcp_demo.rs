@@ -10,7 +10,7 @@ fn read(path: &str) -> Yaml {
     YamlLoader::load_from_str(&text).expect("YAML").remove(0)
 }
 
-/// The demo's gateway file has its own servers, sign-in addresses and key. The rest is the example
+/// The demo's gateway file has its own servers and sign-in addresses. The rest is the example
 /// for a real deployment, so what the demo shows also holds there.
 #[test]
 fn the_demo_gateway_works_like_the_example() {
@@ -46,7 +46,7 @@ fn the_demo_gateway_works_like_the_example() {
         for policy in names(example) {
             let policy = policy.as_str().expect("a name");
             let [demo, example] =
-                [demo, example].map(|route| without_addresses_and_keys(&route["policies"][policy]));
+                [demo, example].map(|route| without_addresses(&route["policies"][policy]));
             assert_eq!(demo, example, "{name} {policy}");
         }
         // Everything but the servers themselves.
@@ -119,15 +119,15 @@ fn check_port_only(part: &Yaml) -> Yaml {
     }
 }
 
-/// A route's policy without what differs for sign-in: the addresses and the API keys.
-fn without_addresses_and_keys(policy: &Yaml) -> Yaml {
+/// A route's policy without the sign-in addresses, which differ.
+fn without_addresses(policy: &Yaml) -> Yaml {
     let Yaml::Hash(entries) = policy else {
         return policy.clone();
     };
-    let differs = ["issuer", "jwks", "resource", "audiences", "keys"];
+    let differs = ["issuer", "jwks", "resource", "audiences"];
     let same = entries
         .iter()
         .filter(|(name, _)| !name.as_str().is_some_and(|name| differs.contains(&name)))
-        .map(|(name, value)| (name.clone(), without_addresses_and_keys(value)));
+        .map(|(name, value)| (name.clone(), without_addresses(value)));
     Yaml::Hash(same.collect())
 }

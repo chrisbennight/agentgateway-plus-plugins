@@ -15,10 +15,7 @@ use behaviour_tests::kserve::KServeServer;
 use behaviour_tests::model_server::ModelServer;
 use behaviour_tests::wait::poll_until;
 use companion::charging::REQUEST_ID_ATTRIBUTE;
-use companion::check::input::{
-    CHECK_CONTEXT, GATEWAY_CHECK, KEY_ENTRY, MODEL_ENTRY, SERVER_CONTEXT, TOKEN_ENTRY,
-    TOKEN_TYPE_ENTRY,
-};
+use companion::check::input::{CHECK_CONTEXT, GATEWAY_CHECK, SERVER_CONTEXT};
 use companion::config::{CedarSettings, Config, Policy};
 use companion::{MODEL_GROUP_HEADER, REQUEST_ID_HEADER};
 use reqwest::StatusCode;
@@ -27,7 +24,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::policy::PolicyService;
-use crate::support::Database;
+use crate::support::{Database, check_metadata};
 
 const MODEL_RESOURCE: &str = "http://127.0.0.1:3000";
 const CHAT_MODEL: &str = "general-chat";
@@ -38,24 +35,13 @@ const KSERVE_GROUP: &str = "kserve-fraud";
 const KSERVE_SERVER: &str = "kserve-fraud-primary";
 const INFER_PATH: &str = "/v2/models/fraud-detector/infer";
 
-/// The token type header, read from the raw token, as the example configuration sends it.
-const TOKEN_TYPE_EXPRESSION: &str =
-    r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
-
 /// An `extAuthz` policy calling the companion service as the example configuration does.
 pub(crate) fn check_policy(host: &str, context: Value, model: &str) -> Value {
+    let metadata = check_metadata(&context, &format!("{{'model': {model}}}"));
     json!({
         "host": host,
         "failureMode": "deny",
-        "protocol": {"grpc": {
-            "context": context,
-            "metadata": {
-                MODEL_ENTRY: format!("{{'model': {model}}}"),
-                TOKEN_ENTRY: "{'claims': jwt}",
-                TOKEN_TYPE_ENTRY: format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}"),
-                KEY_ENTRY: "{'apiKey': apiKey}",
-            },
-        }},
+        "protocol": {"grpc": {"context": context, "metadata": metadata}},
         "policies": {"http": {"requestTimeout": "2s"}},
     })
 }

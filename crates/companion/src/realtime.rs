@@ -2,9 +2,13 @@
 //! against the approved session before its completion is returned to the caller.
 use crate::{
     Error,
+    check::{
+        identity::{Api, Caller, CallerKind, key_caller},
+        pipeline::Refusal,
+    },
     config::Config,
     ledger::{self, Report, Usage},
-    metrics::Metrics,
+    metrics::{Metrics, Stage},
     period::Zone,
     prices::PriceCatalog,
 };
@@ -21,6 +25,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -262,7 +267,67 @@ impl Relay {
     }
 }
 
+/// A database read of a session check, which may not hold the session longer than this.
+async fn bounded<T, E: Into<Error>>(
+    read: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, Error> {
+    tokio::time::timeout(Duration::from_secs(3), read)
+        .await?
+        .map_err(Into::into)
+}
+
+fn budgets_changed() -> Refusal {
+    Refusal::new(
+        409,
+        "budget_changed",
+        "Budgets changed. Reconnect to start a new session.",
+        "budget period or membership changed",
+    )
+}
+
+fn key_changed() -> Refusal {
+    Refusal::new(
+        409,
+        "key_changed",
+        "This API key's team, organization or roles changed. Reconnect to start a new session.",
+        "the API key's team, organization or roles changed",
+    )
+}
+
 impl Session {
+    /// What now stops the session's caller: a blocked user or team; a key that was revoked or
+    /// blocked, has expired or may no longer use models; and a key moved to another team or
+    /// organization, or given other roles. The access rules were asked about the key as it was,
+    /// and its responses are charged to the owners it had.
+    async fn caller_refusal(&self, r: &Relay) -> Result<Option<Refusal>, Error> {
+        let Some(user) = self.owners.user.as_deref() else {
+            return Ok(None);
+        };
+        // The order roles are saved in means nothing to the access rules.
+        let held = |roles: &[String]| roles.iter().cloned().collect::<BTreeSet<_>>();
+        if let Some(key) = crate::keys::by_id(&r.pool, user).await? {
+            let (now, refusal) = key_caller(key, Api::Model);
+            if refusal.is_some() {
+                return Ok(refusal);
+            }
+            if now.team != self.owners.team
+                || now.org != self.owners.org
+                || self.approval.roles.as_deref().map(held) != Some(held(&now.roles))
+            {
+                return Ok(Some(key_changed()));
+            }
+        }
+        // A blocked user or team, whichever way the caller signed in.
+        let caller = Caller {
+            kind: CallerKind::Token,
+            user: Some(user.to_owned()),
+            team: self.owners.team.clone(),
+            org: self.owners.org.clone(),
+            roles: Vec::new(),
+        };
+        Ok(crate::callers::standing(&r.pool, &caller).await?.refusal())
+    }
+
     // An intervening charge or reset can invalidate the earlier approval. Append
     // that decision under the original request so request history shows the refusal.
     async fn audit_refusal(
@@ -284,17 +349,18 @@ impl Session {
             .await
     }
 
-    async fn refusal(
-        &self,
-        r: &Relay,
-    ) -> Result<(Option<crate::check::pipeline::Refusal>, Vec<i64>), Error> {
+    async fn refusal(&self, r: &Relay) -> Result<(Option<Refusal>, Vec<i64>), (Stage, Error)> {
         let now = ledger::epoch_seconds(SystemTime::now());
-        let budgets = tokio::time::timeout(
-            Duration::from_secs(3),
-            ledger::budgets_for(&r.pool, &self.owners, now, &r.zone),
-        )
-        .await??;
+        let budgets = bounded(ledger::budgets_for(&r.pool, &self.owners, now, &r.zone))
+            .await
+            .map_err(|error| (Stage::Budget, error))?;
         let ids = budgets.iter().map(|b| b.id).collect();
+        let caller = bounded(self.caller_refusal(r))
+            .await
+            .map_err(|error| (Stage::Identity, error))?;
+        if let Some(refusal) = caller {
+            return Ok((Some(refusal), ids));
+        }
         if let Some(budget) = budgets
             .iter()
             .filter(|b| b.used_up())
@@ -307,17 +373,7 @@ impl Session {
                 self.budget_ids.contains(&b.id)
                     && (b.period_start..b.period_end).contains(&self.start)
             });
-        Ok((
-            (!unchanged).then(|| {
-                crate::check::pipeline::Refusal::new(
-                    409,
-                    "budget_changed",
-                    "Budgets changed. Reconnect to start a new session.",
-                    "budget period or membership changed",
-                )
-            }),
-            ids,
-        ))
+        Ok(((!unchanged).then(budgets_changed), ids))
     }
 
     async fn checked_refusal(
@@ -325,15 +381,22 @@ impl Session {
         relay: &Relay,
     ) -> Result<Option<crate::check::pipeline::Refusal>, Error> {
         let started = std::time::Instant::now();
-        use crate::metrics::{CheckOutcome, Point, Stage};
+        use crate::metrics::{CheckOutcome, Point};
         let (decision, ids, outcome) = match self.refusal(relay).await {
             Ok((decision, ids)) => (decision, Some(ids), CheckOutcome::Refused),
-            Err(_) => {
-                relay.metrics.count_stage_error(Stage::Budget);
+            Err((stage, error)) => {
+                tracing::warn!(
+                    stage = stage.name(),
+                    error = %crate::db::describe_any(&error),
+                    request_id = %self.id,
+                    "a check of an open realtime session failed; ending it"
+                );
+                relay.metrics.count_stage_error(stage);
                 (
-                    Some(crate::check::pipeline::Refusal::failed(
-                        "realtime budget check failed",
-                    )),
+                    Some(Refusal::failed(&format!(
+                        "the realtime {} check failed",
+                        stage.name()
+                    ))),
                     None,
                     CheckOutcome::Failed,
                 )

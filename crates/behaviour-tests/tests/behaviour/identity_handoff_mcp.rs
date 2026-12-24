@@ -369,6 +369,80 @@ async fn an_mcp_caller_cannot_supply_or_replace_the_identity() {
     assert_eq!(check.check_count(), checks, "the check was asked");
 }
 
+/// A refusal by the route check reaches the caller with its status, body and headers, so the check
+/// can tell a client where to sign in. The addresses a client needs for that are answered before
+/// the route check, which is not asked about any of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_route_check_can_start_a_sign_in() {
+    const SIGN_IN_PATH: &str = "/.well-known/oauth-authorization-server/mcp";
+    const CHALLENGE: &str = "Bearer resource_metadata=\"https://mcp.example.test/.well-known/oauth-protected-resource/mcp\"";
+    let issuer = TokenIssuer::start().await.expect("start issuer");
+    let alpha = McpServer::with_transport("alpha", &["search"], Transport::Dual)
+        .await
+        .expect("start alpha");
+    let check = ExtAuthzServer::start_answering(|_| Decision::DenyWithHeaders {
+        status: 401,
+        body: "sign in first".to_owned(),
+        headers: vec![("www-authenticate".to_owned(), CHALLENGE.to_owned())],
+    })
+    .await
+    .expect("start check service");
+    let hook = ExtMcpServer::start().await.expect("start policy service");
+    let mut config = mcp_config(&[&alpha], mcp_policies(&issuer, &check, &hook));
+    if let Some(matches) = config["routes"][0]["matches"].as_array_mut() {
+        for path in ["", "/authorize", "/token", "/client-registration"] {
+            matches.push(json!({"path": {"exact": format!("{SIGN_IN_PATH}{path}")}}));
+        }
+    }
+    let gateway = Gateway::start(config).await.expect("start gateway");
+
+    for version in OLDER_VERSIONS {
+        let mut client = McpClient::older(&gateway, None, version);
+        for answer in [client.initialize().await, client.list_tools().await] {
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(answer.header("www-authenticate"), Some(CHALLENGE));
+            assert_eq!(answer.body, "sign in first");
+        }
+    }
+    let refused = McpClient::stateless(&gateway, None)
+        .call_tool("alpha_search", json!({}))
+        .await;
+    assert_eq!(refused.header("www-authenticate"), Some(CHALLENGE));
+
+    let checks = check.check_count();
+    let ask = |method: Method, path: String| {
+        let request = gateway
+            .client()
+            .request(method, gateway.url(&path))
+            .json(&json!({"redirect_uris": ["http://127.0.0.1/callback"]}));
+        async move { request.send().await.expect("answered").status() }
+    };
+    for (method, path, status) in [
+        (Method::GET, METADATA_PATH.to_owned(), StatusCode::OK),
+        (Method::GET, SIGN_IN_PATH.to_owned(), StatusCode::OK),
+        // Used only with a provider that needs them. Without one, both answer with the metadata.
+        (
+            Method::GET,
+            format!("{SIGN_IN_PATH}/authorize"),
+            StatusCode::OK,
+        ),
+        (
+            Method::POST,
+            format!("{SIGN_IN_PATH}/token"),
+            StatusCode::OK,
+        ),
+        (
+            Method::POST,
+            format!("{SIGN_IN_PATH}/client-registration"),
+            StatusCode::CREATED,
+        ),
+    ] {
+        assert_eq!(ask(method, path.clone()).await, status, "{path}");
+    }
+    assert_eq!(check.check_count(), checks, "the check was asked");
+    assert!(alpha.requests().is_empty());
+}
+
 /// How many timed calls of each kind.
 const SAMPLES: usize = 500;
 

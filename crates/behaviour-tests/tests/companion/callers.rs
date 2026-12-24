@@ -1,15 +1,16 @@
 //! User, team, and organization records against Postgres: created once when first seen, even by
 //! many first requests at the same time, with the default budgets, and blocking.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use companion::callers::{CallerRecords, RECORD_CALLER, Standing, record_caller};
-use companion::check::identity::{Caller, CallerKind, SignInRule};
-use companion::check::input::{CheckInput, Point, Token};
+use companion::check::identity::{Caller, CallerKind, ModelSignIn, SignInRule};
+use companion::check::input::{CheckInput, Credentials, Point, Token};
 use companion::check::pipeline::{Identified, IdentityStage};
 use companion::config::SignIn;
 use serde_json::{Value, json};
 
+use crate::mcp::add_key;
 use crate::support::Database;
 
 const ISSUER: &str = "https://issuer.example";
@@ -217,18 +218,18 @@ fn token_check(point: Point, claims: Value) -> CheckInput {
             claims,
             token_type: Some("at+jwt".to_owned()),
         }),
-        api_key: None,
+        credentials: Credentials::default(),
+        identity: None,
         upgrade: false,
     }
 }
 
-fn key_check(team: &str) -> CheckInput {
-    let Value::Object(key) = json!({"team": team}) else {
-        panic!("an object")
-    };
+/// A gateway check of a request that sends `secret` in `x-api-key`.
+fn key_check(secret: &str) -> CheckInput {
+    let headers = HashMap::from([("x-api-key".to_owned(), secret.to_owned())]);
     CheckInput {
         token: None,
-        api_key: Some(key),
+        credentials: Credentials::read(&headers),
         ..token_check(Point::Gateway, json!({}))
     }
 }
@@ -241,22 +242,26 @@ fn status(identified: &Identified) -> (u16, Option<String>) {
     }
 }
 
-/// The identity stage creates the records at the gateway check, and refuses a blocked user or
-/// team with 403 at the next gateway check (an API key's team too), still naming the caller.
+/// The identity stage creates the records at the gateway check, and refuses a blocked user, key
+/// or team with 403 at the next gateway check, still naming the caller.
 /// Unblocking lets the next request through. A caller refused at sign-in creates nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_blocked_user_or_team_is_refused_at_the_next_gateway_check() {
     let database = Database::migrated().await;
     let stage = CallerRecords {
-        sign_in: SignInRule::new(&SignIn::default()),
+        sign_in: ModelSignIn {
+            rule: SignInRule::new(&SignIn::default()),
+            pool: database.pool.clone(),
+        },
         pool: database.pool.clone(),
     };
     let alice = json!({"iss": ISSUER, "sub": "alice", "team": ["blue", "red"],
                        "organization": "acme"});
     let user = format!("{ISSUER}#alice");
     let gateway = || token_check(Point::Gateway, alice.clone());
-    let server = || {
-        token_check(
+    let server = || CheckInput {
+        identity: Some(caller(Some(&user), Some("blue"), Some("acme"))),
+        ..token_check(
             Point::Server {
                 label: "a-primary".to_owned(),
             },
@@ -291,21 +296,31 @@ async fn a_blocked_user_or_team_is_refused_at_the_next_gateway_check() {
     assert_eq!(identify(gateway()).await, (200, Some(user.clone())));
 
     // A blocked team refuses its members and its API keys.
+    let [blue, green] = ["1", "2"].map(|digit| format!("agwp_{}", digit.repeat(64)));
+    add_key(&database, &blue, "blue-ci", "blue").await;
+    add_key(&database, &green, "green-ci", "green").await;
+    let key = |name: &str| Some(format!("key:{name}"));
     database
         .execute("UPDATE teams SET blocked = true WHERE id = 'blue'")
         .await;
     assert_eq!(identify(gateway()).await, (403, Some(user.clone())));
-    assert_eq!(identify(key_check("blue")).await, (403, None));
-    assert_eq!(identify(key_check("green")).await, (200, None));
+    assert_eq!(identify(key_check(&blue)).await, (403, key("blue-ci")));
+    assert_eq!(identify(key_check(&green)).await, (200, key("green-ci")));
     database
         .execute("UPDATE teams SET blocked = false WHERE id = 'blue'")
         .await;
-    assert_eq!(identify(key_check("blue")).await, (200, None));
+    assert_eq!(identify(key_check(&blue)).await, (200, key("blue-ci")));
+    database
+        .execute("UPDATE users SET blocked = true WHERE id = 'key:blue-ci'")
+        .await;
+    assert_eq!(identify(key_check(&blue)).await, (403, key("blue-ci")));
 
     // No sign-in: refused with 401 and nothing is created.
     let no_issuer = token_check(Point::Gateway, json!({"sub": "mallory", "team": "evil"}));
     assert_eq!(identify(no_issuer).await, (401, None));
     let (tables, _) = contents(&database).await;
-    assert_eq!(tables["users"], [user]);
+    let mut users = vec![user, "key:blue-ci".to_owned(), "key:green-ci".to_owned()];
+    users.sort();
+    assert_eq!(tables["users"], users);
     assert_eq!(tables["teams"], ["blue", "green"]);
 }

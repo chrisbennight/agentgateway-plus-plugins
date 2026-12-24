@@ -55,12 +55,12 @@ use tokio::sync::Mutex;
 
 use super::operations::{Grant, Permission, Scope};
 use super::roles::RoleMappings;
-use crate::check::identity::{Access, Api, Caller, CallerKind, MAX_IDENTITY_BYTES, SignInRule};
+use crate::check::identity::{Access, Api, Caller, MAX_IDENTITY_BYTES, SignInRule, key_caller};
 use crate::config::{AdminIssuer, AdminRole, Config};
 use crate::keys::{Found, KEY_PREFIX};
 
-/// The header an API key is sent in. `Authorization: Bearer` works too.
-pub const KEY_HEADER: &str = "x-api-key";
+/// The header an API key is sent in, as for models and tools. `Authorization: Bearer` works too.
+pub(crate) use crate::check::identity::KEY_HEADER;
 
 /// Clock difference allowed when checking `exp` and `nbf`.
 pub const LEEWAY_SECONDS: u64 = 30;
@@ -149,14 +149,10 @@ impl Admin {
             None if key.permission_sets.is_empty() => return None,
             None => Self::agent(key.id.clone(), super::agents::granted(&key.permission_sets)),
         };
-        admin.models = key.model_access;
-        admin.caller = Some(Caller {
-            kind: CallerKind::ApiKey,
-            user: Some(key.id),
-            team: key.team,
-            org: key.org,
-            roles: key.roles,
-        });
+        // The same caller, and the same say over models, as a model request with this key.
+        let (caller, refused) = key_caller(key, Api::Model);
+        admin.models = refused.is_none();
+        admin.caller = Some(caller);
         Some(admin)
     }
 
