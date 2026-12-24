@@ -133,6 +133,7 @@ impl<A: AuditStage> RouteCheck<A> {
     fn for_client(&self, (mut refusal, request_id): Refused) -> Refusal {
         let (code, number) = match refusal.status {
             401 => ("credential_not_valid", REFUSED_CODE),
+            403 if refusal.body["error"]["type"] == "blocked" => ("caller_blocked", REFUSED_CODE),
             403 => ("no_tool_access", REFUSED_CODE),
             _ => ("temporarily_unavailable", FAILED_CODE),
         };

@@ -648,7 +648,7 @@ async fn api_keys_use_tools_under_their_own_identity() {
     let id = "key:ticket-bot";
     slice.set_blocked(Records::Users, id, true).await;
     let blocked = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
-    assert_eq!(blocked.refusal_code(), "caller_blocked");
+    assert_eq!(told(&blocked)["data"]["code"], "caller_blocked");
     assert_eq!(slice.tickets.tool_calls().len(), calls);
     digest
         .call_tool("tickets_read", json!({"id": "T-1"}))
@@ -727,18 +727,28 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
         let change = format!("UPDATE users SET {change} WHERE id = 'key:ticket-bot'");
         async { slice.database.execute(&{ change }).await }
     };
-    for (change, undo, status, message, reason) in [
+    for (change, undo, status, code, message, reason) in [
         (
             "tool_access = false",
             "tool_access = true",
             StatusCode::FORBIDDEN,
+            "no_tool_access",
             "This API key may not use tools. Ask an administrator to allow it.",
             "the API key may not use tools",
+        ),
+        (
+            "blocked = true",
+            "blocked = false",
+            StatusCode::FORBIDDEN,
+            "caller_blocked",
+            "This API key is blocked. Ask an administrator to unblock it.",
+            "the API key is blocked",
         ),
         (
             "expires_at = now() - interval '1 second'",
             "expires_at = NULL",
             StatusCode::UNAUTHORIZED,
+            "credential_not_valid",
             "This API key has expired or was replaced. Ask an administrator for a new one.",
             "the API key has expired or its secret was replaced",
         ),
@@ -746,6 +756,7 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
             "revoked_at = now()",
             "revoked_at = NULL",
             StatusCode::UNAUTHORIZED,
+            "credential_not_valid",
             "This API key was revoked. Ask an administrator for a new one.",
             "the API key is revoked",
         ),
@@ -765,11 +776,6 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
                 let error = told(&answer);
                 let text = error["message"].as_str().expect("a message");
                 assert!(text.contains(message), "{text}");
-                let code = if status == StatusCode::FORBIDDEN {
-                    "no_tool_access"
-                } else {
-                    "credential_not_valid"
-                };
                 assert!(text.starts_with(&format!("{code}: ")), "{text}");
                 assert_eq!(error["data"]["code"], code);
                 let id = error["data"]["requestId"].as_str().expect("a request ID");
@@ -791,6 +797,8 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
 }
 
 /// A change to a key reaches both instances at once, because nothing is remembered between requests.
+/// Whatever a client then sends is refused before the gateway asks any server, also the handshake
+/// that the gateway makes for clients of older versions.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_key_is_refused_at_both_instances_within_a_second() {
     use companion::admin::keys;
@@ -800,19 +808,31 @@ async fn a_stopped_key_is_refused_at_both_instances_within_a_second() {
         keys: keys.clone(),
         ..Setup::default()
     };
-    let slice = Slice::configured(Transport::Stateless, setup).await;
+    let slice = Slice::configured(Transport::Dual, setup).await;
     let second = slice.second_instance().await;
+    // Every message for a server is a POST. The DELETE that ends the session of an answered call
+    // can still arrive later.
+    let messages = || {
+        let mut requests = slice.tickets.requests();
+        requests.extend(slice.docs.requests());
+        requests.iter().filter(|r| r.method == "POST").count()
+    };
     for (key, name, _) in &keys {
-        let mut clients = [&slice.gateway, &second].map(|gateway| {
-            let mut client = McpClient::stateless(gateway, None);
-            client.api_key = Some(key.clone());
-            client
-        });
-        for client in &mut clients {
-            let read = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
-            assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+        let mut clients = Vec::new();
+        for gateway in [&slice.gateway, &second] {
+            for version in [STATELESS_VERSION, OLDER_VERSIONS[0]] {
+                let mut client = if version == STATELESS_VERSION {
+                    McpClient::stateless(gateway, None)
+                } else {
+                    McpClient::older(gateway, None, version)
+                };
+                client.api_key = Some(key.clone());
+                let read = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
+                assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
+                clients.push((version, client));
+            }
         }
-        let calls = slice.tickets.tool_calls().len();
+        let reached = messages();
         match *name {
             "blocked" => slice.set_blocked(Records::Users, "key:blocked", true).await,
             "expiring" => {
@@ -836,18 +856,32 @@ async fn a_stopped_key_is_refused_at_both_instances_within_a_second() {
                 transaction.commit().await.expect("committed");
             }
         }
+        let status = if *name == "blocked" {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
         let stopped = std::time::Instant::now();
-        for client in &mut clients {
+        for (version, client) in &mut clients {
             let answer = client.call_tool("tickets_read", json!({"id": "T-1"})).await;
-            if *name == "blocked" {
-                assert_eq!(answer.refusal_code(), "caller_blocked");
-            } else {
-                assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{name}");
-            }
+            assert_eq!(answer.status, status, "{name} {version}");
         }
         let waited = stopped.elapsed();
         assert!(waited < std::time::Duration::from_secs(1), "{waited:?}");
-        assert_eq!(slice.tickets.tool_calls().len(), calls, "{name}");
+        for (version, client) in &mut clients {
+            let connecting = if *version == STATELESS_VERSION {
+                client.request("server/discover", json!({})).await
+            } else {
+                client.initialize().await
+            };
+            for answer in [connecting, client.list_tools().await] {
+                assert_eq!(answer.status, status, "{name} {version}");
+                let record = slice.audit().await.pop().expect("a record");
+                assert_eq!(record.user, Some(format!("key:{name}")));
+                assert!(!record.allowed);
+            }
+        }
+        assert_eq!(messages(), reached, "{name}: no server was asked");
     }
 }
 
