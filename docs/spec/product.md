@@ -351,8 +351,8 @@ expired or not genuine is refused by the gateway itself, without a record or a c
 companion.
 
 - **AUD-1** Search decisions by caller, team, model, MCP server or tool, outcome, refusal reason
-  and time range, with paging. An MCP request refused for its credential is recorded without its
-  server and tool, so a search by server or tool does not find it.
+  and time range, with paging. When an MCP request refused for its credential is
+  recorded, the record has no server and tool, so a search by server or tool does not find it.
 - **AUD-2** Open one request and see every decision for it in order, with policy version and
   budgets read, and, within the detail window, its charge and price version.
 - **AUD-3** A refusals view groups refusals by reason (policy, budget, model not approved,

@@ -27,8 +27,9 @@ Here there is one:
 - There is also one gateway, one database and one computer. Losing its disk loses everything you
   have not [backed up](#back-up-and-restore).
 
-You can [add a second companion](#add-a-second-companion) later. It removes the first two limits
-for the companion only.
+You can [add a second companion](#add-a-second-companion) later. It covers one companion failing or
+being restarted by itself. An [upgrade](#upgrade) still interrupts service, because it makes every
+container again.
 
 ## Start it
 
