@@ -149,6 +149,46 @@ fetches Keycloak's signing keys, so run it where both are available.
 Readiness is `GET /healthz/ready` on port 15021. While the companion service is down, every
 request that passes sign-in is refused with 403, because the gateway check fails closed.
 
+## Upgrading the model gateway from 1.x
+
+In 1.x a model request's API key was an entry in this gateway's file, and stood for its team. Now keys are made in the companion (see [API keys](../../crates/companion/README.md#api-keys)), each with its own id `key:<name>`. The entries in the gateway's file stop working, and both the companion and the gateway file change.
+
+**Every model request is refused while the companion and the gateway file are of different versions**, also those of people who sign in. An older companion refuses every server check from the new file, and this companion refuses every server check from an older file. Plan an interruption, and make the [MCP changes](#mcp-listener) in it too:
+
+1. In your Cedar schema, add `kind?: String,` to `entity User`, and reload the policy service. The new policy service does not start without it. Change policies that name `apikey:<team>`: name the key, `key:<name>`, or its team, `principal in Team::"<team>"`.
+2. Upgrade both companion instances.
+3. Replace the gateway file, or make the changes below to your own.
+4. Create a key for each program that used one, with its team, and give it to the program. Programs keep sending it in `x-api-key`. A key's budgets and blocks are those of the user `key:<name>`.
+
+The changes to a gateway file with token sign-in, a gateway check and one server check per provider:
+
+**On the listener, delete the `apiKey` policy**, the whole block.
+
+**In every entry of the gateway check** (the listener's `extAuthz`, including the conditional entry for multipart bodies), replace each `apiKey != null`, in the `condition` and in the `agw-plus` expression, with `default(request.headers['x-api-key'], '').startsWith('agwp_')`, and delete the `agw-plus-key` entry. Keep `agw-plus`, `agw-plus-token` and `agw-plus-token-type`. The multipart entry's condition becomes:
+
+```yaml
+- condition: "(jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_')) && request.path in ['/v1/audio/transcriptions', '/v1/images/edits'] && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')"
+```
+
+**In every server check** (the `extAuthz` of each provider), delete `agw-plus-token`, `agw-plus-token-type` and `agw-plus-key`, and add the caller that the gateway check named. Keep `context` and the `agw-plus` entry:
+
+```yaml
+metadata:
+  agw-plus: # unchanged
+  agw-plus-identity: "extauthz.identity"
+```
+
+If your file repeats entries with YAML anchors and aliases, delete the aliases of a deleted anchor, such as `*key-entry`: agentgateway cannot read a file with an alias that has no anchor.
+
+**In the access log fields**, replace `agw_plus.api_key.name` and `agw_plus.api_key.team`, which read the deleted policy:
+
+```yaml
+agw_plus.api_key.id: "extauthz.identity.kind == 'api_key' ? extauthz.identity.user : null"
+agw_plus.api_key.team: "extauthz.identity.kind == 'api_key' ? extauthz.identity.team : null"
+```
+
+**Optionally, for a server group with token exchange**, copy the `transformations` of the premium route in [config.yaml](config.yaml) again. A request made with a key is then refused with `token_required` and a reason, not with agentgateway's `invalid request`.
+
 ## MCP listener
 
 To try tools on your own computer first, start the [MCP demo](../mcp/README.md). For your own deployment, use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. Keep both gateways on the private network with the same companion service. Its checks go through a [check relay](#the-check-relay) of its own, which finds the companion instances by host name: under `workloads`, list your own instances, one entry each with its own name, in place of `companion-1` and `companion-2`. If none of the names can be resolved, every MCP request is refused. With a single instance, list only that one; requests are then refused while it restarts. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp`, `/.well-known/oauth-protected-resource/mcp` and everything under `/.well-known/oauth-authorization-server/mcp` without rewriting the path, and pass the original `Host` and `X-Forwarded-Proto`, which sign-in through the gateway uses to build its addresses. Keep the admin interface private.
@@ -157,7 +197,7 @@ Each request needs one credential, a token or an API key, and both use the same 
 
 For MCP sign-in, fetch public signing keys over HTTPS without credentials in the URL or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Keep `client_secret`, `client_assertion` and `actor_token` out of `additionalParams`: other local users can read the configuration file. This exchange profile uses no separate actor token.
 
-Use this file only with a companion of the same version. Earlier releases do not answer the check that finds out who is calling, so every request would be refused. The reverse is also true: this companion refuses every MCP request from an older gateway file, because that file does not say who the check found. It also does not start while `mcp_api_keys` is in `companion.toml`. **While only one of the two is changed, the companion or the gateway file, MCP requests are refused, also those of people who sign in.** Clients work again after step 2, and programs with a key after step 3. Model requests are not affected. Plan the interruption, and upgrade in this order:
+Use this file only with a companion of the same version. Earlier releases do not answer the check that finds out who is calling, so every request would be refused. The reverse is also true: this companion refuses every MCP request from an older gateway file, because that file does not say who the check found. It also does not start while `mcp_api_keys` is in `companion.toml`. **While only one of the two is changed, the companion or the gateway file, MCP requests are refused, also those of people who sign in.** Clients work again after step 2, and programs with a key after step 3. Model requests are refused for their own reason, under [Upgrading the model gateway from 1.x](#upgrading-the-model-gateway-from-1x): make both changes in one interruption. Upgrade in this order:
 
 1. Remove `mcp_api_keys` from `companion.toml` and upgrade the companion.
 2. Replace the gateway file. The routes `tools-api-key` and `tool-calls-api-key` and their `keys` are gone. Servers under `key-servers` need no entry of their own any more.

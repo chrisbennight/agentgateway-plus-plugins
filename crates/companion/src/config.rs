@@ -484,7 +484,7 @@ pub struct SignIn {
     /// Issuer-specific token types and additional model audience identifiers.
     #[serde(default)]
     pub issuers: Vec<Issuer>,
-    /// Which token claims (and API key metadata fields) name the caller's user, team,
+    /// Which token claims name the caller's user, team,
     /// organization, and roles.
     #[serde(default)]
     pub claims: Claims,
@@ -581,7 +581,7 @@ impl AdminRole {
     }
 }
 
-/// Top-level claim names shared across issuers. API key metadata uses the same names except for the user.
+/// Top-level claim names shared across issuers.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Claims {
