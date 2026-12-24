@@ -193,7 +193,9 @@
       ['Owner','Period','Limit','Spent','Left','Used','Resets'];
     if (editable) columns.push('Actions');
     return table(name,columns,items.map((b,i)=>{
-      const owner = () => b.owner==='team' ? esc(teamLabel(b.owner_id)) : withState(esc(b.owner_id),b.owner_id,states);
+      // Only an individual can be a key: an organization may have the same id as one.
+      const owner = () => b.owner==='team' ? esc(teamLabel(b.owner_id))
+        : b.owner==='user' ? withState(esc(b.owner_id),b.owner_id,states) : esc(b.owner_id);
       const row = [defaults ? title(b.owner) : `${title(b.owner)} · ${owner()} <span class="muted">#${esc(b.id)}</span>`,esc(period(b)),amount(b.limit)];
       if (!defaults) row.push(amount(b.spent),amount(b.remaining),used(b),reset(b));
       if (editable) row.push(`<button class="btn sm" data-edit="${i}">Edit</button> <button class="btn sm danger" data-remove="${i}">Remove</button>`);
@@ -358,7 +360,8 @@
       lead(me) ? [] : all('/budgets?owner=user&owner_id='+encode(id)),
       api(reportPath({user:id,period:'month'})),
       api('/requests?'+filter),
-      lead(me) ? members(me.teams).then(list=>list.find(m=>m.id===id)) : null
+      // Only a key's team and state come from the list of members.
+      lead(me) && keyName ? members(me.teams).then(list=>list.find(m=>m.id===id)) : null
     ]);
     // A key's team is stored. A person's comes with each request, from the identity provider.
     const team = key ? key.team : keyName ? member?.team : recent.items.length ? recent.items[0].team : undefined;

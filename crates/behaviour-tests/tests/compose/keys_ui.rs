@@ -81,6 +81,21 @@ async fn activate(page: &Browser, selector: &str) {
     enter(page, selector, ENTER).await;
 }
 
+/// Holds back the answer to the page's next `method` request for an address holding `path`, until
+/// `window.answerNow` is called.
+async fn hold(page: &Browser, method: &str, path: &str) {
+    page.script(
+        "const [method, path] = arguments; const send = window.fetch; \
+         window.fetch = (address, options) => { \
+           const answer = send(address, options); \
+           if (options.method !== method || !address.includes(path)) return answer; \
+           window.fetch = send; \
+           return new Promise(done => { window.answerNow = () => done(answer); }); };",
+        json!([method, path]),
+    )
+    .await;
+}
+
 /// Sends the open dialog by keyboard and waits for `message` above the page.
 async fn send_dialog(page: &Browser, message: &str) {
     // An earlier change may have left the same message there.
@@ -594,9 +609,29 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
         .collect();
     roles.sort_unstable();
     assert_eq!(roles, ["auditor", "researcher "]);
+
+    // A role the field cannot hold as it is, with a carriage return, is not sent either.
+    api(
+        &admin,
+        &erin,
+        "PATCH",
+        "/keys/held-job",
+        Some(json!({"version": key["version"], "roles": ["researcher\r"]})),
+        StatusCode::OK,
+    )
+    .await;
     page.screen("keys-key-expired", "people/key/old-job", "key:old-job")
         .await;
     states(&page, "Expired").await;
+    page.screen("keys-key-held-again", "people/key/held-job", "key:held-job")
+        .await;
+    activate(&page, "[data-key=access]").await;
+    page.dialog("Change access of key:held-job").await;
+    enter(&page, "#dialog input[name=tool_access]", SPACE).await;
+    send_dialog(&page, "Changed key:held-job.").await;
+    let key = api(&admin, &erin, "GET", "/keys/held-job", None, StatusCode::OK).await;
+    assert_eq!(key["tool_access"], false);
+    assert_eq!(key["roles"], json!(["researcher\r"]));
 
     // A team's members, people and keys.
     page.screen("keys-team", "people/team/ml-platform", "ml-platform")
@@ -701,20 +736,11 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
         "{teams}"
     );
 
-    // A secret that arrives after another dialog was opened leaves that dialog alone. The page's
-    // next change is answered only when the test says so.
+    // A secret that arrives after another dialog was opened leaves that dialog alone.
     page.script("location.hash = '#/people';", json!([])).await;
     activate(&page, "#new-key").await;
     page.dialog("New API key").await;
-    page.script(
-        "const send = window.fetch; window.fetch = (address, options) => { \
-           const answer = send(address, options); \
-           if (options.method !== 'POST') return answer; \
-           window.fetch = send; \
-           return new Promise(done => { window.answerNow = () => done(answer); }); };",
-        json!([]),
-    )
-    .await;
+    hold(&page, "POST", "/keys").await;
     enter(&page, "#dialog input[name=name]", "slow-job").await;
     activate(&page, "#dialog button[type=submit]").await;
     until(&page, "the request", "return !!window.answerNow;").await;
@@ -731,6 +757,24 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     absent(&page, "#dialog input.secret").await;
     page.dialog("New API key").await;
     press(&page, ESCAPE).await;
+
+    // A form that was slow to open does not write over a secret shown meanwhile.
+    page.screen("keys-key-slow", "people/key/slow-job", "key:slow-job")
+        .await;
+    hold(&page, "GET", "/teams?").await;
+    activate(&page, "[data-key=move]").await;
+    until(&page, "the teams", "return !!window.answerNow;").await;
+    activate(&page, "[data-key=replace]").await;
+    page.dialog("Replace the secret of key:slow-job").await;
+    activate(&page, "#dialog button[type=submit]").await;
+    let late = secret_shown(&page, "New secret of key:slow-job", None).await;
+    page.script("window.answerNow(); delete window.answerNow;", json!([]))
+        .await;
+    // Nothing shows that the late list was read, so give the page time to act on it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    page.dialog("New secret of key:slow-job").await;
+    activate(&page, "#dialog [data-done]").await;
+    secret_gone(&page, &late).await;
     addresses.extend(requested(&page).await);
     page.close().await;
 
@@ -804,7 +848,7 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     page.close().await;
 
     let logs = stack.companion_logs();
-    for secret in [&first, &second, &third, &bot, &lead, &finance] {
+    for secret in [&first, &second, &third, &late, &bot, &lead, &finance] {
         assert!(!logs.contains(secret.as_str()), "a secret in the log");
         assert!(
             !addresses

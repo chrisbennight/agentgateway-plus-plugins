@@ -16,7 +16,13 @@
     `<option value="${esc(value)}" ${value === current ? 'selected' : ''}>${esc(label)}</option>`).join('');
   const teamField = (teams, current) => `<label class="field">Team<select name="team" class="input">
     ${options({'':teamLabel(null), ...Object.fromEntries(teams.map(id => [id, teamLabel(id)]))}, current || '')}</select></label>`;
-  const teamIds = async () => (await all('/teams?limit=500')).map(team => team.id);
+  // The teams a form offers, or null when the person went on to another page or dialog while they
+  // were read. A form that opened then could write over a secret.
+  async function teamChoices() {
+    const page = location.hash;
+    const teams = (await all('/teams?limit=500')).map(team => team.id);
+    return location.hash === page && !$('#dialog').open ? teams : null;
+  }
   const box = (field, value, label, checked) => `<label class="checkbox">
     <input type="checkbox" name="${field}" value="${esc(value)}" ${checked ? 'checked' : ''}> ${esc(label)}</label>`;
 
@@ -94,7 +100,8 @@
   }
 
   async function create() {
-    const teams = await teamIds();
+    const teams = await teamChoices();
+    if (!teams) return;
     const modal = dialog('New API key',
       `<label class="field">Name<input class="input" name="name" required pattern="[A-Za-z0-9._\\-]{1,128}" aria-describedby="name-hint"></label>
       <p class="hint" id="name-hint">Letters, digits, dot, underscore and hyphen. A name is never used again.</p>
@@ -133,7 +140,8 @@
   const change = (key, body) => api('/keys/' + encode(key.name), {method: 'PATCH', body: {version: key.version, ...body}});
 
   async function move(key) {
-    const teams = await teamIds();
+    const teams = await teamChoices();
+    if (!teams) return;
     dialog('Move ' + key.id,
       `<p>The key keeps its id, its own budgets and its history. Its requests from now on count toward the team chosen here.</p>
       ${teamField(teams, key.team)}`,
@@ -152,9 +160,9 @@
       const body = {};
       for (const field of ['model_access', 'tool_access', 'dashboard_role'])
         if (next[field] !== key[field]) body[field] = next[field];
-      // Compared with what the field was filled with, so that roles nobody touched are not sent.
-      if (!same([...next.roles].sort(), lines(key.roles.join('\n')).sort()))
-        body.roles = next.roles.length ? next.roles : null;
+      // Sent only when the field was changed. The field holds line endings its own way, so what it
+      // holds now is compared with what it held, not with the key's roles.
+      if (roles.value !== roles.defaultValue) body.roles = next.roles.length ? next.roles : null;
       if (!same([...next.permission_sets].sort(), [...key.permission_sets].sort()))
         body.permission_sets = next.permission_sets.length ? next.permission_sets : null;
       const expires = data.get('expires_at');
@@ -164,6 +172,7 @@
       return `Changed ${key.id}.`;
     });
     bindAccess(modal);
+    const roles = $('[name=roles]', modal);
   }
 
   function replace(key) {
