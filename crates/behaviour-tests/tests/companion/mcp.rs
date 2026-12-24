@@ -767,6 +767,7 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
             let read = bot.call_tool("tickets_read", json!({"id": "T-1"})).await;
             assert_eq!(read.tool_text(), slice.tickets.result_text("read"));
             let reached = messages();
+            let recorded = slice.audit().await.len();
             set(change).await;
             for answer in [
                 bot.list_tools().await,
@@ -785,7 +786,10 @@ async fn a_key_that_may_not_use_tools_is_refused_and_told_why() {
                     answer.header("www-authenticate").is_some(),
                     status == StatusCode::UNAUTHORIZED
                 );
-                let record = slice.audit().await.pop().expect("a record");
+            }
+            let records = slice.audit().await.split_off(recorded);
+            assert_eq!(records.len(), 2, "{change}: one record for each request");
+            for record in records {
                 assert_eq!(record.user.as_deref(), Some("key:ticket-bot"));
                 assert!(!record.allowed);
                 assert_eq!(record.reason, reason);
@@ -868,6 +872,7 @@ async fn a_stopped_key_is_refused_at_both_instances_within_a_second() {
         }
         let waited = stopped.elapsed();
         assert!(waited < std::time::Duration::from_secs(1), "{waited:?}");
+        let recorded = slice.audit().await.len();
         for (version, client) in &mut clients {
             let connecting = if *version == STATELESS_VERSION {
                 client.request("server/discover", json!({})).await
@@ -876,10 +881,13 @@ async fn a_stopped_key_is_refused_at_both_instances_within_a_second() {
             };
             for answer in [connecting, client.list_tools().await] {
                 assert_eq!(answer.status, status, "{name} {version}");
-                let record = slice.audit().await.pop().expect("a record");
-                assert_eq!(record.user, Some(format!("key:{name}")));
-                assert!(!record.allowed);
             }
+        }
+        let records = slice.audit().await.split_off(recorded);
+        assert_eq!(records.len(), 2 * clients.len(), "{name}");
+        for record in records {
+            assert_eq!(record.user, Some(format!("key:{name}")));
+            assert!(!record.allowed);
         }
         assert_eq!(messages(), reached, "{name}: no server was asked");
     }
