@@ -20,6 +20,7 @@ mod mcp;
 #[path = "../behaviour/mcp_client.rs"]
 mod mcp_client;
 mod migrations;
+mod model_keys;
 mod model_list;
 mod policy;
 mod price_sources;

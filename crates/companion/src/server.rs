@@ -15,7 +15,7 @@ use crate::Error;
 use crate::audit::AuditLog;
 use crate::callers::CallerRecords;
 use crate::charging::Receiver;
-use crate::check::identity::SignInRule;
+use crate::check::identity::{ModelSignIn, SignInRule};
 use crate::check::pipeline::Pipeline;
 use crate::check::policy::ConfiguredPolicy;
 use crate::check::routing::ModelRouting;
@@ -29,7 +29,7 @@ use crate::models::ModelList;
 
 /// The pipeline the service runs.
 pub type ServicePipeline =
-    Pipeline<CallerRecords<SignInRule>, ConfiguredPolicy, LedgerBudgets, AuditLog>;
+    Pipeline<CallerRecords<ModelSignIn>, ConfiguredPolicy, LedgerBudgets, AuditLog>;
 
 /// A started service: where it listens, and the task that finishes when it stops.
 pub struct Started {
@@ -65,7 +65,10 @@ pub fn pipeline(
     routing.live_voice = config.live_voice.as_ref().map(|voice| voice.model.clone());
     Ok(Pipeline {
         identity: CallerRecords {
-            sign_in: SignInRule::from_config(config),
+            sign_in: ModelSignIn {
+                rule: SignInRule::from_config(config),
+                pool: pool.clone(),
+            },
             pool: pool.clone(),
         },
         routing,

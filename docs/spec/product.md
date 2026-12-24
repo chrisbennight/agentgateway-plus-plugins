@@ -343,7 +343,8 @@ The audit log keeps its current guarantees: every decision recorded before the c
 answered, and records that cannot be edited or deleted for six months. These MCP requests write
 no record: one without a credential, with an unknown key or with two keys, so that strangers cannot
 fill the log; one whose key could not be looked up; and one that only connects and is accepted.
-The companion's metrics count the refused ones. A token that is expired or not genuine is refused
+Nor does a model request without a verified token whose credential signs nobody in, such as an
+unknown key or two keys. The companion's metrics count the refused ones. A token that is expired or not genuine is refused
 by the gateway itself, without a record or a count in the companion.
 
 - **AUD-1** Search decisions by caller, team, model, MCP server or tool, outcome, refusal reason
@@ -461,8 +462,7 @@ spending, the audit log and the change history name them the same way.
 - **KEY-7** Every change to a key or team is recorded with who made it. No secret appears in the
   history, in logs, in errors or in what is kept to answer a repeated request.
 
-A key that may use tools works for MCP requests. Model requests do not yet accept the keys managed
-here: they accept the keys listed in the gateway's own configuration.
+A key that may use models works for model requests, and one that may use tools for MCP requests.
 
 ## 4. The dashboard
 
@@ -527,8 +527,9 @@ with the design artwork). The design review must fix two known weaknesses before
 
 - **NFR-6** Two companion instances serve checks, the admin API, the MCP interface and the
   dashboard. Restarting or upgrading one at a time refuses no requests (as today). The only
-  exception is the upgrade from 1.x to the next major version: MCP requests, also those of people
-  who sign in, are refused until both the companion and the gateway file are changed.
+  exception is the upgrade from 1.x to the next major version: requests to model and MCP servers,
+  also those of people who sign in, may be refused until both the companion and the gateway file
+  are changed.
 - **NFR-7** Data changes (prices, models, groups, budgets, roles, permissions) need no restart and
   apply on every instance within about a second.
 - **NFR-8** A failing price source, roll-up job or charging problem never affects request checks.

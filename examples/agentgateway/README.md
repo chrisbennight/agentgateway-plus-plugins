@@ -1,7 +1,7 @@
 # Example agentgateway configuration
 
-**Not for production as it stands.** Host names are placeholders for the example services, the API
-key entry is a placeholder, and all traffic is plain HTTP.
+**Not for production as it stands.** Host names are placeholders for the example services, and all
+traffic is plain HTTP.
 
 [`config.yaml`](config.yaml) is a configuration for the agentgateway release pinned in
 [`deploy/agentgateway.image`](../../deploy/agentgateway.image) (v1.8.1). It follows the design in
@@ -11,18 +11,18 @@ server group"), and every setting the project relies on is explained by a commen
 ## Structure
 
 - **Sign-in at the gateway** (`gateways.default`), before any route is chosen: `jwtAuth` in
-  `optional` mode for the example Keycloak issuer, reading `Authorization: Bearer <token>`, then
-  `apiKey` in `optional` mode reading only the `x-api-key` header, with keys written as `keyHash`
-  and a `team` in their metadata. An invalid token or an unknown key is refused with 401, also
-  when sent in the other's header. Callers with an API key send `x-api-key: <key>` (for example,
-  as a default header in an OpenAI client; Anthropic clients send it already).
+  `optional` mode for the example Keycloak issuer, reading `Authorization: Bearer <token>`. An
+  invalid token is refused with 401. Callers with an [API key](../../crates/companion/README.md#api-keys)
+  send `x-api-key: <key>` (for example, as a default header in an OpenAI client; Anthropic clients
+  send it already), which agentgateway passes to the gateway check unread. The file holds no keys.
 - **The gateway check** (`gateways.default.extAuthz`) to the companion service, through the
   [check relay](#the-check-relay), with a 2 second timeout. Individual server checks have the same. Multipart transcription and image editing send the full upload up to 16 MiB. Speech sends the input
   text in metadata for counting. Both conditions use the default failure mode (refuse), and no decision cache. Its metadata carries the
-  model (`json(request.body).model`, or a mark that the body is over the size limit) and the caller's identity in three entries:
-  `agw-plus-token` (verified claims), `agw-plus-token-type` (the token's `typ` header), and
-  `agw-plus-key` (API key metadata). The companion service refuses requests without a verified
-  access token or a key with a team, and requests with both a token and a key, and answers with `x-agw-plus-model-group`, `x-agw-plus-model` (the model it routed on, which each server check compares with the model agentgateway parsed), and
+  model (`json(request.body).model`, or a mark that the body is over the size limit) and the token in two entries:
+  `agw-plus-token` (verified claims) and `agw-plus-token-type` (the token's `typ` header); a key
+  arrives in its header. The companion service refuses requests without a verified access token or
+  a key that may use models, and requests with both a token and a key. An allowing answer removes
+  `x-api-key` and `authorization`, names the caller in its metadata, and answers with `x-agw-plus-model-group`, `x-agw-plus-model` (the model it routed on, which each server check compares with the model agentgateway parsed), and
   `x-agw-plus-request-id`.
 - **Exact-path routes** for `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and
   `/v2/health/ready` to the companion service, sent to an instance that answers as checks are
@@ -42,19 +42,21 @@ server group"), and every setting the project relies on is explained by a commen
   translates the Responses API and Anthropic messages to chat completions for these servers; the
   gateway check refuses every other path before a route is chosen); the KServe servers pass requests through unchanged. Each server has its own `extAuthz` (the
   server check) with a `context.server` label, the model (`llm.requestModel`, or the fourth part of
-  the path for KServe), and the same three identity entries. The `premium` group and each KServe
+  the path for KServe), and the caller the gateway check named
+  (`agw-plus-identity: "extauthz.identity"`). The `premium` group and each KServe
   group exchange the caller's token for one addressed to that group (`jwt.rawToken.unredacted()`,
   one audience per group); the `general` group gets no token. Those two routes also carry a
   `transformations` policy that turns a failed exchange into a JSON error saying whether the
-  identity provider refused it or could not be reached. See [Configure token exchange with
+  identity provider refused it or could not be reached, or that a caller with an API key cannot use
+  the server. See [Configure token exchange with
   Keycloak](../keycloak/README.md#configure-token-exchange-with-keycloak).
 - **Other settings:** `frontendPolicies.http.maxBufferSize` (16 MiB), the general request body size
   limit: the gateway check sees the model in every accepted body, and a larger body is refused
   with 413; access log export over OpenTelemetry, which carries the usage
   counts, `jwt.sub`, and the route (which names the model group of an allowed request) by
   default, plus `agw_plus.request_id`, the text and image input tokens and the service tier the
-  companion service charges from (`agw_plus.llm.*`), and an API key's name and team
-  (`agw_plus.api_key.name`, `agw_plus.api_key.team`);
+  companion service charges from (`agw_plus.llm.*`), and an API key's id and team
+  (`agw_plus.api_key.id`, `agw_plus.api_key.team`);
   `config.standardAttributes.user`; `config.modelCatalog`, agentgateway's own prices for its
   cost metric, which the companion service does not read;
   the admin port bound to the container's loopback address; `config.session.key:
@@ -105,8 +107,7 @@ pins what the deployment relies on, and an agentgateway upgrade checks it again 
 ## Things to know
 
 - **Dollar signs.** agentgateway replaces environment variable references written with a dollar
-  sign anywhere in the file, comments included, and refuses to start if one is not set. The
-  commands for making an API key are therefore here rather than in the file.
+  sign anywhere in the file, comments included, and refuses to start if one is not set.
 - **Keycloak must be up first.** agentgateway fetches the signing keys when it starts and exits
   if it cannot.
 - **New signing keys take up to 15 minutes.** agentgateway fetches Keycloak's keys again every
@@ -114,21 +115,18 @@ pins what the deployment relies on, and an agentgateway upgrade checks it again 
   [Signing keys and rotation](../keycloak/README.md#signing-keys-and-rotation) describes how to
   rotate without refusing anyone and how to shorten the wait.
 - **API keys and token exchange.** API-key callers have no token to exchange, so they cannot use
-  a group with token exchange: the example Cedar rules refuse them the KServe model (403), and an
-  API key whose team may use the premium model gets 400 `invalid request` from agentgateway when
-  it tries the exchange.
-
-## Making an API key entry
-
-```sh
-key="$(openssl rand -hex 32)"
-printf '%s' "$key" | sha256sum    # on macOS: shasum -a 256
-```
-
-Write the digest as `keyHash: sha256:<digest>` with the key's `team` (and a `name`) in its
-metadata. Give the key itself to its owner through a secret store; it is never written in the
-configuration. Such an entry works for models only. For tools, an administrator creates the key in
-the companion, see [Credentials for MCP](#credentials-for-mcp).
+  a group with token exchange. A key that the access rules permit a model there gets 400
+  `token_required` when agentgateway tries the exchange; with the example Cedar rules, that is a key
+  of the team `ml-platform` for the premium model and a key with the role `researcher` for the KServe
+  model. The example rules leave both models out of such a key's model list, with an `unless` clause to
+  remove where a server takes no token.
+- **API keys and uploads.** agentgateway cannot tell whether a key is known before it calls the
+  gateway check, so it sends the check the body of a transcription or image edit whose key starts
+  like a real one, up to 16 MiB. The companion looks the key up before it parses the body and
+  limits the bodies it holds at once.
+- **Without an identity provider**, remove `jwtAuth` and the two `agw-plus-token` entries of the
+  gateway check. A key then also works as `Authorization: Bearer <key>`. Keys are still created
+  through the companion's admin API, which has a sign-in of its own.
 
 ## Running it
 
@@ -153,6 +151,46 @@ fetches Keycloak's signing keys, so run it where both are available.
 Readiness is `GET /healthz/ready` on port 15021. While the companion service is down, every
 request that passes sign-in is refused with 403, because the gateway check fails closed.
 
+## Upgrading the model gateway from 1.x
+
+In 1.x a model request's API key was an entry in this gateway's file, and stood for its team. Now keys are made in the companion (see [API keys](../../crates/companion/README.md#api-keys)), each with its own id `key:<name>`. The entries in the gateway's file stop working, and both the companion and the gateway file change.
+
+**While the companion and the gateway file are of different versions, requests to model servers are refused**, also those of people who sign in. An older companion refuses every server check from the new file, and this companion refuses every server check from an older file. Live voice has no server check in the gateway file, so a person who signs in may still open a session. Plan an interruption, and make the [MCP changes](#mcp-listener) in it too:
+
+1. In your Cedar schema, add `kind?: String,` to `entity User`, and upgrade the policy service to this release. The new one does not start without the line, and an older one does not tell the rules whether a caller is a key. Change policies that name `apikey:<team>`, which stood for a team's keys: name the key, `key:<name>`, or write `principal in Team::"<team>"` with `when { principal has kind && principal.kind == "key" }`. Without that condition the rule also covers the people in the team. Where your rules let keys list a model whose server needs the caller's token, take `list` away from keys with the `unless` clause of [expensive.cedar](../cedar/policies/expensive.cedar).
+2. Upgrade both companion instances.
+3. Replace the gateway file, or make the changes below to your own.
+4. Create a key for each program that used one, with the team, organization and roles its entry in the gateway file had, and give it to the program. Programs keep sending it in `x-api-key`. A key's budgets and blocks are those of the user `key:<name>`.
+
+The changes to a gateway file with token sign-in, a gateway check and one server check per provider:
+
+**On the listener, delete the `apiKey` policy**, the whole block.
+
+**In every entry of the gateway check** (the listener's `extAuthz`, including the conditional entry for multipart bodies), replace each `apiKey != null`, in the `condition` and in the `agw-plus` expression, with `default(request.headers['x-api-key'], '').startsWith('agwp_')`, and delete the `agw-plus-key` entry. Keep `agw-plus`, `agw-plus-token` and `agw-plus-token-type`. The multipart entry's condition becomes:
+
+```yaml
+- condition: "(jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_')) && request.path in ['/v1/audio/transcriptions', '/v1/images/edits'] && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')"
+```
+
+**In every server check** (the `extAuthz` of each provider), delete `agw-plus-token`, `agw-plus-token-type` and `agw-plus-key`, and add the caller that the gateway check named. Keep `context` and the `agw-plus` entry:
+
+```yaml
+metadata:
+  agw-plus: # unchanged
+  agw-plus-identity: "extauthz.identity"
+```
+
+If your file repeats entries with YAML anchors and aliases, delete the aliases of a deleted anchor, such as `*key-entry`: agentgateway cannot read a file with an alias that has no anchor.
+
+**In the access log fields**, replace `agw_plus.api_key.name` and `agw_plus.api_key.team`, which read the deleted policy:
+
+```yaml
+agw_plus.api_key.id: "extauthz.identity.kind == 'api_key' ? extauthz.identity.user : null"
+agw_plus.api_key.team: "extauthz.identity.kind == 'api_key' ? extauthz.identity.team : null"
+```
+
+**For a server group with token exchange**, also copy the `transformations` of the premium route in [config.yaml](config.yaml) again. A request made with a key is then refused with `token_required` and a reason, not with agentgateway's `invalid request`.
+
 ## MCP listener
 
 To try tools on your own computer first, start the [MCP demo](../mcp/README.md). For your own deployment, use [mcp.yaml](mcp.yaml) to serve tools on a dedicated agentgateway instance alongside the model gateway. Keep both gateways on the private network with the same companion service. Its checks go through a [check relay](#the-check-relay) of its own, which finds the companion instances by host name: under `workloads`, list your own instances, one entry each with its own name, in place of `companion-1` and `companion-2`. If none of the names can be resolved, every MCP request is refused. With a single instance, list only that one; requests are then refused while it restarts. Expose the MCP listener through your HTTPS proxy at `https://mcp.example.test/mcp`. Forward `/mcp`, `/.well-known/oauth-protected-resource/mcp` and everything under `/.well-known/oauth-authorization-server/mcp` without rewriting the path, and pass the original `Host` and `X-Forwarded-Proto`, which sign-in through the gateway uses to build its addresses. Keep the admin interface private.
@@ -161,11 +199,11 @@ Each request needs one credential, a token or an API key, and both use the same 
 
 For MCP sign-in, fetch public signing keys over HTTPS without credentials in the URL or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Keep `client_secret`, `client_assertion` and `actor_token` out of `additionalParams`: other local users can read the configuration file. This exchange profile uses no separate actor token.
 
-Use this file only with a companion of the same version. Earlier releases do not answer the check that finds out who is calling, so every request would be refused. The reverse is also true: this companion refuses every MCP request from an older gateway file, because that file does not say who the check found. It also does not start while `mcp_api_keys` is in `companion.toml`. **While only one of the two is changed, the companion or the gateway file, MCP requests are refused, also those of people who sign in.** Clients work again after step 2, and programs with a key after step 3. Model requests are not affected. Plan the interruption, and upgrade in this order:
+Use this file only with a companion of the same version. Earlier releases do not answer the check that finds out who is calling, so every request would be refused. The reverse is also true: this companion refuses every MCP request from an older gateway file, because that file does not say who the check found. It also does not start while `mcp_api_keys` is in `companion.toml`. **While only one of the two is changed, the companion or the gateway file, MCP requests are refused, also those of people who sign in.** Clients work again after step 2, and programs with a key after step 3. Model requests are refused for their own reason, under [Upgrading the model gateway from 1.x](#upgrading-the-model-gateway-from-1x): make both changes in one interruption. Upgrade in this order:
 
 1. Remove `mcp_api_keys` from `companion.toml` and upgrade the companion.
 2. Replace the gateway file. The routes `tools-api-key` and `tool-calls-api-key` and their `keys` are gone. Servers under `key-servers` need no entry of their own any more.
-3. Create a new key for each program that used one, as in [Credentials for MCP](#credentials-for-mcp). The old keys no longer work for tools. Change policies and blocks that name `key:<team>#<name>` to the new `key:<name>`. For tools, also change policies that name `apikey:<team>`, the caller that a key without a name used to be: permit the new `key:<name>`, or the team.
+3. Create a new key for each program that used one, as in [Credentials for MCP](#credentials-for-mcp). The old keys no longer work for tools. Change policies and blocks that name `key:<team>#<name>` to the new `key:<name>`. For tools, also change policies that name `apikey:<team>`, the caller that a key without a name used to be: permit the new `key:<name>`, or the team's keys, as in step 1 of [Upgrading the model gateway from 1.x](#upgrading-the-model-gateway-from-1x).
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 
@@ -375,8 +413,8 @@ Each keeps a request from getting around the companion service's checks:
   gateway check. If only a server check hangs, its 2 seconds come after the time already spent on the
   gateway check and on model servers that failed before it. For live voice, the companion does both
   checks in one call, so they share 2 seconds.
-- `jwtAuth` stays in `optional` mode and reads `Authorization: Bearer`; `apiKey` stays in
-  `optional` mode and reads a header of its own.
+- `jwtAuth` stays in `optional` mode and reads `Authorization: Bearer`, and no listener has an
+  `apiKey` policy: the companion service checks keys.
 - `frontendPolicies.http.maxBufferSize` stays written out, so the gateway check sees each body it
   needs.
 - The admin address stays on loopback.
@@ -387,14 +425,16 @@ Each keeps a request from getting around the companion service's checks:
 - Each check's `context` is exactly `{check: gateway}` on a gateway check or `{server: <label>}`
   on a server check; otherwise a server check can be taken for a gateway check, which skips
   budgets.
-- Check metadata holds only the model entry and `agw-plus-token`, `agw-plus-token-type` and
-  `agw-plus-key`, taken from agentgateway's own verification. The gateway check's model entry is
+- Check metadata holds only the model entry and, on a gateway check, `agw-plus-token` and
+  `agw-plus-token-type`, taken from agentgateway's own verification, or, on a server check,
+  `agw-plus-identity: "extauthz.identity"`. The gateway check's model entry is
   the `bodyTooLarge` expression; a server check's is `llm.requestModel` (or the KServe path), never
   the routed group header.
 - The gateway check's model entry also passes the image options (`size`, `quality`, `n`) for
   image generation and the `input` for speech, as the example does; without them those requests
   are refused with 400.
-- The conditional upload check applies only to signed-in callers (`jwt != null || apiKey != null`)
+- The conditional upload check applies only to callers with a verified token, or a value in
+  `x-api-key` or `Authorization: Bearer` that starts with `agwp_`,
   sending a `multipart/form-data` body to `/v1/audio/transcriptions` or `/v1/images/edits`, as the
   example's condition does; anonymous uploads must not reach the companion with their raw body.
   It sets `includeRequestBody.maxRequestBytes` equal to `maxBufferSize`
@@ -429,8 +469,8 @@ The behaviour test `examples::example_configuration_loads_and_refuses_unchecked_
 this file, changing only the signing key address to the test's fake token issuer, and leaves the
 companion service unreachable. It checks that the gateway becomes ready with no warnings or errors
 in its log; that a request with no credential is refused with 403 (the gateway check cannot be
-made); that an unknown API key in `x-api-key` and an invalid token in `Authorization` are each
-refused with 401 by sign-in; and that a chat request with a
+made); that a request with an API key is refused the same way; that an invalid token in
+`Authorization` is refused with 401 by sign-in; and that a chat request with a
 valid access token is refused with 403 and reaches no model group route.
 
 The behaviour test `check_relay::an_instance_restarting_under_steady_traffic_refuses_no_request`
