@@ -923,7 +923,7 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
                    WHERE user_id = $1 AND NOT allowed AND caller_kind = 'api_key'";
     for (id, reason) in [
         ("key:revoked", "the API key is revoked"),
-        ("key:blocked", "the user is blocked"),
+        ("key:blocked", "the API key is blocked"),
         ("key:teamed", "the team is blocked"),
         (
             "key:expiring",

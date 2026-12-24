@@ -250,6 +250,8 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
     assert_eq!(seen["caller"]["team"], "moved", "{seen}");
     for (change, why) in [
         ("tool_access = false", "the API key may not use tools"),
+        ("blocked = true", "the API key is blocked"),
+        ("expires_at = now()", "the API key has expired"),
         ("revoked_at = now()", "the API key is revoked"),
     ] {
         let change = format!("UPDATE users SET {change} WHERE id = 'key:ticket-digest'");

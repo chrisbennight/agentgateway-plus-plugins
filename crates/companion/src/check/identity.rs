@@ -259,8 +259,8 @@ impl SignInRule {
     /// unverified and can only be an API key.
     ///
     /// A request must carry exactly one credential. A key is looked up once, and an unknown one
-    /// costs no more than that. Whether the caller or their team is blocked is for the caller's
-    /// records to say (see [`crate::callers`]), for a key as for a person.
+    /// costs no more than that. A blocked key is refused like a revoked one. Whether a person, or the
+    /// team of either, is blocked is for the caller's records to say (see [`crate::callers`]).
     pub(crate) async fn resolve(
         &self,
         pool: &Pool,
@@ -288,7 +288,10 @@ impl SignInRule {
             }
         };
         Ok(match keys::find(pool, secret).await? {
-            Some(key) => key_caller(key, api),
+            Some(key) => match key_caller(key, api) {
+                (caller, None) => Identified::Caller(caller),
+                (caller, Some(refusal)) => Identified::Blocked { caller, refusal },
+            },
             None => Identified::Refused(Refusal::credential(
                 "This API key is not known. Check that all of it was sent.",
                 "the API key is not known",
@@ -482,9 +485,9 @@ fn values<'a>(claims: &'a Map<String, Value>, name: &str) -> impl Iterator<Item 
         .filter(|value| !value.is_empty())
 }
 
-/// The key as a caller, if it is still valid and may use `api`. A key that is not is still named, so
-/// the audit log says which one was refused.
-fn key_caller(key: keys::Found, api: Api) -> Identified {
+/// The key as a caller, and why it may not use `api`, if that is so. The one place that decides
+/// this. A refused key is still named, so the audit log says which one it was.
+pub(crate) fn key_caller(key: keys::Found, api: Api) -> (Caller, Option<Refusal>) {
     let (access, what) = match api {
         Api::Model => (key.model_access, "models"),
         Api::Mcp => (key.tool_access, "tools"),
@@ -499,6 +502,13 @@ fn key_caller(key: keys::Found, api: Api) -> Identified {
         Some(Refusal::credential(
             "This API key has expired or was replaced. Ask an administrator for a new one.",
             "the API key has expired or its secret was replaced",
+        ))
+    } else if key.blocked {
+        Some(Refusal::new(
+            403,
+            "blocked",
+            "This API key is blocked. Ask an administrator to unblock it.",
+            "the API key is blocked",
         ))
     } else if !access {
         Some(Refusal::new(
@@ -517,10 +527,7 @@ fn key_caller(key: keys::Found, api: Api) -> Identified {
         org: key.org,
         roles: key.roles,
     };
-    match refusal {
-        Some(refusal) => Identified::Blocked { caller, refusal },
-        None => Identified::Caller(caller),
-    }
+    (caller, refusal)
 }
 
 /// Whether claim `name` holds `value`: as its text, as one entry of its list, or as one word of
@@ -1044,14 +1051,15 @@ mod tests {
 
     #[test]
     fn a_key_is_the_same_caller_for_every_api_it_may_use() {
-        let model = caller(key_caller(found(), Api::Model));
+        let (model, refusal) = key_caller(found(), Api::Model);
         assert_eq!(model.user.as_deref(), Some("key:ci"));
-        assert_eq!(model, caller(key_caller(found(), Api::Mcp)));
+        assert_eq!(refusal, None);
+        assert_eq!((model, None), key_caller(found(), Api::Mcp));
         let teamless = keys::Found {
             team: None,
             ..found()
         };
-        assert_eq!(caller(key_caller(teamless, Api::Model)).team, None);
+        assert_eq!(key_caller(teamless, Api::Model).0.team, None);
     }
 
     #[test]
@@ -1059,17 +1067,16 @@ mod tests {
         let told = |change: fn(&mut keys::Found), api| {
             let mut key = found();
             change(&mut key);
-            match key_caller(key, api) {
-                Identified::Blocked { caller, refusal } => {
-                    assert_eq!(caller.user.as_deref(), Some("key:ci"));
-                    (refusal.status, refusal.body["error"]["message"].to_string())
-                }
-                other => panic!("not refused by name: {other:?}"),
-            }
+            let (caller, refusal) = key_caller(key, api);
+            assert_eq!(caller.user.as_deref(), Some("key:ci"));
+            let refusal = refusal.expect("a refusal");
+            (refusal.status, refusal.body["error"]["message"].to_string())
         };
         for (status, message, refused) in [
             (401, "revoked", told(|key| key.revoked = true, Api::Mcp)),
             (401, "expired", told(|key| key.expired = true, Api::Mcp)),
+            (403, "blocked", told(|key| key.blocked = true, Api::Mcp)),
+            (403, "blocked", told(|key| key.blocked = true, Api::Model)),
             (403, "tools", told(|key| key.tool_access = false, Api::Mcp)),
             (
                 403,

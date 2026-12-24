@@ -8,9 +8,10 @@ use deadpool_postgres::{Client, Pool};
 use serde_json::{Value, json};
 
 use super::store::StoreError;
-use crate::check::identity::{Caller, CallerKind};
+use crate::check::identity::{Api, Caller, CallerKind, key_caller};
 use crate::check::policy::ConfiguredPolicy;
 use crate::config::ToolReviewSettings;
+use crate::keys;
 use crate::mcp::reviews::{self, Withheld};
 use crate::mcp::{MAX_NAME_BYTES, storable_name};
 
@@ -29,9 +30,13 @@ pub async fn explain(
              bytes and no zero character."
         )));
     }
+    let key = keys::by_id(pool, user).await?;
     let client = pool.get().await?;
-    let (identity, seen_at, refusal) = match key(&client, user).await? {
-        Some((caller, refusal)) => (caller, None, refusal),
+    let (identity, seen_at, refusal) = match key {
+        Some(key) => {
+            let (caller, refusal) = key_caller(key, Api::Mcp);
+            (caller, None, refusal)
+        }
         None => {
             let (caller, seen_at) = last_request(&client, user).await?;
             (caller, Some(seen_at), None)
@@ -47,8 +52,10 @@ pub async fn explain(
     drop(client);
 
     let standing = crate::callers::standing(pool, &identity).await?;
-    // The key itself is checked before blocks are, so its own refusal is the one the caller gets.
-    let blocked = refusal.or_else(|| standing.refusal().map(|refusal| refusal.reason));
+    // The key itself is checked before its team is, so its own refusal is the one the caller gets.
+    let blocked = refusal
+        .or_else(|| standing.refusal())
+        .map(|refusal| refusal.reason);
     let listings = policy
         .list_tools(&identity, &[(server.to_owned(), tool.to_owned())])
         .await
@@ -102,31 +109,6 @@ pub async fn explain(
         "review": withheld.map(Withheld::reason),
         "recorded": listed,
     }))
-}
-
-/// The key `id` as its record says now, and why it may not use tools at all, if that is so.
-async fn key(client: &Client, id: &str) -> Result<Option<(Caller, Option<String>)>, StoreError> {
-    let row = client
-        .query_opt(
-            "SELECT team_id, org_id, roles,
-                    CASE WHEN revoked_at IS NOT NULL THEN 'the API key is revoked'
-                         WHEN expires_at <= now() THEN 'the API key has expired'
-                         WHEN NOT tool_access THEN 'the API key may not use tools' END
-             FROM users WHERE id = $1 AND kind = 'key'",
-            &[&id],
-        )
-        .await?;
-    row.map(|row| {
-        let caller = Caller {
-            kind: CallerKind::ApiKey,
-            user: Some(id.to_owned()),
-            team: row.try_get(0)?,
-            org: row.try_get(1)?,
-            roles: row.try_get(2)?,
-        };
-        Ok((caller, row.try_get(3)?))
-    })
-    .transpose()
 }
 
 /// The person `user` as in their latest recorded MCP request, and the time of that request. What

@@ -157,7 +157,7 @@ Each request needs one credential, a token or an API key, and both use the same 
 
 For MCP sign-in, fetch public signing keys over HTTPS without credentials in the URL or mount a trusted key set using `jwks.file`. If a private issuer serves keys only over HTTP, mount the key set and update it when the issuer rotates its keys. Keep `client_secret`, `client_assertion` and `actor_token` out of `additionalParams`: other local users can read the configuration file. This exchange profile uses no separate actor token.
 
-Use this file only with a companion of the same version. Earlier releases do not answer the check that finds out who is calling, so every request would be refused. The reverse is also true: this companion refuses every MCP request from an older gateway file, because that file does not say who the check found. It also does not start while `mcp_api_keys` is in `companion.toml`. So plan a short interruption, and upgrade in this order:
+Use this file only with a companion of the same version. Earlier releases do not answer the check that finds out who is calling, so every request would be refused. The reverse is also true: this companion refuses every MCP request from an older gateway file, because that file does not say who the check found. It also does not start while `mcp_api_keys` is in `companion.toml`. **While only one of the two is changed, the companion or the gateway file, MCP requests are refused, also those of people who sign in.** Clients work again after step 2, and programs with a key after step 3. Model requests are not affected. Plan the interruption, and upgrade in this order:
 
 1. Remove `mcp_api_keys` from `companion.toml` and upgrade the companion.
 2. Replace the gateway file. The routes `tools-api-key` and `tool-calls-api-key` and their `keys` are gone. Servers under `key-servers` need no entry of their own any more.
@@ -270,7 +270,7 @@ A `requestTimeout` under one target's `policies.http` replaces the first and the
 The first request of a 2026-07-28 client is `server/discover`. If the servers answered it, one that supports only older versions would make agentgateway tell the client that none knows 2026-07-28. So would a reverse proxy that answers 404 for a stopped app. The gateway therefore answers it, in a `directResponse` entry of `mcp.yaml`, and such a server costs these clients only its own tools.
 
 - **A valid token or key is needed.** The answer is the same for every caller. It names version 2026-07-28 and says that there are tools.
-- **The audit log has no record of a `server/discover` that is answered.** A blocked person or key can connect, but learns nothing about servers or tools. Each of their lists and calls is refused and recorded.
+- **The audit log has no record of a `server/discover` that is answered.** A blocked key is refused here too, and recorded. A blocked person, or a key of a blocked team, can connect, but learns nothing about servers or tools. Each of their lists and calls is refused and recorded.
 - **Connecting works while every server is down,** and does not wait for a server that hangs. The tool list then fails or waits as described above. While the companion is down, connecting fails with status 503.
 - **Clients do not get the `instructions` that servers send** with their own answers.
 
@@ -352,7 +352,7 @@ The route's matches open four addresses for this, each with one method, that ans
 **API keys.** For programs and clients that cannot sign in. An administrator creates the key in the companion with [the admin API](../../crates/companion/README.md#api-keys), and allows it to use tools (`tool_access`). The gateway files hold no keys. The client sends `x-api-key: <key>` to the same MCP address. A key lasts until it expires or is revoked, unlike an access token, so prefer sign-in for people.
 
 - **Permissions.** The key is a caller of its own, `key:<name>`. Policies can permit it by that ID or by its team, an administrator can block it, and the audit log records it. [mcp.cedar](../cedar/policies/mcp.cedar) shows both kinds of policy.
-- **Refusals.** A key that is unknown, revoked or expired gets 401. A key without tool access gets 403 and an error that says so. Revoking a key or taking away its tool access works at every companion instance within about a second.
+- **Refusals.** A key that is unknown, revoked or expired gets 401. A key that is blocked or has no tool access gets 403 and an error that says so. Revoking or blocking a key, or taking away its tool access, works at every companion instance within about a second.
 - **Servers.** Keys and people use the same list of servers. A server with token exchange needs a person's token to exchange, so its entry has `condition: jwt != null` and callers with a key do not see it.
 - **One credential.** A request with both a token and a key is refused with 401. Neither ever reaches a server.
 - **Without an identity provider,** keys alone work. A comment on `mcpAuthentication` in [mcp.yaml](mcp.yaml) says what to remove. Clients can then also send the key as `Authorization: Bearer <key>`. Creating a key still needs an admin who signs in through a provider: the admin API has no other sign-in yet.
