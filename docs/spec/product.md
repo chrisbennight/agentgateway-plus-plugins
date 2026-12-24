@@ -511,9 +511,9 @@ with the design artwork). The design review must fix two known weaknesses before
 ### Uptime
 
 - **NFR-6** Two companion instances serve checks, the admin API, the MCP interface and the
-  dashboard. Restarting or upgrading one at a time refuses no requests (as today), unless the
-  release says otherwise. Upgrading from 1.x to the next major version does: MCP requests are
-  refused until both the companion and the gateway file are changed.
+  dashboard. Restarting or upgrading one at a time refuses no requests (as today). The only
+  exception is the upgrade from 1.x to the next major version: MCP requests, also those of people
+  who sign in, are refused until both the companion and the gateway file are changed.
 - **NFR-7** Data changes (prices, models, groups, budgets, roles, permissions) need no restart and
   apply on every instance within about a second.
 - **NFR-8** A failing price source, roll-up job or charging problem never affects request checks.
