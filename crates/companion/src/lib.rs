@@ -13,7 +13,7 @@
 //!   view.
 //! - [`ledger`]: budgets and charges in Postgres.
 //! - [`mcp`]: the MCP hook, through which Cedar decides every MCP request.
-//! - [`config`]: settings from a TOML file, secrets from the environment.
+//! - [`config`]: settings from environment variables and an optional TOML file.
 //! - [`db`] and [`migrations`]: the Postgres pool and the schema, migrated at startup.
 //! - [`keys`]: API keys as identities: their format, and finding the key a secret belongs to.
 //! - [`http`]: health, readiness, metrics, the model list, KServe's server-level paths, and the
@@ -39,6 +39,7 @@ pub mod charging;
 pub mod check;
 pub mod config;
 pub mod db;
+mod environment;
 pub mod groups;
 pub mod health;
 pub mod http;

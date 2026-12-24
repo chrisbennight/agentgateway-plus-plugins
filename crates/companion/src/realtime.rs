@@ -30,14 +30,24 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as Upstream};
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default)]
     pub endpoint: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(default = "default_max_seconds")]
     pub max_seconds: std::num::NonZeroU32,
+}
+
+/// One hour.
+fn default_max_seconds() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::MIN.saturating_add(3_599)
 }
 
 impl Settings {
     pub fn checked(&self) -> Result<reqwest::Url, Error> {
-        let mut url = reqwest::Url::parse(&self.endpoint)?;
+        // The parser's message can quote the URL, so it is not passed on.
+        let mut url = reqwest::Url::parse(&self.endpoint)
+            .map_err(|_| "live_voice.endpoint must be a ws:// URL; it is missing or not a URL")?;
         if url.scheme() != "ws"
             || !url.username().is_empty()
             || url.password().is_some()
@@ -45,7 +55,11 @@ impl Settings {
             || url.fragment().is_some()
             || !crate::config::is_model_name(&self.model)
         {
-            return Err("Realtime requires a routed model and a private ws endpoint without credentials, query, or fragment.".into());
+            return Err(
+                "live_voice.model must name a routed model, and live_voice.endpoint must be a \
+                 private ws:// URL without credentials, query, or fragment"
+                    .into(),
+            );
         }
         url.query_pairs_mut().append_pair("model", &self.model);
         Ok(url)

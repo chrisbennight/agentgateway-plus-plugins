@@ -129,6 +129,7 @@ impl Counter {
 pub struct ReconciliationSettings {
     /// The Prometheus metrics address of every agentgateway instance, such as
     /// `http://agentgateway:15020/metrics`.
+    #[serde(default)]
     pub gateways: Vec<String>,
     /// How often to read the counters and compare, in seconds.
     #[serde(default = "default_interval")]

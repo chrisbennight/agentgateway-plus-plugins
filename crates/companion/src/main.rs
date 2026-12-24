@@ -2,22 +2,23 @@
 
 use std::io::IsTerminal;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use companion::config::Config;
+use companion::config::{Config, DEFAULT_SETTINGS_FILE, Listen};
 
 /// The service agentgateway calls before each request and each server attempt.
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// The settings file, in TOML. Secrets come from environment variables, never this file.
+    /// A settings file, in TOML. Without this, the file at /etc/companion/companion.toml is
+    /// read if there is one. Environment variables give settings too, and win over the file.
     #[arg(long, env = "COMPANION_CONFIG")]
-    config: PathBuf,
+    config: Option<PathBuf>,
 
-    /// Check the settings file and exit.
+    /// Check the settings and exit.
     #[arg(long, conflicts_with = "ready")]
     check: bool,
 
@@ -34,12 +35,25 @@ struct Args {
     create_admin_key: Option<Option<String>>,
 }
 
+/// The settings file to read: the one named, or the one at the default place if it is there.
+fn settings_file(named: Option<PathBuf>) -> Option<PathBuf> {
+    named.or_else(|| {
+        let default = Path::new(DEFAULT_SETTINGS_FILE);
+        // A file that cannot even be looked for is read, so that the reason is reported.
+        default
+            .try_exists()
+            .unwrap_or(true)
+            .then(|| default.to_owned())
+    })
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
+    let file = settings_file(args.config);
     if args.ready {
-        // Only the HTTP address is read: the running service keeps its model groups when an edit
-        // to them is not valid, so such an edit must not make the health check fail.
-        return match ready_address(&args.config).and_then(probe_readiness) {
+        let address = Listen::http_address(file.as_deref(), std::env::vars_os())
+            .map_err(|error| error.to_string());
+        return match address.and_then(probe_readiness) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("companion: not ready: {error}");
@@ -47,7 +61,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    let config = match Config::load(&args.config) {
+    let config = match Config::load(file.as_deref()) {
         Ok(config) => config,
         Err(error) => {
             // Logging is not set up yet, because its level comes from the settings.
@@ -56,6 +70,9 @@ fn main() -> ExitCode {
         }
     };
     if args.check {
+        for warning in config.source_warnings() {
+            eprintln!("companion: {warning}");
+        }
         eprintln!("companion: the settings are valid");
         return ExitCode::SUCCESS;
     }
@@ -65,6 +82,7 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
+    config.report_sources();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -109,19 +127,6 @@ async fn create_admin_key(config: &Config, name: Option<String>) -> Result<(), c
             format!("{id} exists, but its secret could not be written out ({error}); revoke it")
         })?;
     Ok(())
-}
-
-/// The HTTP address in the settings file at `path`, read without checking the rest of the file.
-fn ready_address(path: &std::path::Path) -> Result<SocketAddr, String> {
-    #[derive(serde::Deserialize)]
-    struct Settings {
-        #[serde(default)]
-        listen: companion::config::Listen,
-    }
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let settings: Settings = toml::from_str(&text)
-        .map_err(|_| "the settings file's [listen] section cannot be read".to_owned())?;
-    Ok(settings.listen.http)
 }
 
 /// Sends `GET /readyz` to the HTTP server at `address` and succeeds on a 200 answer. An address
