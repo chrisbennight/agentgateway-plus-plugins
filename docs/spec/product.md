@@ -521,7 +521,8 @@ with the design artwork). The design review must fix two known weaknesses before
   enough, and everything else has a safe default, with access rules decided by the policy service
   unless the deployment says otherwise. Lists whose entries have several parts, such as identity
   providers, are given in the file. A missing or wrong setting stops startup with a message that
-  names the setting and its variable, never its value.
+  names the setting and its variable, never its value; a value of the wrong type in the file is
+  named by its line and column.
 - **NFR-3** Any OpenID Connect provider that issues standard tokens works. Tests run only in the
   project's own continuous integration, with Keycloak inside the test stack; no test uses an outside
   service or account.

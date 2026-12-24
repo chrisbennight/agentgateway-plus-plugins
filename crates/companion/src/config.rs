@@ -1078,9 +1078,13 @@ impl Config {
             overridden,
             unknown: variables.unknown,
         };
-        config
-            .finish()
-            .map_err(|error| name_variables(&error.to_string()))?;
+        config.finish().map_err(|error| {
+            let message = name_variables(&error.to_string());
+            match &config.sources.file {
+                Some(file) => format!("{}: {message}", file.display()),
+                None => message,
+            }
+        })?;
         Ok(config)
     }
 
@@ -2559,6 +2563,19 @@ mod tests {
                 assert_eq!(error.contains(name), given, "{name}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn a_setting_the_checks_refuse_is_reported_with_the_file_that_was_read() {
+        let file = "[database]\npool_size = 0\n";
+        let error = refused(Some(file), &[URL]);
+        assert!(
+            error.starts_with("companion.toml: database.pool_size"),
+            "{error}"
+        );
+        // With no file there is none to name.
+        let error = refused(None, &[URL, ("COMPANION_DATABASE_POOL_SIZE", "0")]);
+        assert!(error.starts_with("database.pool_size"), "{error}");
     }
 
     #[test]

@@ -93,7 +93,7 @@ setting is read at every start.
 | `policy.timeout_ms` | `COMPANION_POLICY_TIMEOUT_MS` | 150 | No |
 | `policy.tool_call_timeout_ms` | `COMPANION_POLICY_TOOL_CALL_TIMEOUT_MS` | 1500 | No |
 | `policy.tool_list_timeout_ms` | `COMPANION_POLICY_TOOL_LIST_TIMEOUT_MS` | 5000 | No |
-| `sign_in.model_resource` | `COMPANION_SIGN_IN_MODEL_RESOURCE` | None; required with admin issuers or MCP | No |
+| `sign_in.model_resource` | `COMPANION_SIGN_IN_MODEL_RESOURCE` | None; required with admin issuers, MCP, or an issuer's `audiences` | No |
 | `sign_in.mcp_resource` | `COMPANION_SIGN_IN_MCP_RESOURCE` | None | No |
 | `sign_in.claims.user` | `COMPANION_SIGN_IN_CLAIMS_USER` | `sub` | No |
 | `sign_in.claims.team` | `COMPANION_SIGN_IN_CLAIMS_TEAM` | `team` | No |
