@@ -9,7 +9,7 @@
 //! [`find`] is the one way to tell which key a secret is. Nothing is cached, so a change to a
 //! key applies from the next lookup, at every instance.
 
-use deadpool_postgres::Pool;
+use deadpool_postgres::{GenericClient, Pool};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Row;
 
@@ -143,8 +143,17 @@ pub async fn find(pool: &Pool, secret: &str) -> Result<Option<Found>, Error> {
         return Ok(None);
     }
     let client = pool.get().await?;
+    find_by_hash(&client, &hash(secret)).await
+}
+
+/// The key whose secret has the digest `hashed` (see [`hash`]), as [`find`] answers it. For what
+/// keeps the digest of a secret presented earlier, such as a browser session.
+pub async fn find_by_hash(
+    client: &impl GenericClient,
+    hashed: &[u8],
+) -> Result<Option<Found>, Error> {
     let statement = client.prepare_cached(FIND).await?;
-    let row = client.query_opt(&statement, &[&hash(secret)]).await?;
+    let row = client.query_opt(&statement, &[&hashed]).await?;
     row.as_ref().map(found).transpose()
 }
 

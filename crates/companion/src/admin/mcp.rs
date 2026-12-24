@@ -4,10 +4,11 @@
 //!   message and stands alone, no `Mcp-Session-Id` is handed out, and answers are plain JSON, so
 //!   either instance can serve any call. `GET` and `DELETE` answer 405, as the transport allows a
 //!   server that offers no stream of its own and no sessions.
-//! - **Signing in:** the bearer token of the admin API (see [`super::auth`]), usually an agent's
-//!   from the identity provider's client credentials grant. A request without a valid one gets 401
+//! - **Signing in:** the credential of the admin API (see [`super::auth`]): an access token,
+//!   usually an agent's from the identity provider's client credentials grant, or an API key with
+//!   admin access. Where identity providers are configured, a request without a valid one gets 401
 //!   with `WWW-Authenticate` naming the protected resource metadata at [`METADATA_PATH`], which
-//!   names the identity providers, as MCP's authorization rules require.
+//!   names them, as MCP's authorization rules require.
 //! - **Tools:** one per admin API operation, generated from [`super::OPERATIONS`] and the OpenAPI
 //!   document: the tool is named after the operation, its arguments are the operation's path and
 //!   query parameters, its JSON body as `body`, and for a change an `idempotency_key`. An operation
@@ -275,8 +276,11 @@ fn rewrite_references(value: &mut Value) {
 }
 
 /// The protected resource metadata (RFC 9728): the admin API's resource identifier, the audience
-/// its tokens carry, and the identity providers that issue them.
+/// its tokens carry, and the identity providers that issue them. Without any, there is none.
 pub async fn metadata(State(state): State<AdminState>) -> Response {
+    if state.verifier.issuers().is_empty() {
+        return super::not_found().await.into_response();
+    }
     let body = json!({
         "resource": state.resource,
         "authorization_servers": state.verifier.issuers(),
@@ -309,7 +313,7 @@ pub async fn serve(State(state): State<McpState>, request: Request<Body>) -> Res
     let (parts, body) = request.into_parts();
     let headers = &parts.headers;
     // The transport requires refusing requests a web page at another address sends, which a
-    // bearer token already prevents in practice; a client that is not a browser sends no Origin.
+    // token or key already prevents in practice; a client that is not a browser sends no Origin.
     if let Some(origin) = headers.get(header::ORIGIN)
         && !same_origin(origin, &state.admin.resource)
     {
@@ -319,13 +323,11 @@ pub async fn serve(State(state): State<McpState>, request: Request<Body>) -> Res
             "The MCP interface does not accept requests from another site.",
         );
     }
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    let admin = match super::signed_in(&state.admin, authorization).await {
+    let admin = match super::signed_in(&state.admin, headers).await {
         Ok(admin) => admin,
         Err(mut response) => {
             if response.status() == StatusCode::UNAUTHORIZED
+                && !state.admin.verifier.issuers().is_empty()
                 && let Ok(value) = HeaderValue::from_str(&format!(
                     "Bearer resource_metadata=\"{}\"",
                     metadata_url(&state.admin)

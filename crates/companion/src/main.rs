@@ -26,6 +26,12 @@ struct Args {
     /// image has no shell or HTTP client.
     #[arg(long)]
     ready: bool,
+
+    /// Create an API key with the admin role, print its secret once on standard output, and
+    /// exit. The key is called NAME, or gets a new name. Works whether or not the service is
+    /// running.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["check", "ready"])]
+    create_admin_key: Option<Option<String>>,
 }
 
 fn main() -> ExitCode {
@@ -70,6 +76,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(name) = args.create_admin_key {
+        return match runtime.block_on(create_admin_key(&config, name)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!(
+                    "--create-admin-key failed: {}",
+                    companion::db::describe_any(&error)
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
     match runtime.block_on(companion::server::run(config, shutdown_signal())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -77,6 +95,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Creates an admin key and writes its secret, and nothing else, to standard output.
+async fn create_admin_key(config: &Config, name: Option<String>) -> Result<(), companion::Error> {
+    use std::io::Write;
+    let (id, secret) = companion::admin::keys::create_admin_key(config, name).await?;
+    eprintln!("companion: created {id} with the admin role. Its secret is shown only now:");
+    let mut output = std::io::stdout();
+    writeln!(output, "{secret}")
+        .and_then(|()| output.flush())
+        .map_err(|error| {
+            format!("{id} exists, but its secret could not be written out ({error}); revoke it")
+        })?;
+    Ok(())
 }
 
 /// The HTTP address in the settings file at `path`, read without checking the rest of the file.

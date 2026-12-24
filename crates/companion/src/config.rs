@@ -80,8 +80,9 @@ pub struct Config {
 }
 
 /// The admin interface: an HTTP JSON API and a small web page on a port of its own. Admins sign
-/// in with OAuth access tokens, which the service verifies itself against each issuer's published
-/// signing keys; `sign_in.admin_claims` says which tokens grant which role.
+/// in with an API key that has a dashboard role or admin permissions, or with OAuth access
+/// tokens, which the service verifies itself against each issuer's published signing keys;
+/// `sign_in.admin_claims` says which tokens grant which role.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminSettings {
@@ -93,16 +94,49 @@ pub struct AdminSettings {
     /// Where the admin interface listens. On this machine only by default.
     #[serde(default = "default_admin_listen")]
     pub listen: SocketAddr,
-    /// The issuers whose access tokens are accepted.
+    /// The issuers whose access tokens are accepted. Without any, only API keys sign in.
+    #[serde(default)]
     pub issuers: Vec<AdminIssuer>,
-    /// Signing people in through a browser with the identity provider (OpenID Connect). Left
-    /// out, only access tokens sign in.
+    /// Signing people in through a browser: with which identity provider, if any, at which
+    /// address, and for how long. Left out, people sign in with API keys at the origin of
+    /// `resource`.
     pub browser_sign_in: Option<BrowserSignIn>,
 }
 
-/// Signing people in through a browser: the companion sends the browser to the identity
-/// provider and completes the sign-in itself, giving the browser only a session cookie (see
-/// [`crate::admin::session`]). The client secret comes from [`SIGN_IN_CLIENT_SECRET_ENV`].
+impl AdminSettings {
+    /// The origin people open the admin interface at, which a sign-in and every change made with
+    /// a browser session must come from.
+    pub fn public_origin(&self) -> String {
+        match &self.browser_sign_in {
+            Some(sign_in) => sign_in.public_origin(),
+            None => origin_of(&self.resource),
+        }
+    }
+}
+
+/// The origin of the URL `address`, or nothing if it is not one.
+fn origin_of(address: &str) -> String {
+    reqwest::Url::parse(address)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_default()
+}
+
+/// Whether browsers keep the `Secure` session cookie for `address`: an https address, or a plain
+/// http one on the computer itself.
+pub(crate) fn keeps_secure_cookies(address: &reqwest::Url) -> bool {
+    let host = address.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    address.scheme() == "https"
+        || host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Signing people in through a browser, giving the browser only a session cookie (see
+/// [`crate::admin::session`]). API keys always sign in; with `issuer`, `client_id` and
+/// `display_name` an identity provider does too: the companion sends the browser there and
+/// completes the sign-in itself, with the client secret from [`SIGN_IN_CLIENT_SECRET_ENV`].
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserSignIn {
@@ -114,14 +148,14 @@ pub struct BrowserSignIn {
     /// The identity provider, exactly as in its tokens' `iss` claim. Its settings are read from
     /// `<issuer>/.well-known/openid-configuration`. It must also be in `admin.issuers`, whose
     /// published keys verify its ID tokens.
-    pub issuer: String,
+    pub issuer: Option<String>,
     /// The companion's client at the identity provider.
-    pub client_id: String,
+    pub client_id: Option<String>,
     /// Optional scopes needed to include the configured claims in the ID token.
     #[serde(default)]
     pub additional_scopes: Vec<String>,
     /// The provider's name as people know it, shown on the sign-in page as "Sign in with ...".
-    pub display_name: String,
+    pub display_name: Option<String>,
     /// A session ends after this many minutes without use.
     #[serde(default = "default_idle_minutes")]
     pub idle_minutes: u32,
@@ -155,9 +189,16 @@ impl BrowserSignIn {
     /// The origin of [`Self::public_url`], such as `https://gateway-admin.example.com`, as
     /// browsers send it in the `Origin` header.
     pub fn public_origin(&self) -> String {
-        reqwest::Url::parse(&self.public_url)
-            .map(|url| url.origin().ascii_serialization())
-            .unwrap_or_default()
+        origin_of(&self.public_url)
+    }
+
+    /// The identity provider people also sign in with, if the settings name one.
+    pub fn provider(&self) -> Option<SignInProvider<'_>> {
+        Some(SignInProvider {
+            issuer: self.issuer.as_deref()?,
+            client_id: self.client_id.as_deref()?,
+            display_name: self.display_name.as_deref()?,
+        })
     }
 
     /// Where the identity provider returns browsers.
@@ -184,23 +225,39 @@ impl BrowserSignIn {
         }
         // The session cookie is Secure, and browsers keep a Secure cookie from a plain http
         // address only on the computer itself; anywhere else sign-in would loop.
-        let host = public.host_str().unwrap_or_default();
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let loopback = host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback());
-        if public.scheme() == "http" && !loopback {
+        if !keeps_secure_cookies(&public) {
             return Err(
                 "admin.browser_sign_in.public_url must be an https:// address; browsers keep the \
                  Secure session cookie from plain http only at localhost or 127.0.0.1"
                     .into(),
             );
         }
+        if self.idle_minutes == 0 || self.max_hours == 0 || self.max_hours > MAX_SESSION_HOURS {
+            return Err(format!(
+                "admin.browser_sign_in: idle_minutes must be at least 1, and max_hours from 1 to \
+                 {MAX_SESSION_HOURS}"
+            )
+            .into());
+        }
+        let Some(provider) = self.provider() else {
+            if self.issuer.is_some()
+                || self.client_id.is_some()
+                || self.display_name.is_some()
+                || !self.additional_scopes.is_empty()
+            {
+                return Err(
+                    "admin.browser_sign_in: give issuer, client_id and display_name together to \
+                     sign in with an identity provider, or leave all of them and \
+                     additional_scopes out"
+                        .into(),
+                );
+            }
+            return Ok(());
+        };
         let Some(issuer) = admin
             .issuers
             .iter()
-            .find(|issuer| issuer.issuer == self.issuer)
+            .find(|issuer| issuer.issuer == provider.issuer)
         else {
             return Err(
                 "admin.browser_sign_in.issuer is not in admin.issuers, whose published keys \
@@ -208,7 +265,7 @@ impl BrowserSignIn {
                     .into(),
             );
         };
-        let url = reqwest::Url::parse(&self.issuer)
+        let url = reqwest::Url::parse(provider.issuer)
             .map_err(|_| "admin.browser_sign_in.issuer is not a valid URL")?;
         if url.scheme() == "http" && !issuer.allow_insecure_http_for_demo {
             return Err(
@@ -217,7 +274,7 @@ impl BrowserSignIn {
                     .into(),
             );
         }
-        if self.client_id.trim().is_empty() || self.display_name.trim().is_empty() {
+        if provider.client_id.trim().is_empty() || provider.display_name.trim().is_empty() {
             return Err(
                 "admin.browser_sign_in: client_id and display_name must not be empty".into(),
             );
@@ -229,15 +286,8 @@ impl BrowserSignIn {
         {
             return Err("admin.browser_sign_in.additional_scopes must list individual scope names other than openid".into());
         }
-        if self.display_name.chars().count() > 100 {
+        if provider.display_name.chars().count() > 100 {
             return Err("admin.browser_sign_in.display_name must be at most 100 characters".into());
-        }
-        if self.idle_minutes == 0 || self.max_hours == 0 || self.max_hours > MAX_SESSION_HOURS {
-            return Err(format!(
-                "admin.browser_sign_in: idle_minutes must be at least 1, and max_hours from 1 to \
-                 {MAX_SESSION_HOURS}"
-            )
-            .into());
         }
         Ok(())
     }
@@ -255,6 +305,14 @@ impl BrowserSignIn {
             }
         }
     }
+}
+
+/// The identity provider of `[admin.browser_sign_in]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignInProvider<'a> {
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    pub display_name: &'a str,
 }
 
 fn default_admin_listen() -> SocketAddr {
@@ -880,20 +938,23 @@ impl Config {
         }
         if let Some(admin) = &mut config.admin {
             check_resource(&admin.resource)?;
-            let model = config
-                .sign_in
-                .model_resource
-                .as_ref()
-                .ok_or("admin requires sign_in.model_resource")?;
-            if config
-                .sign_in
-                .issuers
-                .iter()
-                .any(|i| i.audiences.contains(&admin.resource))
+            // Also without admin issuers: a model token that names the admin URL is refused.
+            if config.sign_in.model_resource.as_ref() == Some(&admin.resource)
+                || config
+                    .sign_in
+                    .issuers
+                    .iter()
+                    .any(|i| i.audiences.contains(&admin.resource))
             {
                 return Err("the admin URL cannot be a model audience".into());
             }
             for issuer in &mut admin.issuers {
+                // Admins' tokens are kept apart from callers' by their audiences.
+                let model = config
+                    .sign_in
+                    .model_resource
+                    .as_ref()
+                    .ok_or("admin.issuers requires sign_in.model_resource")?;
                 issuer.audiences.push(admin.resource.clone());
                 if issuer.audiences.contains(model)
                     || config.sign_in.issuers.iter().any(|other| {
@@ -1050,9 +1111,6 @@ impl Config {
     }
 
     fn check_admin(&self, admin: &AdminSettings) -> Result<(), Error> {
-        if admin.issuers.is_empty() {
-            return Err("admin.issuers lists no issuer, so no admin could sign in".into());
-        }
         for (index, issuer) in admin.issuers.iter().enumerate() {
             if !crate::check::identity::is_http_url(&issuer.issuer) {
                 return Err(format!(
@@ -1565,8 +1623,54 @@ mod tests {
         let no_issuers = format!(
             "{MINIMAL}\n[sign_in]\nmodel_resource = 'https://models'\n[admin]\nresource = 'https://admin'\nissuers = []\n"
         );
-        let error = Config::parse(&no_issuers).expect_err("empty issuer list");
-        assert!(error.to_string().contains("admin.issuers lists no issuer"));
+        Config::parse(&no_issuers).expect("API keys sign in without an issuer");
+    }
+
+    #[test]
+    fn without_an_identity_provider_the_admin_interface_needs_only_its_address() {
+        let admin = |resource: &str, more: &str| {
+            Config::parse(&format!(
+                "{MINIMAL}\n[admin]\nresource = '{resource}'\n{more}"
+            ))
+        };
+        let origin = |config: Config| config.admin.expect("admin").public_origin();
+        assert_eq!(
+            origin(admin("https://admin.example.test/api", "").expect("valid")),
+            "https://admin.example.test"
+        );
+        // A model token that named the admin URL would be refused, so the two stay apart.
+        let shared = Config::parse(&format!(
+            "{MINIMAL}\n[sign_in]\nmodel_resource = 'https://admin.example.test'\n\
+             [admin]\nresource = 'https://admin.example.test'\n"
+        ))
+        .expect_err("the admin URL is the model URL");
+        assert!(shared.to_string().contains("model audience"), "{shared}");
+        // The address and session lifetimes can be set without naming a provider.
+        let sign_in = "[admin.browser_sign_in]\npublic_url = 'http://localhost:9200'\n\
+                       idle_minutes = 5\n";
+        let config = admin("https://admin.example.test", sign_in).expect("valid");
+        let settings = config.admin.as_ref().expect("admin");
+        let browser = settings.browser_sign_in.as_ref().expect("set");
+        assert_eq!(browser.provider(), None);
+        assert_eq!((browser.idle_minutes, browser.max_hours), (5, 12));
+        assert_eq!(settings.public_origin(), "http://localhost:9200");
+        // Naming only a part of a provider is a mistake.
+        for part in [
+            "issuer = 'https://issuer'",
+            "client_id = 'dashboard'",
+            "display_name = 'Example ID'",
+            "additional_scopes = ['profile']",
+        ] {
+            let error = admin("https://admin", &format!("{sign_in}{part}\n")).expect_err(part);
+            assert!(error.to_string().contains("together"), "{part}: {error}");
+        }
+        for broken in ["public_url = 'http://admin.example.test'", "max_hours = 0"] {
+            let text = match broken.starts_with("public_url") {
+                true => format!("[admin.browser_sign_in]\n{broken}\n"),
+                false => format!("{sign_in}{broken}\n"),
+            };
+            assert!(admin("https://admin", &text).is_err(), "{broken}");
+        }
     }
 
     #[test]

@@ -1,5 +1,13 @@
 //! Who is using the admin interface, and with which role.
 //!
+//! An admin signs in with an access token of an identity provider, or with an API key (see
+//! [`crate::keys`]), in [`KEY_HEADER`] or as the bearer token. A request carries one of them,
+//! never both.
+//!
+//! A key holds what its record gives it: a dashboard role, which works like a person holding
+//! that role, or limited admin permissions, which work like an agent holding them (see
+//! [`Admin::key`]). Its `roles` are for access policies and never reach the role mappings.
+//!
 //! The gateway is not in front of the admin interface, so the service verifies each admin's
 //! access token itself, with the rules the gateway and the checks apply to callers:
 //!
@@ -30,13 +38,14 @@
 //! The same keys verify the ID tokens of browser sign-in ([`Verifier::id_token`]), with the
 //! client as the audience instead of the admin resource.
 //!
-//! Tokens are never logged or stored; only the admin's `issuer#user` is recorded with each
-//! change.
+//! Tokens and keys are never logged or stored; only the admin's `issuer#user`, or the key's id,
+//! is recorded with each change.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::http::{HeaderMap, header};
 use jsonwebtoken::jwk::{
     AlgorithmParameters, EllipticCurve, Jwk, KeyAlgorithm, KeyOperations, PublicKeyUse,
 };
@@ -46,8 +55,12 @@ use tokio::sync::Mutex;
 
 use super::operations::{Grant, Permission, Scope};
 use super::roles::RoleMappings;
-use crate::check::identity::{Access, Api, MAX_IDENTITY_BYTES, SignInRule};
+use crate::check::identity::{Access, Api, Caller, MAX_IDENTITY_BYTES, SignInRule, key_caller};
 use crate::config::{AdminIssuer, AdminRole, Config};
+use crate::keys::{Found, KEY_PREFIX};
+
+/// The header an API key is sent in, as for models and tools. `Authorization: Bearer` works too.
+pub(crate) use crate::check::identity::KEY_HEADER;
 
 /// Clock difference allowed when checking `exp` and `nbf`.
 pub const LEEWAY_SECONDS: u64 = 30;
@@ -77,7 +90,7 @@ const MAX_TOKEN_BYTES: usize = 16 * 1024;
 /// A signed-in admin or agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admin {
-    /// `issuer#user`, as recorded with each change.
+    /// `issuer#user`, or a key's id, as recorded with each change.
     pub id: String,
     /// Every role the role mappings grant, in the order of [`AdminRole::ALL`]. An agent holds
     /// the agent role alone.
@@ -87,8 +100,11 @@ pub struct Admin {
     /// For an agent, the permissions its data grants it now (see [`super::agents`]); empty for a
     /// person.
     pub granted: Vec<Permission>,
-    /// Only a verified person has model policy attributes.
-    pub caller: Option<crate::check::identity::Caller>,
+    /// Only a verified person, or a key, has model policy attributes.
+    pub caller: Option<Caller>,
+    /// Whether the models the policies allow are theirs to use: false for a key without model
+    /// access.
+    pub models: bool,
 }
 
 impl Admin {
@@ -100,6 +116,7 @@ impl Admin {
             teams,
             caller: None,
             granted: Vec::new(),
+            models: true,
         }
     }
 
@@ -111,7 +128,32 @@ impl Admin {
             teams: BTreeSet::new(),
             caller: None,
             granted,
+            models: true,
         }
+    }
+
+    /// Who the API key `key` administers as, if it has admin access. A key with a dashboard role
+    /// is a person holding that one role, the team lead role over the key's own team only, and
+    /// over none if it has no team. A key with limited admin permissions works like an agent
+    /// holding them. Its `roles` are for access policies and grant nothing here. Whether the key
+    /// may be used at all is for the caller to check first (see [`Found::usable`]).
+    pub fn key(key: Found) -> Option<Self> {
+        let mut admin = match key.dashboard_role {
+            Some(role) => {
+                let teams = match role {
+                    AdminRole::TeamLead => key.team.iter().cloned().collect(),
+                    _ => BTreeSet::new(),
+                };
+                Self::person(key.id.clone(), vec![role], teams)
+            }
+            None if key.permission_sets.is_empty() => return None,
+            None => Self::agent(key.id.clone(), super::agents::granted(&key.permission_sets)),
+        };
+        // The same caller, and the same say over models, as a model request with this key.
+        let (caller, refused) = key_caller(key, Api::Model);
+        admin.models = refused.is_none();
+        admin.caller = Some(caller);
+        Some(admin)
     }
 
     /// Whether this is an agent.
@@ -194,6 +236,50 @@ pub enum Refused {
     Forbidden,
     /// The issuer's keys cannot be had, so the token cannot be checked: 503.
     Unavailable,
+    /// An API key beside another credential: 401.
+    Ambiguous,
+}
+
+/// What a request to the admin API or the MCP interface signs in with. It can hold a secret, so
+/// it is never printed.
+pub enum Credential<'a> {
+    /// An API key, in [`KEY_HEADER`] or as the bearer token.
+    Key(&'a str),
+    /// The `Authorization` header, if any, to be read as an access token.
+    Token(Option<&'a str>),
+}
+
+impl<'a> Credential<'a> {
+    /// The credential of a request with `headers`. A key comes alone: beside a token, or a second
+    /// key, the request is refused.
+    pub fn of(headers: &'a HeaderMap) -> Result<Self, Refused> {
+        let keys = headers.get_all(KEY_HEADER);
+        let authorizations = headers.get_all(header::AUTHORIZATION);
+        let text = |value: &'a axum::http::HeaderValue| value.to_str().unwrap_or_default();
+        let as_bearer = authorizations
+            .iter()
+            .filter_map(|value| bearer_token(text(value)))
+            .find(|token| token.starts_with(KEY_PREFIX));
+        let Some(key) = keys.iter().next().map(text).or(as_bearer) else {
+            return Ok(Self::Token(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok()),
+            ));
+        };
+        if keys.iter().count() + authorizations.iter().count() > 1 {
+            return Err(Refused::Ambiguous);
+        }
+        Ok(Self::Key(key))
+    }
+}
+
+/// The token of an `Authorization` header value with the `Bearer` scheme.
+fn bearer_token(authorization: &str) -> Option<&str> {
+    let (scheme, token) = authorization.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(token.trim())
 }
 
 /// One verification key and the algorithms it may verify.
@@ -292,12 +378,7 @@ impl Verifier {
     /// Verifies the bearer token of an `Authorization` header value.
     pub async fn bearer(&self, authorization: Option<&str>) -> Result<Verified, Refused> {
         let token = authorization
-            .and_then(|value| {
-                let (scheme, token) = value.split_once(' ')?;
-                scheme
-                    .eq_ignore_ascii_case("bearer")
-                    .then_some(token.trim())
-            })
+            .and_then(bearer_token)
             .filter(|token| !token.is_empty())
             .ok_or(Refused::Unauthenticated("no bearer token"))?;
         if token.len() > MAX_TOKEN_BYTES {

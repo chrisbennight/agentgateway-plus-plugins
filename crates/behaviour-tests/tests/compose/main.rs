@@ -29,6 +29,7 @@ mod agents;
 mod audio;
 mod budgets;
 mod images;
+mod key_sign_in;
 mod kserve;
 mod mcp;
 #[allow(dead_code)]

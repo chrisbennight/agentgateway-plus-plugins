@@ -3,7 +3,7 @@
   "info": {
     "title": "agentgateway-plus admin API",
     "version": "1",
-    "description": "Budgets, users, teams, organizations, API keys, the model registry, the price catalog and price proposals of the companion service. An API key's id is `key:<name>`; its record is a user record. Creating or changing a key that has a dashboard role or permission sets needs the admin role itself, not only `manage_keys`. Every operation needs an OAuth access token, or a browser session from signing in at `/auth/login`, whose claims grant a role (see the role mappings, `/role-mappings`) holding the permission named in `x-permission`: the admin role holds every permission; the viewer role every permission that only reads; all human roles have `read_identity`; the finance viewer `read_spending` and `read_prices`; the team lead `read` and `read_spending` over its teams only; the developer `read_own_usage`. A person holds every role their claims are granted. `read` includes the narrower reads. A permission held over a team lead's teams reaches only the operations marked `x-team-scoped`, which read only those teams and refuse with 403 a request naming another, and an agent (a token a role mapping marks with the role `agent`) holds only the permission sets granted to it (`/agents`), named after permissions: any permission except `manage_role_mappings` and `manage_agents`, which are never available to agents. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a bearer token needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
+    "description": "Budgets, users, teams, organizations, API keys, the model registry, the price catalog and price proposals of the companion service. An API key's id is `key:<name>`; its record is a user record. Creating or changing a key that has a dashboard role or permission sets needs the admin role itself, not only `manage_keys`. Every operation needs an OAuth access token, an API key with admin access (as the bearer token or in `x-api-key`, never beside an `Authorization` header or a second key), or a browser session from signing in with either at `/auth/sign-in`. A token's claims grant a role (see the role mappings, `/role-mappings`), and a key holds its dashboard role or its permission sets, holding the permission named in `x-permission`: the admin role holds every permission; the viewer role every permission that only reads; all human roles have `read_identity`; the finance viewer `read_spending` and `read_prices`; the team lead `read` and `read_spending` over its teams only; the developer `read_own_usage`. A person holds every role their claims are granted; a key with a dashboard role holds that role alone, the team lead over the key's own team only. A key's `roles` grant nothing here. `read` includes the narrower reads. A permission held over a team lead's teams reaches only the operations marked `x-team-scoped`, which read only those teams and refuse with 403 a request naming another, and an agent (a token a role mapping marks with the role `agent`, or a key with permission sets) holds only the permission sets granted to it (`/agents`, or the key's own), named after permissions: any permission except `manage_role_mappings` and `manage_agents`, which are never available to agents. The same operations are tools of the MCP interface at `/mcp`. A change made with a browser session must carry the session's CSRF token in the `X-CSRF-Token` header and come from the configured public address (`Origin`); a request with a token or a key needs neither. Every change accepts an `Idempotency-Key` header, so a retried request does not apply twice. Every change is recorded with who made it, the kind of actor, the interface, when, and the target before and after (`/changes`). Budget and block changes apply from the next request; role mapping changes, changes to the model registry and new price versions apply at every instance within about a second; a price version takes effect at its effective time, at least two seconds after it is saved. No change needs a restart."
   },
   "paths": {
     "/api/v1/me": {
@@ -14,6 +14,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -55,6 +58,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -92,6 +98,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -188,6 +197,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -240,6 +252,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -338,6 +353,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -422,6 +440,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -502,6 +523,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -573,6 +597,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -611,6 +638,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -687,6 +717,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -761,6 +794,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -822,6 +858,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -904,6 +943,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -976,6 +1018,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1028,6 +1073,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1126,6 +1174,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1208,6 +1259,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1304,6 +1358,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1344,6 +1401,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1441,6 +1501,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1515,6 +1578,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1553,6 +1619,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1616,6 +1685,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1671,6 +1743,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1714,6 +1789,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1787,6 +1865,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1848,6 +1929,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -1901,6 +1985,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -1994,6 +2081,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2206,6 +2296,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -2275,6 +2368,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2378,6 +2474,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -2428,6 +2527,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2506,6 +2608,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -2580,6 +2685,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2666,6 +2774,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2775,6 +2886,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -2888,6 +3002,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -2934,6 +3051,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3047,6 +3167,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3088,6 +3211,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3136,6 +3262,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3210,6 +3339,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3271,6 +3403,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3324,6 +3459,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3415,6 +3553,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3490,6 +3631,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3528,6 +3672,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3605,6 +3752,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3678,6 +3828,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3755,6 +3908,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3829,6 +3985,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -3882,6 +4041,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -3950,6 +4112,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4016,6 +4181,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4062,7 +4230,7 @@
             "name": "admin",
             "in": "query",
             "required": false,
-            "description": "Only changes by this admin, `issuer#subject`.",
+            "description": "Only changes by this admin: `issuer#subject` for a person or agent signed in at an identity provider, `key:<name>` for an API key, `command-line` for the `--create-admin-key` command, `settings` for the settings file, or a price source's name.",
             "schema": {
               "type": "string"
             }
@@ -4172,6 +4340,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4219,6 +4390,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -4278,6 +4452,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4326,6 +4503,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -4431,6 +4611,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4492,6 +4675,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4530,6 +4716,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -4595,6 +4784,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4655,6 +4847,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -4758,6 +4953,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4851,6 +5049,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4925,6 +5126,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -4976,6 +5180,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5052,6 +5259,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -5113,6 +5323,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5189,6 +5402,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -5237,6 +5453,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5325,6 +5544,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -5380,6 +5602,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5545,6 +5770,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -5722,6 +5950,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -5878,6 +6109,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6012,6 +6246,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -6160,6 +6397,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6233,6 +6473,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6304,6 +6547,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -6435,6 +6681,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6555,6 +6804,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6592,6 +6844,9 @@
         "security": [
           {
             "bearer": []
+          },
+          {
+            "api_key": []
           },
           {
             "session": []
@@ -6668,6 +6923,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6716,6 +6974,9 @@
             "bearer": []
           },
           {
+            "api_key": []
+          },
+          {
             "session": []
           }
         ],
@@ -6761,13 +7022,19 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer",
-        "bearerFormat": "JWT"
+        "description": "An identity provider's access token, or an API key with admin access."
+      },
+      "api_key": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-api-key",
+        "description": "An API key with admin access, sent here instead of as the bearer token."
       },
       "session": {
         "type": "apiKey",
         "in": "cookie",
         "name": "__Host-agwp_session",
-        "description": "The browser session cookie set by signing in at `/auth/login`. Changes also need the `X-CSRF-Token` header."
+        "description": "The browser session cookie set by signing in at `/auth/sign-in`, with an API key or at the identity provider. Changes also need the `X-CSRF-Token` header."
       }
     },
     "schemas": {
@@ -7165,7 +7432,7 @@
           },
           "admin": {
             "type": "string",
-            "description": "Who made the change: `issuer#subject`."
+            "description": "Who made the change: `issuer#subject` for a person or agent signed in at an identity provider, `key:<name>` for an API key, `command-line` for the `--create-admin-key` command, `settings` for the settings file, or a price source's name."
           },
           "action": {
             "type": "string",
@@ -7210,7 +7477,7 @@
               "source",
               "settings"
             ],
-            "description": "What kind of actor made the change: `person` through the admin API or the dashboard, `agent` for a token a role mapping marks as an agent's, and `settings` for the models imported from the settings file at the first start."
+            "description": "What kind of actor made the change: `person` for a person, a key with a dashboard role, or the `--create-admin-key` command; `agent` for a token a role mapping marks as an agent's or a key with permission sets; `source` for a trusted price source; and `settings` for the models imported from the settings file at the first start."
           },
           "interface": {
             "enum": [
@@ -7220,7 +7487,7 @@
               "source_job",
               "settings"
             ],
-            "description": "Through which interface the change was made: `api` with an access token, `dashboard` with a browser session, `mcp` through the MCP interface."
+            "description": "Through which interface the change was made: `api` with an access token or API key, `dashboard` with a browser session, `mcp` through the MCP interface, `source_job` by a price source's run, and `settings` from the settings file or, for the actor `command-line`, by the `--create-admin-key` command."
           },
           "idempotency_key": {
             "type": [

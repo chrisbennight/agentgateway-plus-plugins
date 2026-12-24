@@ -150,7 +150,8 @@ impl ActorKind {
 pub enum Interface {
     /// The admin API, with an access token.
     Api,
-    /// The settings file, read at startup.
+    /// No interface: the settings file, read at startup, or a command run where the service is
+    /// installed (see [`crate::admin::keys::create_admin_key`]).
     Settings,
     /// The admin interface in a browser, with a session from browser sign-in.
     Dashboard,

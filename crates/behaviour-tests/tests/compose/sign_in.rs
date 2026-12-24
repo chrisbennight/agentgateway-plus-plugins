@@ -20,7 +20,7 @@ use crate::provider::{IdentityProvider, use_navikt};
 use crate::{Stack, client, companion_settings_override, provider, write_config, write_file};
 
 /// The admin interface's public address in the example settings, as the browser sees it.
-const PUBLIC: &str = "http://127.0.0.1:9200";
+pub(crate) const PUBLIC: &str = "http://127.0.0.1:9200";
 
 /// Keycloak's address inside the stack, the issuer's origin.
 const KEYCLOAK: &str = "http://keycloak:8080";
@@ -120,7 +120,7 @@ pub(crate) fn attach_dashboard(stack: &mut Stack, settings: &std::path::Path) {
 }
 
 /// A browser at the admin interface, with a fresh profile, logging every network request.
-async fn browser(driver: &str) -> Browser {
+pub(crate) async fn browser(driver: &str) -> Browser {
     Browser::start_with(
         driver,
         &["127.0.0.1", "keycloak"],
@@ -169,6 +169,61 @@ pub(crate) async fn signed_in(page: &Browser) -> String {
     .to_owned()
 }
 
+/// Runs `companion --create-admin-key` in the first instance's container, as an operator does,
+/// and returns the secret: the command writes it, and nothing else, to standard output. No
+/// failure shows the output.
+pub(crate) fn create_admin_key(stack: &Stack) -> String {
+    let output = stack.compose(&[
+        "exec",
+        "-T",
+        "companion-1",
+        "/usr/local/bin/companion",
+        "--create-admin-key",
+    ]);
+    assert!(
+        output.status.success(),
+        "no key: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).expect("text");
+    let secret = printed.strip_suffix('\n').expect("one line");
+    let random = secret.strip_prefix("agwp_").expect("a key's secret");
+    assert!(random.len() == 64 && random.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains(random),
+        "the secret is on standard error"
+    );
+    secret.to_owned()
+}
+
+/// Pastes `key` into the sign-in page and waits for the signed-in page.
+pub(crate) async fn sign_in_with_key(page: &Browser, key: &str) -> String {
+    wait_for(
+        page,
+        "the key field",
+        "return !!document.getElementById('key');",
+    )
+    .await;
+    page.type_into("//input[@id='key']", key).await;
+    page.click("//button[@id='sign-in-key']").await;
+    signed_in(page).await
+}
+
+/// Waits for the page shown after signing out.
+pub(crate) async fn signed_out(page: &Browser) {
+    let message = wait_for(
+        page,
+        "the sign-in page",
+        &format!(
+            "return location.href === '{PUBLIC}/auth/signed-out' && \
+             document.getElementById('message') ? document.getElementById('message').textContent \
+             : null;"
+        ),
+    )
+    .await;
+    assert_eq!(message, "You are signed out.");
+}
+
 /// Waits until the browser shows Keycloak's sign-in form, and signs in as the demo user `user`.
 pub(crate) async fn keycloak_sign_in(page: &Browser, user: &str) {
     wait_for(
@@ -186,7 +241,7 @@ pub(crate) async fn keycloak_sign_in(page: &Browser, user: &str) {
 }
 
 /// The session cookie the browser holds, with its attributes, if any.
-async fn session_cookie(page: &Browser) -> Option<Value> {
+pub(crate) async fn session_cookie(page: &Browser) -> Option<Value> {
     page.command(Method::GET, "/cookie", None)
         .await
         .as_array()
@@ -214,7 +269,7 @@ async fn html(page: &Browser) -> String {
 }
 
 /// Every address the browser requested, from its network log.
-async fn requested(page: &Browser) -> Vec<String> {
+pub(crate) async fn requested(page: &Browser) -> Vec<String> {
     let entries = page.post("/se/log", json!({"type": "performance"})).await;
     entries
         .as_array()
@@ -586,11 +641,42 @@ async fn people_sign_in_to_the_admin_interface_through_keycloak() {
     );
     assert_eq!(url(&page).await, format!("{PUBLIC}/dashboard"));
     pages.push(html(&page).await);
+    // An API key still signs in, made while the provider is down, and signing out of its
+    // session goes to no provider.
+    let key = create_admin_key(&stack);
+    let who = sign_in_with_key(&page, &key).await;
+    assert!(
+        who.starts_with("Signed in as key:admin-") && who.ends_with("(admin)."),
+        "{who}"
+    );
+    cookies.push(cookie_value(&page).await);
+    pages.push(html(&page).await);
+    page.click("//button[@id='sign-out']").await;
+    signed_out(&page).await;
+    assert!(
+        session_cookie(&page).await.is_none(),
+        "the cookie is cleared"
+    );
+    let offered = page
+        .script(
+            "return [!!document.getElementById('sign-in'), !!document.getElementById('key')];",
+            json!([]),
+        )
+        .await;
+    assert_eq!(offered, json!([true, true]), "both ways to sign in");
+    pages.push(html(&page).await);
     addresses.extend(requested(&page).await);
     page.close().await;
+    for page in &pages {
+        assert!(!page.contains(&key), "the key in a page");
+    }
+    for address in &addresses {
+        assert!(!address.contains(&key), "the key in an address");
+    }
+    assert!(!stack.companion_logs().contains(&key), "the key in the log");
 
     // Both instances restart, with Keycloak still stopped; erin's session survives at both.
-    let erin = cookies.last().expect("erin's latest session").clone();
+    let erin = cookies[cookies.len() - 2].clone();
     stack.compose_ok(&["restart", "companion-1", "companion-2"]);
     let first = stack.published("companion-1", "9200");
     let second = stack.published("companion-2", "9200");

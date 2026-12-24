@@ -81,7 +81,7 @@ listed in that README against the pinned image.
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges each request afterward from the usage counts in agentgateway's report (see [Budgets](#budgets)). |
 | Prices | The companion service keeps the price catalog requests are charged by: a price per provider route (a model through one server label), with versions, history and scheduled changes, changed through its admin API and applied at every instance without a restart (tested). agentgateway's own model catalog (`config.modelCatalog`) shapes only its own cost metric. |
-| Admin interface | The companion service serves a dashboard, an HTTP JSON API (described in OpenAPI) and an MCP interface for agents, on a dedicated listener separate from model requests. People sign in to the dashboard in a browser. Programs send separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims that a [role mapping](../crates/companion/README.md#role-mappings) names grant a role. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
+| Admin interface | The companion service serves a dashboard, an HTTP JSON API (described in OpenAPI) and an MCP interface for agents, on a dedicated listener separate from model requests. People sign in to the dashboard in a browser, with the identity provider or an API key. Programs send separate OAuth access tokens for the admin API, which the companion service verifies itself against each issuer's published keys, with the same rules as sign-in; only claims that a [role mapping](../crates/companion/README.md#role-mappings) names grant a role. They can send an [API key with admin access](#identities-and-api-keys) instead. Every change is recorded with who made it, when, and the values before and after, in the same transaction as the change (tested end to end). See [The admin interface](#paths-around-the-checks). |
 | Spend metrics | Tokens and dollars by user, team, organization, and model. |
 | Model registry | Models, their groups and their provider routes are data in the companion's database, changed through the admin API. A model is served only once an admin approves it; every instance applies an approval within about a second, without a restart or a change to agentgateway's configuration when the model's group already has its route (tested). A new deployment imports the settings file's groups once, with their models pending approval. Models callers asked for that the registry lacks, and server labels with no provider route, are listed so the registry and agentgateway's configuration cannot drift apart silently. |
 | Cedar decisions for MCP tools | The companion service checks each request through `mcpGuardrails`, for clients of current and older protocol versions. Cedar decides every `tools/call` and filters each `tools/list` for the signed-in caller. The companion records each call and each list. See [How Cedar decides MCP requests](#how-cedar-decides-mcp-requests). |
@@ -130,7 +130,7 @@ The Compose tests run model sign-in, admin sign-in, and downstream exchange usin
 
 ## Token audiences
 
-An audience identifies the API allowed to accept a token. Set `sign_in.model_resource` to the public model URL, `admin.resource` to the admin URL, and `sign_in.mcp_resource` to the public MCP URL in the companion configuration. Enabling admin or MCP requires the model URL. When none of these settings are present, the gateway checks only the model audience.
+An audience identifies the API allowed to accept a token. Set `sign_in.model_resource` to the public model URL, `admin.resource` to the admin URL, and `sign_in.mcp_resource` to the public MCP URL in the companion configuration. MCP requires the model URL, and so does `admin.issuers`; an admin interface that takes only API keys does not. When none of these settings are present, the gateway checks only the model audience.
 
 Add issuer-specific identifiers with `sign_in.issuers[].audiences` for models and `admin.issuers[].audiences` for admin. Set `jwtAuth.audiences` on the gateway to the model URL and its aliases for that issuer. For MCP, set `mcpAuthentication.resourceMetadata.resource` and an entry of `mcpAuthentication.audiences` to the MCP URL. That URL is the recommended audience for all tools and servers. For a provider that cannot issue it, add the audience it does issue, such as a client ID, to `mcpAuthentication.audiences` and to `sign_in.issuers[].mcp_audiences`. The same identifier can be listed for models and for MCP.
 
@@ -242,6 +242,14 @@ budgets, blocks, charges, the audit log and the change history name both the sam
   change also raises the `keys` data revision, for anything that does keep them.
 - **Changes** go through the admin API, at the version the admin read and recorded like any other.
   Only a full admin creates or changes a key with a dashboard role or admin permissions.
+- **Administration.** A key with a dashboard role or admin permissions administers the
+  deployment, so no identity provider is needed; a command makes the first admin key (see
+  [signing in with an API key](../crates/companion/README.md#signing-in-with-an-api-key)). A
+  dashboard sign-in with a key is a row in `sessions` holding the key's id, the digest of the
+  secret used and the dashboard role the key had. Each request looks the key up again by that
+  digest, so the session holds what the key holds then and no more, and ends if the key has
+  another role. A block and a change of dashboard role also delete the key's sessions, so undoing
+  them brings none back.
 
 Model and MCP requests accept these keys, as the next section describes. A key is refused from
 the next request at every instance once it is revoked, expired, or blocked, or its team is. An open

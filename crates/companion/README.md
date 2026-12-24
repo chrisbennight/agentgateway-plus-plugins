@@ -27,8 +27,9 @@ cargo run --release -p companion -- --config companion.toml
 | `--config` | `COMPANION_CONFIG` | The settings file, in TOML. Required. |
 | `--check` | | Check the settings file and exit. |
 | `--ready` | | Ask the running service (at the HTTP address in the settings) whether it is ready, and exit with success only if it is. The container image uses this as its health check. |
+| `--create-admin-key [NAME]` | | Create an [API key](#signing-in-with-an-api-key) with the admin role, print its secret once, and exit. |
 | | `COMPANION_DATABASE_PASSWORD` | The database password, if Postgres needs one. Passwords are never read from the settings file; a database URL there that contains one is refused. |
-| | `COMPANION_SIGN_IN_CLIENT_SECRET` | The client secret for [browser sign-in](#browser-sign-in). Required when that is configured. |
+| | `COMPANION_SIGN_IN_CLIENT_SECRET` | The client secret for [browser sign-in](#browser-sign-in). Required when the settings name its identity provider. |
 
 ## Settings
 
@@ -65,7 +66,7 @@ tool_list_timeout_ms = 5000   # optional: for all questions about one MCP tool l
 #                             # Only for tests and trying things out; never a default.
 
 [sign_in]
-model_resource = "https://models.example"  # required with admin or MCP
+model_resource = "https://models.example"  # required with MCP and with admin.issuers
 # mcp_resource = "https://mcp.example.test/mcp"
 
 [sign_in.claims]              # Optional top-level names shared across issuers
@@ -122,13 +123,14 @@ resource = "https://admin.example"
 listen = "127.0.0.1:9200"     # optional; this machine only by default
 mcp_agents_only = false       # optional: true accepts only agents' tokens at /mcp
 
-[[admin.issuers]]             # whose access tokens admins sign in with
+[[admin.issuers]]             # optional: whose access tokens admins sign in with; API keys work without
 issuer = "https://issuer.example"
 jwks_url = "https://issuer.example/keys"   # its published signing keys; https only
 # audiences = ["admin-id"]                 # optional additional admin identifiers
 # allow_insecure_http_for_demo = true      # DEMO ONLY: permits an http:// jwks_url (see below)
 
-[admin.browser_sign_in]       # optional: people sign in in a browser (see "Browser sign-in" below)
+[admin.browser_sign_in]       # optional (see "Browser sign-in" below). issuer, client_id and
+                              # display_name go together: leave them out to sign in with keys only
 public_url = "https://gateway-admin.example"   # the one address people open the admin interface at
 issuer = "https://issuer.example"   # the identity provider; must also be in admin.issuers
 client_id = "gateway-admin"   # the companion's client at the identity provider
@@ -1213,8 +1215,9 @@ requests to both companion instances. The companion verifies sessions and tokens
 
 **Signing in.**
 
-The admin API requires `Authorization: Bearer <token>` (or a browser session, see [Browser
-sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases, and must not include the model URL, its aliases or the MCP URL. An audience you list for both the admin API and MCP works for both. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read. A **finance viewer** reads spending and prices of everyone. A **team lead** reads the spending, budgets, requests and refusals of its teams only. A **developer** reads only their own usage. A person may hold several roles and holds the permissions of each. A token a mapping marks as an **agent**'s holds the permission sets granted to that agent (see [Agents and the MCP interface](#agents-and-the-mcp-interface)).
+The admin API requires an access token of an identity provider as `Authorization: Bearer <token>`,
+an [API key](#signing-in-with-an-api-key) with admin access, or a browser session. The service
+[verifies each token](src/admin/auth.rs). The issuer must appear in `admin.issuers`. The service looks up the signing key by `kid` from `jwks_url`, checks the signature with the matching RSA, elliptic-curve, or Ed25519 algorithm, and rejects shared-secret algorithms. The `iss` claim must match the issuer. The `aud` claim must include the admin URL or one of its issuer-specific aliases, and must not include the model URL, its aliases or the MCP URL. An audience you list for both the admin API and MCP works for both. Every token must include `exp`, remain unexpired, and have reached `nbf` when present, allowing 30 seconds for clock skew. Token type rules from `sign_in.issuers` apply, defaulting to `at+jwt` and `application/at+jwt`. The user claim (`sign_in.claims.user`) identifies the admin as `issuer#user`. Only claim values listed in the role mappings grant a role (see [Role mappings](#role-mappings)). An **admin** can read and change settings, and a **viewer** can only read. A **finance viewer** reads spending and prices of everyone. A **team lead** reads the spending, budgets, requests and refusals of its teams only. A **developer** reads only their own usage. A person may hold several roles and holds the permissions of each. A token a mapping marks as an **agent**'s holds the permission sets granted to that agent (see [Agents and the MCP interface](#agents-and-the-mcp-interface)).
 
 - **Permissions.** Every operation needs one permission, named in the table below and in the
   OpenAPI document (`x-permission`). The viewer role holds only the read permissions (`read`,
@@ -1315,7 +1318,7 @@ sign-in](#browser-sign-in)), and the service [verifies each token](src/admin/aut
 | `GET /my/spending`, `/my/spending/export` | `read_own_usage` | The signed-in person's own spending report and its CSV, with the same parameters except `user`, `team` and `organization`. |
 | `GET /my/spending/requests` | `read_own_usage` | Charged requests behind one of the signed-in person’s figures, including route and group filters. |
 | `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and spending this period against their personal, team and organization budgets. |
-| `GET /my/models` | `read_own_usage` | The signed-in person's policy-filtered model list and current prices. |
+| `GET /my/models` | `read_own_usage` | The policy-filtered model list of the signed-in person or key, and current prices; empty for a key without model access. |
 | `GET /spending/months` | `read_spending` | Retained calendar month boundaries, newest first. The current month has an open end. |
 | `GET /team-members?team=...` | `read` | Observed members and their personal budget warnings for a team in scope. Page with `after` and `limit`. |
 | `POST /import` | `remove_budgets` | Import a budget file (see below). |
@@ -1399,9 +1402,9 @@ is refused whole: create a deployment's keys before importing their budgets.
 An API key is an identity of its own, kept in `users` with the id `key:<name>` beside people
 ([`src/admin/keys.rs`](src/admin/keys.rs), [`src/keys.rs`](src/keys.rs)). Model requests accept a
 key that has `model_access`, sent as `x-api-key` (see [The check pipeline](#the-check-pipeline)),
-and MCP requests one that has `tool_access` (see [The MCP hook](#the-mcp-hook)). A dashboard role
-or permission sets given to a key do not yet sign it in to the admin interface. Model servers whose
-access needs the caller's own token, through token exchange, refuse a key.
+and MCP requests one that has `tool_access` (see [The MCP hook](#the-mcp-hook)). A key with a
+dashboard role or permission sets [signs in to the admin interface](#signing-in-with-an-api-key).
+Model servers whose access needs the caller's own token, through token exchange, refuse a key.
 
 ```sh
 curl -X POST http://127.0.0.1:9200/api/v1/keys \
@@ -1445,10 +1448,82 @@ curl -X POST http://127.0.0.1:9200/api/v1/keys \
 - **Budgets** of an existing key are read and changed like any user's (`owner` `user`, its id).
   `budgets.initial` in the settings cannot name a key: a key's budget is set when it is created.
 
+### Signing in with an API key
+
+A deployment needs no identity provider to be administered. A key that was given a
+`dashboard_role` or `permission_sets` signs in to the admin interface, alone or beside an
+identity provider's sign-in.
+
+**The first key.** Run the service's own binary with `--create-admin-key`, with the settings the
+service uses; in the Compose stack:
+
+```sh
+docker compose exec companion-1 /usr/local/bin/companion --create-admin-key
+```
+
+It creates a key with the `admin` role and no model or tool access, records that in the change
+history (`key.create` by `command-line`, interface `settings`), and writes the secret, and nothing
+else, to standard output. It works against the configured database whether or not the service is
+running; on a new database it first applies the migrations and the settings' budgets, as a
+starting instance does. Each run makes another key, so a lost key never locks a deployment. A name
+may be given (`--create-admin-key ops`). Keep the secret as you keep the database password:
+whoever runs this command against the database administers the deployment. There is no default
+key and no setup page.
+
+**The dashboard.** Paste a key with a dashboard role into the sign-in page. That starts an
+ordinary session (see [Browser sign-in](#browser-sign-in) for the cookie, the CSRF token and the
+lifetimes): the browser keeps the session cookie and never the key. Without an identity provider
+`/dashboard` shows the sign-in page; with one it goes to the provider, and the page with the key
+field is at `/auth/sign-in`. A key that is unknown, revoked, blocked or expired, or has no
+dashboard role, gets one and the same refusal. A sign-in form from another site is refused.
+
+A key's session ends at both instances from the next request after the key is revoked, blocked or
+expired, the secret that started it stops working, or its dashboard role is changed or removed,
+and does not come back when the key is unblocked or given the role again. Other changes keep the
+session, which holds what the key holds at each request. A session never lasts past an expiry the
+key has had since it began, so giving a key a later expiry, or none, does not lengthen its
+sessions: sign in again.
+
+**Programs and agents** send the key as `Authorization: Bearer <key>` or in `x-api-key`, to the
+admin API and to `/mcp`. A request that sends a key beside an
+`Authorization` header or a second key is refused.
+
+```sh
+curl -s http://127.0.0.1:9200/api/v1/me -H "x-api-key: $ADMIN_KEY"
+```
+
+**What a key holds.**
+
+- With a `dashboard_role`: what a person with that role holds, `team_lead` over the key's own team
+  only, and nothing of any team if it has none. Changes are recorded under the key's id as a
+  person's.
+- With `permission_sets`: what an [agent](#agents-and-the-mcp-interface) with those sets holds.
+  It cannot change role mappings or anyone's permissions, or create or change a key with admin
+  access. Changes are recorded under the key's id as an agent's.
+- With neither: nothing here, even if it may use models.
+
+A key's `roles` are for access policies. They grant no admin access, not through the role mappings
+either. A blocked team stops its members' requests to models and tools, not their administration,
+for a key in the team as for a person in it: block the key itself to stop it.
+
+**Without an identity provider**, leave out `[[admin.issuers]]` and `[[sign_in.admin_claims]]`
+(a mapping for an issuer the admin interface does not accept is refused). `[admin]` needs
+its `resource`, the address of the admin interface. Browsers keep the session cookie only from
+https, or from plain http at `localhost`, `127.0.0.1` or `[::1]`, and the sign-in page asks for a
+key only over such a connection: it looks for the `Sec-Fetch-Site` header, which browsers send
+over nothing else, so a proxy in front of the service must pass it on. Where people open the
+interface at another address than `resource`, set it as `public_url` under
+`[admin.browser_sign_in]`, which may also set the session lifetimes there:
+
+```toml
+[admin]
+resource = "http://127.0.0.1:9200"
+```
+
 ### Dashboard
 
-Open `/` or `/dashboard` at the public admin address. Set up [browser sign-in](#browser-sign-in)
-first. The dashboard uses the shared session and loads its scripts, fonts, icons and styles
+Open `/` or `/dashboard` at the public admin address and sign in with an identity provider (see
+[browser sign-in](#browser-sign-in)) or an [API key](#signing-in-with-an-api-key). The dashboard uses the shared session and loads its scripts, fonts, icons and styles
 from this address. Sign out ends the session at both instances.
 
 - Overview shows this month's totals and warnings. Spending lets you choose a retained month
@@ -1508,8 +1583,8 @@ already made keep their old periods.
 
 ### Browser sign-in
 
-With `[admin.browser_sign_in]`, people sign in to the admin interface in a browser with the
-deployment's identity provider, using OpenID Connect's authorization code flow with PKCE,
+With `issuer`, `client_id` and `display_name` under `[admin.browser_sign_in]`, people sign in to
+the admin interface in a browser with the deployment's identity provider, using OpenID Connect's authorization code flow with PKCE,
 completed on the server ([`src/admin/session.rs`](src/admin/session.rs)). Register the companion
 at the provider as a confidential client with the redirect address `<public_url>/auth/callback`
 and, if the provider asks for one, the address after signing out `<public_url>/auth/signed-out`;
@@ -1529,7 +1604,8 @@ the provider must be listed there too; plain http is allowed only when that entr
   starts at either instance and may finish at the other. The companion exchanges the code for
   tokens with its client secret, verifies the ID token (issuer, audience, signature, nonce and
   expiry), keeps only its claims, and drops the access and refresh tokens unread. A sign-in page
-  ("Sign in with `display_name`") appears only after signing out, when the provider cannot be
+  ("Sign in with `display_name`", and a field for an [API key](#signing-in-with-an-api-key))
+  appears only when asked for at `/auth/sign-in`, after signing out, when the provider cannot be
   reached, and when a sign-in fails. The [dashboard](#dashboard) shows the pages available to the signed-in person's roles.
 - **Sessions.** The browser gets only a cookie, `__Host-agwp_session`: 256 random bits,
   `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`. The `sessions` table keeps its SHA-256 digest,
@@ -1541,11 +1617,12 @@ the provider must be listed there too; plain http is allowed only when that entr
 - **The API with a session.** Every operation in the table above also accepts the session
   cookie. A change made with it must carry the session's CSRF token in the `X-CSRF-Token` header
   (the page holds it) and an `Origin` equal to `public_url`; otherwise it is refused with 403
-  (`csrf`). Requests with a bearer token do not use the cookie and need neither. Changes made
+  (`csrf`). Requests with a token or a key do not use the cookie and need neither. Changes made
   with a session are recorded with the interface `dashboard`.
 - **Signing out** (the Sign out button, `POST /auth/logout`) deletes the session, so it ends at
-  both instances, clears the cookie, and sends the browser to the provider's sign-out
-  (`end_session_endpoint`), which returns it to the sign-in page.
+  both instances and clears the cookie. A session from the provider is then sent to its sign-out
+  (`end_session_endpoint`), which returns it to the sign-in page; a key's session goes to that
+  page directly.
 - No token from the provider is put in a page, an address or the log. The session keeps only
   the claims a role mapping can match (text, or lists of text).
 - `public_url` must be https, except at `localhost`, `127.0.0.1` or `[::1]` for a demo: browsers
@@ -1596,8 +1673,9 @@ companion serves at `/mcp` on the admin port ([`src/admin/mcp.rs`](src/admin/mcp
 permission sets a platform admin grants them ([`src/admin/agents.rs`](src/admin/agents.rs)).
 
 By default, people can also use their admin access tokens at `/mcp`. Set
-`mcp_agents_only = true` under `[admin]` to accept only tokens mapped to the `agent` role
-at this endpoint. People then receive HTTP 403 at `/mcp` and keep their existing dashboard
+`mcp_agents_only = true` under `[admin]` to accept only tokens mapped to the `agent` role, and
+keys with `permission_sets`, at this endpoint. People, and keys with a `dashboard_role`, then
+receive HTTP 403 at `/mcp` and keep their existing dashboard
 and HTTP API access. The setting grants no permissions.
 
 **Registering an agent.**
@@ -1658,13 +1736,15 @@ call the admin API directly with the same token and the same permissions.
 - **Transport:** Streamable HTTP, stateless. Each `POST /mcp` holds one JSON-RPC message; no
   `Mcp-Session-Id` is handed out, and either instance answers any request. `GET` and `DELETE`
   answer 405. Protocol revisions 2025-11-25, 2025-06-18 and 2025-03-26 are served.
-- **Signing in:** `Authorization: Bearer <token>`, verified as for the admin API. Without a valid
-  token the answer is 401 with `WWW-Authenticate: Bearer
+- **Signing in:** an access token or an [API key](#signing-in-with-an-api-key), as for the admin
+  API. Where `admin.issuers` lists providers, a request without a valid one is answered 401 with
+  `WWW-Authenticate: Bearer
   resource_metadata="<origin of admin.resource>/.well-known/oauth-protected-resource"`; that
   document
   (RFC 9728) names `admin.resource` as the resource and `admin.issuers` as the authorization
-  servers. A request with an `Origin` other than that of `admin.resource` is refused with 403.
-  A person's admin token works too, with the person's role.
+  servers. Without providers there is no such document. A request with an `Origin` other than
+  that of `admin.resource` is refused with 403. A person's admin token works too, with the
+  person's role.
 - **Tools:** one per admin API operation, named after it (`list_budgets`, `create_budget`,
   `block_team`, ...), built from the operation table and the OpenAPI document, so an operation
   added to the API is a tool with nothing more to do. A tool's arguments are the operation's
@@ -1839,8 +1919,6 @@ chat and KServe models of these settings behind agentgateway.
 
 ## Not built yet
 
-- **API keys as a sign-in to the admin interface**: a key's dashboard role and permission sets do
-  not yet sign it in.
 - **Linking refusals and timeouts to requests**: a model request refused at the gateway check gets
   an id only in its audit record (the refusal does not carry it), and a check the gateway timed out
   is recorded with the service's decision, not what the caller received.

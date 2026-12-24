@@ -1,33 +1,41 @@
-//! Browser sign-in: OpenID Connect's authorization code flow with PKCE, completed on the server,
-//! and the sessions it starts.
+//! Browser sessions, and the two ways of starting one: with an API key, and at the identity
+//! provider with OpenID Connect's authorization code flow with PKCE, completed on the server.
 //!
-//! - **Signing in.** A page load without a session sends the browser straight to the identity
-//!   provider ([`LOGIN_PATH`]): the companion reads the provider's settings from
-//!   `<issuer>/.well-known/openid-configuration`, stores a random `state`, PKCE verifier and
-//!   nonce in `oidc_logins` (only a digest of `state`), and redirects. A person already signed in
-//!   at the provider comes back without typing anything. On the way back ([`CALLBACK_PATH`],
-//!   at either instance) the companion takes the stored row, at most once and within 10
-//!   minutes, exchanges the code with its client secret and the verifier, and verifies the ID
-//!   token (issuer, audience, signature with the keys of its `admin.issuers` entry, nonce and
-//!   expiry). The access and refresh tokens are dropped unread: the companion calls nothing on
-//!   the person's behalf.
-//! - **Sessions.** The browser gets only a cookie, [`COOKIE`]: 256 random bits from the operating
-//!   system, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, with no domain. The `sessions` table
-//!   holds its SHA-256 digest, the ID token's claims, and a CSRF token, so a session works at
-//!   both instances and survives a restart. A session ends after `idle_minutes` without use or
-//!   `max_hours` after it began. Roles are worked out on every request from the stored claims
-//!   and the current role mappings.
+//! - **With a key.** The sign-in page ([`SIGN_IN_PATH`]) posts the key to [`KEY_PATH`] from a
+//!   page of the admin interface; a form from another site is refused. A key that may be used and
+//!   has a dashboard role starts a session, and the browser gets only the session cookie. The key
+//!   is kept nowhere: the session holds the digest of its secret, which is what
+//!   [`crate::keys`] stores. An unknown key and one that may not sign in get the same answer.
+//! - **At the identity provider.** Where `admin.browser_sign_in` names one, a page load without a
+//!   session sends the browser straight there ([`LOGIN_PATH`]): the companion reads the
+//!   provider's settings from `<issuer>/.well-known/openid-configuration`, stores a random
+//!   `state`, PKCE verifier and nonce in `oidc_logins` (only a digest of `state`), and redirects.
+//!   A person already signed in at the provider comes back without typing anything. On the way
+//!   back ([`CALLBACK_PATH`], at either instance) the companion takes the stored row, at most once
+//!   and within 10 minutes, exchanges the code with its client secret and the verifier, and
+//!   verifies the ID token (issuer, audience, signature with the keys of its `admin.issuers`
+//!   entry, nonce and expiry). The access and refresh tokens are dropped unread: the companion
+//!   calls nothing on the person's behalf.
+//! - **Sessions.** The cookie, [`COOKIE`], holds 256 random bits from the operating system and is
+//!   `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, with no domain. The `sessions` table holds
+//!   its SHA-256 digest, what signed in, and a CSRF token, so a session works at both instances
+//!   and survives a restart. A session ends after `idle_minutes` without use or `max_hours` after
+//!   it began. What it may do is worked out on every request: from the stored claims and the
+//!   current role mappings, or from the key as it is then. A key's session also ends when the key
+//!   is revoked, blocked or expires, when the secret that started it stops, and when its
+//!   dashboard role changes.
 //! - **Changes.** A change made with a session must carry the session's CSRF token (the
 //!   `X-CSRF-Token` header for the API, a form field for signing out) and an `Origin` equal to
-//!   `public_url`; requests with a bearer token do not use the cookie and need neither.
-//! - **Signing out** ([`LOGOUT_PATH`]) deletes the session, so it ends at both instances, clears
-//!   the cookie, and sends the browser to the provider's `end_session_endpoint`, which returns it
-//!   to the sign-in page ([`SIGNED_OUT_PATH`]).
+//!   the public address; requests with a bearer token or a key do not use the cookie and need
+//!   neither.
+//! - **Signing out** ([`LOGOUT_PATH`]) deletes the session, so it ends at both instances and
+//!   clears the cookie. A session started at the identity provider is then sent to the provider's
+//!   `end_session_endpoint`, which returns the browser to [`SIGNED_OUT_PATH`]; a key's session
+//!   goes there directly.
 //!
-//! The sign-in page appears only after signing out, when the provider cannot be reached, and when
-//! a sign-in fails. No token from the provider is ever put in a page, a URL or the log.
-
-use std::sync::Arc;
+//! Where there is an identity provider, the sign-in page appears only when asked for, after
+//! signing out, when the provider cannot be reached, and when a sign-in fails. No token from the
+//! provider and no key is ever put in a page, a URL or the log.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{RawQuery, State};
@@ -37,10 +45,16 @@ use deadpool_postgres::Pool;
 use http_body_util::Full;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use tokio_postgres::Transaction;
 
 use super::AdminState;
-use super::auth::{Refused, Verifier};
+use super::auth::{Admin, Refused, Verifier};
 use crate::config::BrowserSignIn;
+use crate::keys;
+
+/// How long sessions last where the settings give no `admin.browser_sign_in`.
+const DEFAULT_IDLE_MINUTES: u32 = 30;
+const DEFAULT_MAX_HOURS: u32 = 12;
 
 /// The session cookie's name. The `__Host-` prefix makes browsers accept it only when it is
 /// `Secure`, has `Path=/` and names no domain.
@@ -62,6 +76,10 @@ pub const CALLBACK_PATH: &str = "/auth/callback";
 pub const LOGOUT_PATH: &str = "/auth/logout";
 /// The sign-in page shown after signing out.
 pub const SIGNED_OUT_PATH: &str = "/auth/signed-out";
+/// The sign-in page.
+pub const SIGN_IN_PATH: &str = "/auth/sign-in";
+/// Where the sign-in page posts an API key.
+pub const KEY_PATH: &str = "/auth/key";
 /// The signed-in landing page.
 pub const HOME_PATH: &str = "/dashboard";
 
@@ -74,7 +92,7 @@ const MAX_ANSWER_BYTES: usize = 256 * 1024;
 /// The longest return path accepted, in bytes.
 const MAX_RETURN_BYTES: usize = 512;
 
-/// The largest sign-out form accepted, in bytes.
+/// The largest sign-in or sign-out form accepted, in bytes.
 const MAX_FORM_BYTES: usize = 4 * 1024;
 
 /// Claims of the ID token not kept with the session: they only served its verification.
@@ -119,65 +137,127 @@ fn kept_for_roles(value: Value) -> Value {
     }
 }
 
-/// Browser sign-in, as configured, with the client secret.
+/// Browser sessions as configured, and the identity provider people also sign in with, if any.
+#[derive(Debug)]
 pub struct SignIn {
-    settings: BrowserSignIn,
+    /// The origin every sign-in and change must come from.
+    origin: String,
+    idle_minutes: u32,
+    max_hours: u32,
+    provider: Option<Oidc>,
+}
+
+/// The identity provider, with the client secret.
+struct Oidc {
+    issuer: String,
+    client_id: String,
+    display_name: String,
+    scope: String,
+    callback_url: String,
     client_secret: String,
     /// Whether the provider's addresses may be plain http (see `allow_insecure_http_for_demo`).
     allow_http: bool,
 }
 
-impl std::fmt::Debug for SignIn {
+impl std::fmt::Debug for Oidc {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("SignIn")
-            .field("settings", &self.settings)
+            .debug_struct("Oidc")
+            .field("issuer", &self.issuer)
+            .field("display_name", &self.display_name)
             .finish_non_exhaustive()
     }
 }
 
 impl SignIn {
-    /// Browser sign-in of `config`'s admin interface, if it has one; reads the client secret.
-    pub fn from_config(config: &crate::config::Config) -> Result<Option<Self>, crate::Error> {
-        let Some(admin) = &config.admin else {
-            return Ok(None);
+    /// Browser sign-in of `config`'s admin interface, which must have one; reads the client
+    /// secret if the settings name an identity provider.
+    pub fn from_config(config: &crate::config::Config) -> Result<Self, crate::Error> {
+        let admin = config
+            .admin
+            .as_ref()
+            .ok_or("the settings have no admin interface")?;
+        let browser = admin.browser_sign_in.as_ref();
+        let provider = match browser.and_then(|settings| Some((settings, settings.provider()?))) {
+            Some((settings, provider)) => Some(Oidc {
+                issuer: provider.issuer.to_owned(),
+                client_id: provider.client_id.to_owned(),
+                display_name: provider.display_name.to_owned(),
+                scope: settings.scope(),
+                callback_url: settings.callback_url(),
+                client_secret: BrowserSignIn::client_secret()?,
+                allow_http: admin.issuers.iter().any(|issuer| {
+                    issuer.issuer == provider.issuer && issuer.allow_insecure_http_for_demo
+                }),
+            }),
+            None => None,
         };
-        let Some(settings) = &admin.browser_sign_in else {
-            return Ok(None);
+        let sign_in = Self {
+            origin: admin.public_origin(),
+            idle_minutes: browser.map_or(DEFAULT_IDLE_MINUTES, |settings| settings.idle_minutes),
+            max_hours: browser.map_or(DEFAULT_MAX_HOURS, |settings| settings.max_hours),
+            provider,
         };
-        let allow_http = admin
-            .issuers
-            .iter()
-            .any(|issuer| issuer.issuer == settings.issuer && issuer.allow_insecure_http_for_demo);
-        Ok(Some(Self {
-            settings: settings.clone(),
-            client_secret: BrowserSignIn::client_secret()?,
-            allow_http,
-        }))
+        if !reqwest::Url::parse(&sign_in.origin)
+            .is_ok_and(|address| crate::config::keeps_secure_cookies(&address))
+        {
+            tracing::warn!(
+                address = %sign_in.origin,
+                "browsers keep the session cookie only from https, or from plain http on the \
+                 computer itself, so signing in to the dashboard at this address will not work"
+            );
+        }
+        Ok(sign_in)
     }
 
     /// The origin every change made with a session must come from.
-    pub fn public_origin(&self) -> String {
-        self.settings.public_origin()
+    pub fn public_origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Whether an identity provider signs people in too.
+    pub fn has_provider(&self) -> bool {
+        self.provider.is_some()
     }
 
     /// The sign-in pages load local dashboard assets. Forms go only to this
     /// address and, for signing out, the identity provider.
     fn page_policy(&self) -> String {
-        let provider = reqwest::Url::parse(&self.settings.issuer)
-            .map(|url| url.origin().ascii_serialization())
+        let provider = self
+            .provider
+            .as_ref()
+            .and_then(|provider| reqwest::Url::parse(&provider.issuer).ok())
+            .map(|url| format!(" {}", url.origin().ascii_serialization()))
             .unwrap_or_default();
         format!(
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; form-action 'self' {provider}; base-uri 'none'; \
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'{provider}; base-uri 'none'; \
              frame-ancestors 'none'"
         )
     }
 
+    /// The `Set-Cookie` of a new session holding `value`.
+    fn session_cookie(&self, value: &str) -> String {
+        format!(
+            "{COOKIE}={value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
+            u64::from(self.max_hours) * 3600
+        )
+    }
+
+    /// The idle time and the lifetime of a session, in seconds.
+    fn lifetimes(&self) -> (f64, f64) {
+        (
+            f64::from(self.idle_minutes) * 60.0,
+            f64::from(self.max_hours) * 3600.0,
+        )
+    }
+}
+
+impl Oidc {
     /// The provider's endpoints, read from its discovery document.
-    async fn discover(&self, verifier: &Verifier) -> Result<Provider, crate::Error> {
+    async fn discover(&self, verifier: &Verifier) -> Result<Endpoints, crate::Error> {
         let address = format!(
             "{}/.well-known/openid-configuration",
-            self.settings.issuer.trim_end_matches('/')
+            self.issuer.trim_end_matches('/')
         );
         let request = axum::http::Request::get(address.as_str())
             .header(header::ACCEPT, "application/json")
@@ -188,7 +268,7 @@ impl SignIn {
         }
         let document: Value =
             serde_json::from_slice(&body).map_err(|_| "the discovery document is not JSON")?;
-        if document.get("issuer").and_then(Value::as_str) != Some(self.settings.issuer.as_str()) {
+        if document.get("issuer").and_then(Value::as_str) != Some(self.issuer.as_str()) {
             return Err("the discovery document names another issuer".into());
         }
         let endpoint = |name: &str| -> Result<Option<reqwest::Url>, crate::Error> {
@@ -206,7 +286,7 @@ impl SignIn {
             }
             Ok(Some(url))
         };
-        Ok(Provider {
+        Ok(Endpoints {
             authorization: endpoint("authorization_endpoint")?
                 .ok_or("the discovery document has no authorization_endpoint")?,
             token: endpoint("token_endpoint")?
@@ -219,20 +299,20 @@ impl SignIn {
     async fn exchange(
         &self,
         verifier: &Verifier,
-        provider: &Provider,
+        provider: &Endpoints,
         code: &str,
         code_verifier: &str,
     ) -> Result<String, crate::Error> {
         let form: String = form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "authorization_code")
             .append_pair("code", code)
-            .append_pair("redirect_uri", &self.settings.callback_url())
+            .append_pair("redirect_uri", &self.callback_url)
             .append_pair("code_verifier", code_verifier)
             .finish();
         // client_secret_basic: both parts form-encoded, then Base64 (RFC 6749, section 2.3.1).
         let credentials = format!(
             "{}:{}",
-            form_urlencoded::byte_serialize(self.settings.client_id.as_bytes()).collect::<String>(),
+            form_urlencoded::byte_serialize(self.client_id.as_bytes()).collect::<String>(),
             form_urlencoded::byte_serialize(self.client_secret.as_bytes()).collect::<String>()
         );
         let mut authorization = HeaderValue::try_from(format!(
@@ -261,7 +341,7 @@ impl SignIn {
 }
 
 /// The identity provider's endpoints.
-struct Provider {
+struct Endpoints {
     authorization: reqwest::Url,
     token: reqwest::Url,
     end_session: Option<reqwest::Url>,
@@ -270,20 +350,85 @@ struct Provider {
 /// A signed-in browser session.
 #[derive(Debug)]
 pub struct Session {
-    /// `issuer#user`.
-    pub admin: String,
-    pub claims: Map<String, Value>,
+    who: Who,
     csrf_token: String,
 }
 
+/// What a session was started with.
+#[derive(Debug)]
+enum Who {
+    /// A sign-in at the identity provider: `issuer#user`, and the ID token's claims that roles
+    /// are worked out from.
+    Provider {
+        admin: String,
+        claims: Map<String, Value>,
+    },
+    /// An API key: who the key is now.
+    Key(Admin),
+}
+
 impl Session {
-    /// Whether `token` is this session's CSRF token. Digests of both are compared, so the time
-    /// taken says nothing about how much of the token was right.
-    pub fn csrf_matches(&self, token: Option<&str>) -> bool {
-        token.is_some_and(|token| {
-            Sha256::digest(token.as_bytes()) == Sha256::digest(self.csrf_token.as_bytes())
-        })
+    /// Who the session signs in, with what they may do now.
+    pub fn admin(&self, verifier: &Verifier) -> Result<Admin, Refused> {
+        match &self.who {
+            Who::Provider { admin, claims } => verifier.person(admin.clone(), claims),
+            Who::Key(admin) => Ok(admin.clone()),
+        }
     }
+
+    /// `issuer#user`, or the key's id.
+    fn id(&self) -> &str {
+        match &self.who {
+            Who::Provider { admin, .. } => admin,
+            Who::Key(admin) => &admin.id,
+        }
+    }
+
+    /// Whether `token` is this session's CSRF token.
+    pub fn csrf_matches(&self, token: Option<&str>) -> bool {
+        same_token(&self.csrf_token, token)
+    }
+}
+
+/// Whether `token` is the CSRF token `expected`. Digests of both are compared, so the time taken
+/// says nothing about how much of the token was right.
+fn same_token(expected: &str, token: Option<&str>) -> bool {
+    token.is_some_and(|token| {
+        Sha256::digest(token.as_bytes()) == Sha256::digest(expected.as_bytes())
+    })
+}
+
+/// Ends every session the key `id` started. Run in the transaction of a change that takes access,
+/// after which none of them may go on, not even if a later change undoes this one.
+pub(super) async fn end_for_key(
+    transaction: &Transaction<'_>,
+    id: &str,
+) -> Result<(), tokio_postgres::Error> {
+    transaction
+        .execute("DELETE FROM sessions WHERE key_id = $1", &[&id])
+        .await?;
+    Ok(())
+}
+
+/// Ends the sessions of the key `id` no later than the key expires. Run in the transaction that
+/// starts a session or writes the key's expiry, holding the key's record. A session then ends by
+/// every expiry its key has had since it began, so a key that lapsed gets none of them back with a
+/// later expiry, however long the change that extends it takes to commit.
+pub(super) async fn bound_to_key(
+    transaction: &Transaction<'_>,
+    id: &str,
+) -> Result<(), tokio_postgres::Error> {
+    transaction
+        .execute(
+            "UPDATE sessions s
+             SET expires_at = u.expires_at,
+                 idle_expires_at = least(s.idle_expires_at, u.expires_at)
+             FROM users u
+             WHERE s.key_id = $1 AND u.id = s.key_id AND s.expires_at > u.expires_at",
+            &[&id],
+        )
+        .await?;
+    Ok(())
 }
 
 /// Whether a change made with a session comes from a page of the admin interface: its `Origin`
@@ -294,7 +439,7 @@ pub fn change_allowed(sign_in: &SignIn, session: &Session, headers: &HeaderMap) 
         .and_then(|value| value.to_str().ok());
     let mut tokens = headers.get_all(CSRF_HEADER).iter();
     let token = tokens.next().and_then(|value| value.to_str().ok());
-    origin == Some(sign_in.public_origin().as_str())
+    origin == Some(sign_in.public_origin())
         && tokens.next().is_none()
         && session.csrf_matches(token)
 }
@@ -318,9 +463,10 @@ fn named_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-/// The session the request's cookie names, if it has not expired and came from the provider
-/// configured now (a session from a provider since replaced no longer counts); using it pushes
-/// its idle expiry back.
+/// The session the request's cookie names, if it has not expired; using it pushes its idle expiry
+/// back. A session from an identity provider since replaced no longer counts. A key's session
+/// counts only while the secret that started it signs its key in and the key has the dashboard
+/// role it had then, and is ended otherwise.
 pub async fn find(
     pool: &Pool,
     sign_in: &SignIn,
@@ -329,30 +475,76 @@ pub async fn find(
     let Some(value) = cookie_value(headers) else {
         return Ok(None);
     };
-    let idle = f64::from(sign_in.settings.idle_minutes) * 60.0;
+    let (idle, _) = sign_in.lifetimes();
+    let issuer = sign_in
+        .provider
+        .as_ref()
+        .map(|provider| provider.issuer.as_str());
     let client = pool.get().await?;
     let row = client
         .query_opt(
             "UPDATE sessions
              SET last_used_at = now(),
                  idle_expires_at = least(now() + make_interval(secs => $2), expires_at)
-             WHERE id_digest = $1 AND issuer = $3
+             WHERE id_digest = $1 AND (issuer = $3 OR key_id IS NOT NULL)
                AND idle_expires_at > now() AND expires_at > now()
-             RETURNING issuer, subject, claims::text, csrf_token",
-            &[&digest(&value), &idle, &sign_in.settings.issuer],
+             RETURNING issuer, subject, claims::text, csrf_token, key_id, key_secret, key_role",
+            &[&digest(&value), &idle, &issuer],
         )
         .await?;
     let Some(row) = row else {
         return Ok(None);
     };
-    let issuer: String = row.try_get(0)?;
-    let subject: String = row.try_get(1)?;
-    let claims: Map<String, Value> = serde_json::from_str(row.try_get(2)?)?;
-    Ok(Some(Session {
-        admin: format!("{issuer}#{subject}"),
-        claims,
-        csrf_token: row.try_get(3)?,
-    }))
+    let csrf_token: String = row.try_get(3)?;
+    let who = match row.try_get::<_, Option<String>>(4)? {
+        Some(key_id) => {
+            let secret: Vec<u8> = row.try_get(5)?;
+            let role: String = row.try_get(6)?;
+            // The role is compared here too, so it does not matter whether whoever changed it
+            // ended the key's sessions.
+            let admin = keys::find_by_hash(&client, &secret)
+                .await?
+                .filter(|key| {
+                    key.id == key_id
+                        && key.usable()
+                        && key.dashboard_role.is_some_and(|held| held.name() == role)
+                })
+                .and_then(Admin::key);
+            let Some(admin) = admin else {
+                client
+                    .execute(
+                        "DELETE FROM sessions WHERE id_digest = $1",
+                        &[&digest(&value)],
+                    )
+                    .await?;
+                return Ok(None);
+            };
+            // A change that takes access ends the key's sessions as it commits, and may have
+            // come between reading the session and reading the key, as may the session's end:
+            // the session must still be there and not over, or what was just read is not for it.
+            if client
+                .query_opt(
+                    "SELECT 1 FROM sessions WHERE id_digest = $1
+                     AND idle_expires_at > now() AND expires_at > now()",
+                    &[&digest(&value)],
+                )
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            Who::Key(admin)
+        }
+        None => {
+            let issuer: String = row.try_get(0)?;
+            let subject: String = row.try_get(1)?;
+            Who::Provider {
+                admin: format!("{issuer}#{subject}"),
+                claims: serde_json::from_str(row.try_get(2)?)?,
+            }
+        }
+    };
+    Ok(Some(Session { who, csrf_token }))
 }
 
 /// The SHA-256 digest of `text`.
@@ -447,53 +639,116 @@ fn html_response(sign_in: &SignIn, status: StatusCode, html: String) -> Response
     response
 }
 
-/// The sign-in page, with `message` and one button to the identity provider.
-fn sign_in_page(sign_in: &SignIn, status: StatusCode, message: &str) -> Response {
-    let link = format!(
-        "{LOGIN_PATH}?{}",
-        form_urlencoded::Serializer::new(String::new())
-            .append_pair("return", HOME_PATH)
-            .finish()
-    );
-    page(
-        sign_in,
-        status,
-        "Sign in",
-        &format!(
-            "<p id=\"message\">{message}</p>\n<p><a class=\"btn primary signin-btn\" id=\"sign-in\" href=\"{link}\">Sign in with \
-             {name}</a></p>",
-            message = escaped(message),
-            link = escaped(&link),
-            name = escaped(&sign_in.settings.display_name),
-        ),
-    )
+/// Whether the browser says its connection protects what it sends: browsers send the
+/// `Sec-Fetch-Site` header only over https or to the computer itself, whatever stands between
+/// them and this service.
+fn protected(headers: &HeaderMap) -> bool {
+    headers.contains_key("sec-fetch-site")
 }
 
-fn unreachable_page(sign_in: &SignIn) -> Response {
+/// The sign-in page, with `message`, the identity provider's button if there is one, and, if the
+/// request's connection [is protected](protected), the form for an API key.
+fn sign_in_page(
+    sign_in: &SignIn,
+    headers: &HeaderMap,
+    status: StatusCode,
+    message: &str,
+) -> Response {
+    let mut body = format!("<p id=\"message\">{}</p>\n", escaped(message));
+    if let Some(provider) = &sign_in.provider {
+        let link = format!(
+            "{LOGIN_PATH}?{}",
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair("return", HOME_PATH)
+                .finish()
+        );
+        body.push_str(&format!(
+            "<p><a class=\"btn primary signin-btn\" id=\"sign-in\" href=\"{link}\">Sign in with \
+             {name}</a></p>\n",
+            link = escaped(&link),
+            name = escaped(&provider.display_name),
+        ));
+    }
+    let style = if sign_in.has_provider() {
+        "btn"
+    } else {
+        "btn primary"
+    };
+    if !protected(headers) {
+        body.push_str("<p>Signing in with a key needs an https:// address.</p>\n");
+        return page(sign_in, status, "Sign in", &body);
+    }
+    body.push_str(&format!(
+        "<form class=\"signin-key\" method=\"post\" action=\"{KEY_PATH}\">\n\
+         <label for=\"key\">API key</label>\n\
+         <input class=\"input\" id=\"key\" name=\"key\" type=\"password\" autocomplete=\"off\" \
+         spellcheck=\"false\" autocapitalize=\"off\" required>\n\
+         <button class=\"{style} signin-btn\" id=\"sign-in-key\" type=\"submit\">Sign in with a key\
+         </button>\n</form>"
+    ));
+    page(sign_in, status, "Sign in", &body)
+}
+
+fn unreachable_page(sign_in: &SignIn, headers: &HeaderMap, provider: &Oidc) -> Response {
     sign_in_page(
         sign_in,
+        headers,
         StatusCode::SERVICE_UNAVAILABLE,
         &format!(
             "{} cannot be reached right now. Try again shortly.",
-            sign_in.settings.display_name
+            provider.display_name
         ),
     )
 }
 
-fn failed_page(sign_in: &SignIn) -> Response {
+fn failed_page(sign_in: &SignIn, headers: &HeaderMap) -> Response {
     sign_in_page(
         sign_in,
+        headers,
         StatusCode::BAD_REQUEST,
         "The sign-in did not complete. Sign in again.",
     )
 }
 
-fn starting_page(sign_in: &SignIn) -> Response {
+fn starting_page(sign_in: &SignIn, headers: &HeaderMap) -> Response {
     sign_in_page(
         sign_in,
+        headers,
         StatusCode::SERVICE_UNAVAILABLE,
         "The service is starting. Try again shortly.",
     )
+}
+
+/// The one answer to every key that does not sign in, so it tells nothing about the key.
+fn key_refused_page(sign_in: &SignIn, headers: &HeaderMap) -> Response {
+    sign_in_page(
+        sign_in,
+        headers,
+        StatusCode::UNAUTHORIZED,
+        "This key cannot sign in. Check that all of it was pasted, and that it has a dashboard \
+         role and may still be used.",
+    )
+}
+
+/// The refusal of a form that did not come from a page of the admin interface.
+fn other_site_page(sign_in: &SignIn, title: &str) -> Response {
+    page(
+        sign_in,
+        StatusCode::FORBIDDEN,
+        title,
+        &format!(
+            "<p id=\"message\">This request did not come from a page of the admin interface at {}, \
+             so it was refused.</p>",
+            escaped(&sign_in.origin)
+        ),
+    )
+}
+
+/// Whether the request says it comes from a page of the admin interface.
+fn from_this_site(sign_in: &SignIn, headers: &HeaderMap) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = origins.next().and_then(|value| value.to_str().ok());
+    origin == Some(sign_in.public_origin()) && origins.next().is_none()
 }
 
 /// A redirect to `location`.
@@ -504,28 +759,29 @@ fn redirect(location: &str) -> Response {
     }
 }
 
-/// The browser sign-in of `state`; the routes are added only when there is one.
-fn configured(state: &AdminState) -> &Arc<SignIn> {
+/// The identity provider of `state`; its routes are added only when there is one.
+fn configured(state: &AdminState) -> &Oidc {
     state
         .sign_in
+        .provider
         .as_ref()
-        .expect("the sign-in routes exist only with browser sign-in")
+        .expect("the provider's routes exist only with a provider")
 }
 
 /// Sends the browser to the identity provider, to come back to `return_to`.
-async fn start(state: &AdminState, return_to: String) -> Response {
-    let sign_in = configured(state);
+async fn start(state: &AdminState, headers: &HeaderMap, return_to: String) -> Response {
+    let (sign_in, oidc) = (&state.sign_in, configured(state));
     if !state.readiness.is_migrated() {
-        return starting_page(sign_in);
+        return starting_page(sign_in, headers);
     }
-    let provider = match sign_in.discover(&state.verifier).await {
+    let provider = match oidc.discover(&state.verifier).await {
         Ok(provider) => provider,
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 "browser sign-in: cannot read the identity provider's settings"
             );
-            return unreachable_page(sign_in);
+            return unreachable_page(sign_in, headers, oidc);
         }
     };
     let (Ok(login_state), Ok(code_verifier), Ok(nonce)) = (random(), random(), random()) else {
@@ -554,7 +810,7 @@ async fn start(state: &AdminState, return_to: String) -> Response {
     };
     if let Err(error) = stored.await {
         tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot store a sign-in");
-        return starting_page(sign_in);
+        return starting_page(sign_in, headers);
     }
     let challenge = <base64ct::Base64UrlUnpadded as base64ct::Encoding>::encode_string(
         &Sha256::digest(code_verifier.as_bytes()),
@@ -563,9 +819,9 @@ async fn start(state: &AdminState, return_to: String) -> Response {
     location
         .query_pairs_mut()
         .append_pair("response_type", "code")
-        .append_pair("client_id", &sign_in.settings.client_id)
-        .append_pair("redirect_uri", &sign_in.settings.callback_url())
-        .append_pair("scope", &sign_in.settings.scope())
+        .append_pair("client_id", &oidc.client_id)
+        .append_pair("redirect_uri", &oidc.callback_url)
+        .append_pair("scope", &oidc.scope)
         .append_pair("state", &login_state)
         .append_pair("nonce", &nonce)
         .append_pair("code_challenge", &challenge)
@@ -581,10 +837,15 @@ async fn start(state: &AdminState, return_to: String) -> Response {
 }
 
 /// `GET /auth/login`: starts a sign-in, returning to the `return` path afterwards.
-pub async fn login(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
+pub async fn login(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let parameters = parameters(raw.as_deref());
     start(
         &state,
+        &headers,
         return_path(parameters.get("return").map(String::as_str)),
     )
     .await
@@ -596,20 +857,20 @@ pub async fn callback(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let sign_in = configured(&state);
+    let (sign_in, oidc) = (&state.sign_in, configured(&state));
     if !state.readiness.is_migrated() {
-        return starting_page(sign_in);
+        return starting_page(sign_in, &headers);
     }
     let parameters = parameters(raw.as_deref());
     let Some(login_state) = parameters.get("state") else {
-        return failed_page(sign_in);
+        return failed_page(sign_in, &headers);
     };
     let started_here = named_cookie(&headers, LOGIN_COOKIE).is_some_and(|started| {
         Sha256::digest(started.as_bytes()) == Sha256::digest(login_state.as_bytes())
     });
     if !started_here {
         tracing::info!("browser sign-in: a return to a browser that did not start the sign-in");
-        return failed_page(sign_in);
+        return failed_page(sign_in, &headers);
     }
     // The sign-in is taken, so it completes at most once, whatever happens next.
     let taken = async {
@@ -630,11 +891,11 @@ pub async fn callback(
         Ok(Some(taken)) => taken,
         Ok(None) => {
             tracing::info!("browser sign-in: a return with an unknown or expired state");
-            return failed_page(sign_in);
+            return failed_page(sign_in, &headers);
         }
         Err(error) => {
             tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot read a sign-in");
-            return starting_page(sign_in);
+            return starting_page(sign_in, &headers);
         }
     };
     let Some(code) = parameters
@@ -642,42 +903,37 @@ pub async fn callback(
         .filter(|_| !parameters.contains_key("error"))
     else {
         tracing::info!("browser sign-in: the identity provider returned no code");
-        return failed_page(sign_in);
+        return failed_page(sign_in, &headers);
     };
-    let provider = match sign_in.discover(&state.verifier).await {
+    let provider = match oidc.discover(&state.verifier).await {
         Ok(provider) => provider,
         Err(error) => {
             tracing::warn!(error = %error, "browser sign-in: cannot read the identity provider's settings");
-            return unreachable_page(sign_in);
+            return unreachable_page(sign_in, &headers, oidc);
         }
     };
-    let id_token = match sign_in
+    let id_token = match oidc
         .exchange(&state.verifier, &provider, code, &code_verifier)
         .await
     {
         Ok(token) => token,
         Err(error) => {
             tracing::warn!(error = %error, "browser sign-in: the code could not be exchanged");
-            return failed_page(sign_in);
+            return failed_page(sign_in, &headers);
         }
     };
     let (claims, admin) = match state
         .verifier
-        .id_token(
-            &id_token,
-            &sign_in.settings.issuer,
-            &sign_in.settings.client_id,
-            &nonce,
-        )
+        .id_token(&id_token, &oidc.issuer, &oidc.client_id, &nonce)
         .await
     {
         Ok(verified) => verified,
-        Err(Refused::Unavailable) => return unreachable_page(sign_in),
+        Err(Refused::Unavailable) => return unreachable_page(sign_in, &headers, oidc),
         Err(Refused::Unauthenticated(reason)) => {
             tracing::warn!(reason, "browser sign-in: the ID token was refused");
-            return failed_page(sign_in);
+            return failed_page(sign_in, &headers);
         }
-        Err(Refused::Forbidden) => return failed_page(sign_in),
+        Err(Refused::Forbidden | Refused::Ambiguous) => return failed_page(sign_in, &headers),
     };
     drop(id_token);
     let claims: Map<String, Value> = claims
@@ -686,14 +942,13 @@ pub async fn callback(
         .map(|(name, value)| (name, kept_for_roles(value)))
         .collect();
     let subject = admin
-        .strip_prefix(&format!("{}#", sign_in.settings.issuer))
+        .strip_prefix(&format!("{}#", oidc.issuer))
         .unwrap_or_default()
         .to_owned();
     let (Ok(value), Ok(csrf_token)) = (random(), random()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let idle = f64::from(sign_in.settings.idle_minutes) * 60.0;
-    let lifetime = f64::from(sign_in.settings.max_hours) * 3600.0;
+    let (idle, lifetime) = sign_in.lifetimes();
     let created = async {
         let client = state.pool.get().await?;
         client
@@ -708,7 +963,7 @@ pub async fn callback(
                          now() + make_interval(secs => $7::float8))",
                 &[
                     &digest(&value),
-                    &sign_in.settings.issuer,
+                    &oidc.issuer,
                     &subject,
                     &Value::Object(claims).to_string(),
                     &csrf_token,
@@ -721,15 +976,11 @@ pub async fn callback(
     };
     if let Err(error) = created.await {
         tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot store the session");
-        return starting_page(sign_in);
+        return starting_page(sign_in, &headers);
     }
     tracing::info!("browser sign-in: signed in");
     let mut response = redirect(&return_to);
-    let cookie = format!(
-        "{COOKIE}={value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
-        u64::from(sign_in.settings.max_hours) * 3600
-    );
-    if let Ok(cookie) = HeaderValue::try_from(cookie) {
+    if let Ok(cookie) = HeaderValue::try_from(sign_in.session_cookie(&value)) {
         response.headers_mut().append(header::SET_COOKIE, cookie);
     }
     response.headers_mut().append(
@@ -741,31 +992,167 @@ pub async fn callback(
     response
 }
 
-/// `GET /dashboard`: the signed-in landing page, or, without a session, straight to the
-/// identity provider.
-pub async fn home(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    let sign_in = configured(&state);
-    if !state.readiness.is_migrated() {
-        return starting_page(sign_in);
+/// Starts a session for the key `secret`, if it signs in: it may be used and has a dashboard
+/// role. The session the browser held before, `old`, ends. Returns the new session's cookie value
+/// and the key's id.
+async fn start_key_session(
+    pool: &Pool,
+    sign_in: &SignIn,
+    secret: &str,
+    old: Option<String>,
+) -> Result<Option<(String, String)>, crate::Error> {
+    if !secret.starts_with(keys::KEY_PREFIX) {
+        return Ok(None);
     }
-    let session = match find(&state.pool, sign_in, &headers).await {
-        Ok(Some(session)) => session,
-        Ok(None) => return start(&state, HOME_PATH.to_owned()).await,
+    let hashed = keys::hash(secret);
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    // Holds the key's record, so a change to the key either is committed before it is read here,
+    // or waits for the session and then ends it.
+    transaction
+        .execute(
+            "SELECT 1 FROM users u JOIN key_secrets s ON s.key_id = u.id WHERE s.hash = $1
+             FOR SHARE OF u",
+            &[&hashed],
+        )
+        .await?;
+    let Some(key) = keys::find_by_hash(&transaction, &hashed)
+        .await?
+        .filter(keys::Found::usable)
+    else {
+        return Ok(None);
+    };
+    let Some(role) = key.dashboard_role else {
+        return Ok(None);
+    };
+    if let Some(old) = old {
+        transaction
+            .execute(
+                "DELETE FROM sessions WHERE id_digest = $1",
+                &[&digest(&old)],
+            )
+            .await?;
+    }
+    let (value, csrf_token) = (random()?, random()?);
+    let (idle, lifetime) = sign_in.lifetimes();
+    transaction
+        .execute(
+            "INSERT INTO sessions (id_digest, key_id, key_secret, key_role, csrf_token,
+                                   idle_expires_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5,
+                     now() + make_interval(secs => least($6::float8, $7::float8)),
+                     now() + make_interval(secs => $7::float8))",
+            &[
+                &digest(&value),
+                &key.id,
+                &hashed,
+                &role.name(),
+                &csrf_token,
+                &idle,
+                &lifetime,
+            ],
+        )
+        .await?;
+    bound_to_key(&transaction, &key.id).await?;
+    transaction.commit().await?;
+    // Only a key that signs in gets this far, so no one else can make the service write. The
+    // session is committed and the old one gone, so a failure here must not lose the cookie.
+    if let Err(error) = client
+        .execute("DELETE FROM sessions WHERE idle_expires_at <= now()", &[])
+        .await
+    {
+        tracing::warn!(error = %crate::db::describe_any(&error.into()), "browser sign-in: cannot remove expired sessions");
+    }
+    Ok(Some((value, key.id)))
+}
+
+/// `POST /auth/key`: signs in with the API key of the sign-in page's form. The key is read from
+/// the form, used to look the key up, and kept nowhere.
+pub async fn sign_in_with_key(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let sign_in = &state.sign_in;
+    if !state.readiness.is_migrated() {
+        return starting_page(sign_in, &headers);
+    }
+    if !from_this_site(sign_in, &headers) {
+        return other_site_page(sign_in, "Sign in");
+    }
+    let form = match axum::body::to_bytes(body, MAX_FORM_BYTES).await {
+        Ok(form) => form,
         Err(error) => {
-            tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot read a session");
-            return starting_page(sign_in);
+            tracing::info!(error = %error, "browser sign-in: cannot read the sign-in form");
+            return sign_in_page(
+                sign_in,
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "The form could not be read. Sign in again.",
+            );
         }
     };
+    let Some(secret) = form_urlencoded::parse(&form)
+        .find(|(name, _)| name == "key")
+        .map(|(_, value)| value)
+    else {
+        return key_refused_page(sign_in, &headers);
+    };
+    let old = cookie_value(&headers);
+    let (value, id) = match start_key_session(&state.pool, sign_in, secret.trim(), old).await {
+        Ok(Some(started)) => started,
+        Ok(None) => {
+            tracing::info!("browser sign-in: a key was refused");
+            return key_refused_page(sign_in, &headers);
+        }
+        Err(error) => {
+            tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot start a session with a key");
+            return starting_page(sign_in, &headers);
+        }
+    };
+    tracing::info!(key = %id, "browser sign-in: signed in with a key");
+    let mut response = redirect(HOME_PATH);
+    if let Ok(cookie) = HeaderValue::try_from(sign_in.session_cookie(&value)) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+/// `GET /auth/sign-in`: the sign-in page.
+pub async fn sign_in(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    let message = if state.sign_in.has_provider() || !protected(&headers) {
+        "Sign in to administer this deployment."
+    } else {
+        "Paste an API key that has a dashboard role."
+    };
+    sign_in_page(&state.sign_in, &headers, StatusCode::OK, message)
+}
+
+/// `GET /dashboard`: the signed-in landing page, or, without a session, straight to the
+/// identity provider, or to the sign-in page where there is none.
+pub async fn home(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    if !state.readiness.is_migrated() {
+        return starting_page(&state.sign_in, &headers);
+    }
+    let session = match find(&state.pool, &state.sign_in, &headers).await {
+        Ok(Some(session)) => session,
+        Ok(None) if state.sign_in.has_provider() => {
+            return start(&state, &headers, HOME_PATH.to_owned()).await;
+        }
+        Ok(None) => return sign_in(State(state), headers).await,
+        Err(error) => {
+            tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot read a session");
+            return starting_page(&state.sign_in, &headers);
+        }
+    };
+    let sign_in = &state.sign_in;
     let sign_out = format!(
         "<form method=\"post\" action=\"{LOGOUT_PATH}\">\n<input type=\"hidden\" name=\"csrf\" \
          id=\"csrf\" value=\"{csrf}\">\n<button id=\"sign-out\" type=\"submit\">Sign out</button>\n\
          </form>",
         csrf = escaped(&session.csrf_token)
     );
-    let shown = match state
-        .verifier
-        .person(session.admin.clone(), &session.claims)
-    {
+    let shown = match session.admin(&state.verifier) {
         Ok(admin) => (
             StatusCode::OK,
             format!(
@@ -779,12 +1166,12 @@ pub async fn home(State(state): State<AdminState>, headers: HeaderMap) -> Respon
                     .join(", ")
             ),
         ),
-        Err(Refused::Unavailable) => return starting_page(sign_in),
+        Err(Refused::Unavailable) => return starting_page(sign_in, &headers),
         Err(_) => (
             StatusCode::FORBIDDEN,
             format!(
                 "Signed in as {}. No role mapping grants you access to the admin interface.",
-                session.admin
+                session.id()
             ),
         ),
     };
@@ -808,26 +1195,16 @@ pub async fn home(State(state): State<AdminState>, headers: HeaderMap) -> Respon
     )
 }
 
-/// `POST /auth/logout`: ends the session at both instances, clears the cookie, and sends the
-/// browser to the identity provider's sign-out, which returns it to the sign-in page.
+/// `POST /auth/logout`: ends the session at both instances and clears the cookie. A session from
+/// the identity provider is sent to its sign-out, which returns it to the sign-in page; any other
+/// goes there directly.
 pub async fn logout(State(state): State<AdminState>, headers: HeaderMap, body: Body) -> Response {
-    let sign_in = configured(&state);
+    let sign_in = &state.sign_in;
     if !state.readiness.is_migrated() {
-        return starting_page(sign_in);
+        return starting_page(sign_in, &headers);
     }
-    let refused = || {
-        page(
-            sign_in,
-            StatusCode::FORBIDDEN,
-            "Sign out",
-            "<p id=\"message\">This request did not come from a page of the admin interface, so \
-             it was refused.</p>",
-        )
-    };
-    let origin = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok());
-    if origin != Some(sign_in.public_origin().as_str()) {
+    let refused = || other_site_page(sign_in, "Sign out");
+    if !from_this_site(sign_in, &headers) {
         return refused();
     }
     let Ok(form) = axum::body::to_bytes(body, MAX_FORM_BYTES).await else {
@@ -836,27 +1213,25 @@ pub async fn logout(State(state): State<AdminState>, headers: HeaderMap, body: B
     let token = form_urlencoded::parse(&form)
         .find(|(name, _)| name == "csrf")
         .map(|(_, value)| value.into_owned());
+    let mut with_key = false;
     if let Some(value) = cookie_value(&headers) {
         let ended = async {
             let mut client = state.pool.get().await?;
             let transaction = client.transaction().await?;
             let row = transaction
                 .query_opt(
-                    "SELECT csrf_token FROM sessions WHERE id_digest = $1 FOR UPDATE",
+                    "SELECT csrf_token, key_id IS NOT NULL FROM sessions
+                     WHERE id_digest = $1 FOR UPDATE",
                     &[&digest(&value)],
                 )
                 .await?;
             let Some(row) = row else {
-                return Ok::<_, crate::Error>(true);
+                return Ok::<_, crate::Error>(Some(false));
             };
-            let session = Session {
-                admin: String::new(),
-                claims: Map::new(),
-                csrf_token: row.try_get(0)?,
-            };
-            if !session.csrf_matches(token.as_deref()) {
-                return Ok(false);
+            if !same_token(row.try_get(0)?, token.as_deref()) {
+                return Ok(None);
             }
+            let with_key: bool = row.try_get(1)?;
             transaction
                 .execute(
                     "DELETE FROM sessions WHERE id_digest = $1",
@@ -864,34 +1239,20 @@ pub async fn logout(State(state): State<AdminState>, headers: HeaderMap, body: B
                 )
                 .await?;
             transaction.commit().await?;
-            Ok(true)
+            Ok(Some(with_key))
         };
         match ended.await {
-            Ok(true) => {}
-            Ok(false) => return refused(),
+            Ok(Some(key)) => with_key = key,
+            Ok(None) => return refused(),
             Err(error) => {
                 tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot end a session");
-                return starting_page(sign_in);
+                return starting_page(sign_in, &headers);
             }
         }
     }
-    let signed_out = format!("{}{SIGNED_OUT_PATH}", sign_in.public_origin());
-    let location = match sign_in.discover(&state.verifier).await {
-        Ok(Provider {
-            end_session: Some(mut end_session),
-            ..
-        }) => {
-            end_session
-                .query_pairs_mut()
-                .append_pair("client_id", &sign_in.settings.client_id)
-                .append_pair("post_logout_redirect_uri", &signed_out);
-            end_session.to_string()
-        }
-        Ok(_) => SIGNED_OUT_PATH.to_owned(),
-        Err(error) => {
-            tracing::warn!(error = %error, "browser sign-in: cannot read the identity provider's settings to sign out there");
-            SIGNED_OUT_PATH.to_owned()
-        }
+    let location = match sign_in.provider.as_ref().filter(|_| !with_key) {
+        Some(oidc) => provider_sign_out(&state.verifier, sign_in, oidc).await,
+        None => SIGNED_OUT_PATH.to_owned(),
     };
     let mut response = redirect(&location);
     response.headers_mut().insert(
@@ -903,9 +1264,37 @@ pub async fn logout(State(state): State<AdminState>, headers: HeaderMap, body: B
     response
 }
 
+/// Where to send a browser to sign out at the identity provider too: its sign-out, or, if it has
+/// none or cannot be reached, the sign-in page.
+async fn provider_sign_out(verifier: &Verifier, sign_in: &SignIn, oidc: &Oidc) -> String {
+    let signed_out = format!("{}{SIGNED_OUT_PATH}", sign_in.public_origin());
+    match oidc.discover(verifier).await {
+        Ok(Endpoints {
+            end_session: Some(mut end_session),
+            ..
+        }) => {
+            end_session
+                .query_pairs_mut()
+                .append_pair("client_id", &oidc.client_id)
+                .append_pair("post_logout_redirect_uri", &signed_out);
+            end_session.to_string()
+        }
+        Ok(_) => SIGNED_OUT_PATH.to_owned(),
+        Err(error) => {
+            tracing::warn!(error = %error, "browser sign-in: cannot read the identity provider's settings to sign out there");
+            SIGNED_OUT_PATH.to_owned()
+        }
+    }
+}
+
 /// `GET /auth/signed-out`: the sign-in page after signing out.
-pub async fn signed_out(State(state): State<AdminState>) -> Response {
-    sign_in_page(configured(&state), StatusCode::OK, "You are signed out.")
+pub async fn signed_out(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    sign_in_page(
+        &state.sign_in,
+        &headers,
+        StatusCode::OK,
+        "You are signed out.",
+    )
 }
 
 #[cfg(test)]
@@ -1007,21 +1396,24 @@ mod tests {
     #[test]
     fn changes_need_the_public_origin_and_the_csrf_token() {
         let sign_in = SignIn {
-            settings: BrowserSignIn {
-                additional_scopes: Vec::new(),
-                public_url: "https://admin.example.test".to_owned(),
+            origin: "https://admin.example.test".to_owned(),
+            idle_minutes: 30,
+            max_hours: 12,
+            provider: Some(Oidc {
                 issuer: "https://id.example.test".to_owned(),
                 client_id: "dashboard".to_owned(),
                 display_name: "Example".to_owned(),
-                idle_minutes: 30,
-                max_hours: 12,
-            },
-            client_secret: "not-a-real-secret".to_owned(),
-            allow_http: false,
+                scope: "openid".to_owned(),
+                callback_url: "https://admin.example.test/auth/callback".to_owned(),
+                client_secret: "not-a-real-secret".to_owned(),
+                allow_http: false,
+            }),
         };
         let session = Session {
-            admin: "https://id.example.test#erin".to_owned(),
-            claims: Map::new(),
+            who: Who::Provider {
+                admin: "https://id.example.test#erin".to_owned(),
+                claims: Map::new(),
+            },
             csrf_token: "token".to_owned(),
         };
         let headers = |origin: Option<&str>, tokens: &[&str]| {

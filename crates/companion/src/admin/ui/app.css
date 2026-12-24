@@ -575,6 +575,9 @@ table.data th[scope="row"]:has(.swatch) { white-space: nowrap; }
 .signin-lead { margin-top: var(--sp-8); color: var(--text-2); font-size: var(--fs-16); }
 .signin-btn { margin-top: var(--sp-32); min-height: 48px; padding: 0 var(--sp-32); font-size: var(--fs-16); }
 .signin-note { margin-top: var(--sp-16); color: var(--text-2); max-width: 44ch; }
+.signin-key { display: flex; flex-direction: column; gap: var(--sp-8); width: 100%; max-width: 360px; margin-top: var(--sp-32); text-align: left; }
+.signin-key label { font-weight: 500; font-size: var(--fs-14); }
+.signin-key .signin-btn { margin-top: var(--sp-8); justify-content: center; }
 .signin-note.proto { font-size: var(--fs-12); border: 1px dashed var(--control-border); border-radius: var(--radius-tag); padding: var(--sp-8) var(--sp-12); }
 .dark-only { display: none; }
 :root[data-theme="dark"] .dark-only { display: block; }

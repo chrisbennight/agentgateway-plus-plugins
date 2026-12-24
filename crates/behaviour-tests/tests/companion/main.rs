@@ -11,6 +11,7 @@ mod charging;
 mod first_slice;
 mod foundations;
 mod gateway;
+mod key_admin;
 mod keys;
 mod ledger;
 mod mcp;

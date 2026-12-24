@@ -397,7 +397,7 @@ The route's matches open four addresses for this, each with one method, that ans
 - **Refusals.** A key that is unknown, revoked or expired gets 401. A key that is blocked or has no tool access gets 403 and an error that says so. Revoking or blocking a key, or taking away its tool access, works at every companion instance within about a second.
 - **Servers.** Keys and people use the same list of servers. A server with token exchange needs a person's token to exchange, so its entry has `condition: jwt != null` and callers with a key do not see it.
 - **One credential.** A request with both a token and a key is refused with 401. Neither ever reaches a server.
-- **Without an identity provider,** keys alone work. A comment on `mcpAuthentication` in [mcp.yaml](mcp.yaml) says what to remove. Clients can then also send the key as `Authorization: Bearer <key>`. Creating a key still needs an admin who signs in through a provider: the admin API has no other sign-in yet.
+- **Without an identity provider,** keys alone work. A comment on `mcpAuthentication` in [mcp.yaml](mcp.yaml) says what to remove. Clients can then also send the key as `Authorization: Bearer <key>`. A [command makes the first admin key](../../crates/companion/README.md#signing-in-with-an-api-key), and that key can create the others.
 
 ## Rules for editing this file
 

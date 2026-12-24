@@ -37,7 +37,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, get, on};
@@ -50,7 +50,7 @@ use crate::config::{AdminRole, BudgetEntry, ReviewMode};
 use crate::http::Readiness;
 use crate::ledger::OwnerKind;
 use crate::period::Zone;
-use auth::{Admin, Refused, Verifier};
+use auth::{Admin, Credential, Refused, Verifier};
 use idempotency::{Claim, RequestKey};
 use mcp::Delegated;
 use operations::{Permission, Scope};
@@ -818,8 +818,8 @@ pub struct AdminState {
     pub zone: Zone,
     pub retention: crate::rollups::RetentionSettings,
     pub readiness: Arc<Readiness>,
-    /// Browser sign-in, if configured (see [`session`]).
-    pub sign_in: Option<Arc<session::SignIn>>,
+    /// Browser sessions, and the identity provider people sign in with, if any (see [`session`]).
+    pub sign_in: Arc<session::SignIn>,
     /// The admin API's public URL (`admin.resource`): the audience its tokens carry, and the
     /// resource the MCP interface's protected resource metadata names.
     pub resource: String,
@@ -889,17 +889,21 @@ pub fn router(state: AdminState) -> Router {
         )
         .merge(api)
         .merge(mcp);
-    if state.sign_in.is_some() {
-        router = router.merge(
-            Router::new()
-                .route(session::HOME_PATH, get(session::home))
-                .route(session::LOGIN_PATH, get(session::login))
-                .route(session::CALLBACK_PATH, get(session::callback))
-                .route(session::LOGOUT_PATH, axum::routing::post(session::logout))
-                .route(session::SIGNED_OUT_PATH, get(session::signed_out))
-                .with_state(state),
-        );
+    let mut sessions = Router::new()
+        .route(session::HOME_PATH, get(session::home))
+        .route(session::SIGN_IN_PATH, get(session::sign_in))
+        .route(
+            session::KEY_PATH,
+            axum::routing::post(session::sign_in_with_key),
+        )
+        .route(session::LOGOUT_PATH, axum::routing::post(session::logout))
+        .route(session::SIGNED_OUT_PATH, get(session::signed_out));
+    if state.sign_in.has_provider() {
+        sessions = sessions
+            .route(session::LOGIN_PATH, get(session::login))
+            .route(session::CALLBACK_PATH, get(session::callback));
     }
+    router = router.merge(sessions.with_state(state));
     router
         .fallback(not_found)
         .layer(middleware::from_fn(common_headers))
@@ -929,7 +933,7 @@ async fn common_headers(request: Request, next: Next) -> Response {
 }
 
 /// Signs the admin or agent in, holding the operation's permission, before anything else is
-/// read: with the bearer token of the `Authorization` header if there is one, or else with the
+/// read: with the access token or API key the request carries, or, without either, with the
 /// browser session its cookie names. A request an MCP tool call makes carries its caller, already
 /// signed in (see [`mcp::Delegated`]), and is checked the same way. A change made with a session
 /// must also come from a page of the admin interface (see [`session::change_allowed`]). For a
@@ -940,17 +944,14 @@ async fn authorize(
     next: Next,
 ) -> Response {
     let delegated = request.extensions_mut().remove::<Delegated>();
-    let authorization = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    let browser = state
-        .sign_in
-        .as_ref()
-        .filter(|_| authorization.is_none() && session::cookie_value(request.headers()).is_some());
+    let headers = request.headers();
+    let browser = !headers.contains_key(header::AUTHORIZATION)
+        && !headers.contains_key(auth::KEY_HEADER)
+        && session::cookie_value(headers).is_some();
     let (admin, interface, call) = if let Some(Delegated { admin, call }) = delegated {
         (admin, Interface::Mcp, Some(call))
-    } else if let Some(sign_in) = browser {
+    } else if browser {
+        let sign_in = &state.sign_in;
         if !state.readiness.is_migrated() {
             return starting();
         }
@@ -969,12 +970,12 @@ async fn authorize(
                  interface, with the session's CSRF token.",
             );
         }
-        match state.verifier.person(session.admin, &session.claims) {
+        match session.admin(&state.verifier) {
             Ok(admin) => (admin, Interface::Dashboard, None),
             Err(refused) => return refusal(refused),
         }
     } else {
-        match signed_in(&state, authorization).await {
+        match signed_in(&state, request.headers()).await {
             Ok(admin) => (admin, Interface::Api, None),
             Err(response) => return response,
         }
@@ -1004,11 +1005,15 @@ async fn authorize(
     next.run(request).await
 }
 
-/// The admin or agent the bearer token of an `Authorization` header value signs in, whatever
-/// they may do. An agent is recorded on its first request and its permission sets are read (see
-/// [`agents::sign_in`]). A token without a valid signature is refused with 401, and one no role
-/// mapping matches with 403.
-async fn signed_in(state: &AdminState, authorization: Option<&str>) -> Result<Admin, Response> {
+/// The admin or agent the access token or API key of a request signs in, whatever they may do.
+/// An agent with a token is recorded on its first request and its permission sets are read (see
+/// [`agents::sign_in`]). A token without a valid signature, and a key that may not be used, are
+/// refused with 401; a token no role mapping matches, and a key without admin access, with 403.
+async fn signed_in(state: &AdminState, headers: &HeaderMap) -> Result<Admin, Response> {
+    let authorization = match Credential::of(headers).map_err(refusal)? {
+        Credential::Key(secret) => return signed_in_with_key(state, secret).await,
+        Credential::Token(authorization) => authorization,
+    };
     let verified = state
         .verifier
         .bearer(authorization)
@@ -1030,6 +1035,28 @@ async fn signed_in(state: &AdminState, authorization: Option<&str>) -> Result<Ad
     agents::sign_in(&state.pool, verified, state.verifier.user_claim())
         .await
         .map_err(failed)
+}
+
+/// The admin or agent the API key `secret` signs in (see [`Admin::key`]).
+async fn signed_in_with_key(state: &AdminState, secret: &str) -> Result<Admin, Response> {
+    if !state.readiness.is_migrated() {
+        return Err(starting());
+    }
+    let key = crate::keys::find(&state.pool, secret)
+        .await
+        .map_err(|cause| failed(StoreError::Database(cause)))?
+        .filter(crate::keys::Found::usable)
+        .ok_or_else(|| refusal(Refused::Unauthenticated("no usable API key")))?;
+    let id = key.id.clone();
+    Admin::key(key).ok_or_else(|| {
+        tracing::debug!(key = %id, "admin interface: refused a key without admin access");
+        error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This API key has no admin access: it has neither a dashboard role nor admin \
+             permissions.",
+        )
+    })
 }
 
 /// The refusal of `operation` to `admin`, who does not hold its permission, or holds it only over
@@ -1245,22 +1272,18 @@ fn refusal(refused: Refused) -> Response {
         Refused::Unauthenticated(reason) => {
             tracing::debug!(
                 reason,
-                "admin interface: refused a request without a valid token"
+                "admin interface: refused a request without a valid token or key"
             );
-            let mut response = error(
-                StatusCode::UNAUTHORIZED,
-                "unauthenticated",
-                "Sign in with a valid access token.",
-            );
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-            response
+            unauthenticated("Sign in with a valid access token or API key.")
+        }
+        Refused::Ambiguous => {
+            tracing::debug!("admin interface: refused a key sent beside another credential");
+            unauthenticated("Send an access token or an API key, not both.")
         }
         Refused::Forbidden => error(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Your access token does not grant the role this needs.",
+            "You do not hold the role or permission this needs.",
         ),
         Refused::Unavailable => error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1268,6 +1291,15 @@ fn refusal(refused: Refused) -> Response {
             "The identity provider's signing keys cannot be fetched, so the token cannot be checked.",
         ),
     }
+}
+
+/// The 401 answer saying `message`.
+fn unauthenticated(message: &str) -> Response {
+    let mut response = error(StatusCode::UNAUTHORIZED, "unauthenticated", message);
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
 }
 
 /// A JSON error answer.
@@ -1659,7 +1691,7 @@ async fn set_blocked(
         let changed =
             store::set_blocked(transaction, actor, records, id, blocked, read.version).await?;
         if key && changed {
-            keys::after_blocking(transaction).await?;
+            keys::after_blocking(transaction, id).await?;
         }
         Ok(Answer::ok(
             json!({"id": id, "blocked": blocked, "changed": changed, "version": read.version + i64::from(changed)}),
@@ -2066,6 +2098,11 @@ async fn my_models(
     let Some(models) = state.models.get() else {
         return starting();
     };
+    if !admin.models {
+        return ok(crate::models::list_body(std::iter::empty(), |_| {
+            Value::Null
+        }));
+    }
     let Some(caller) = admin.caller else {
         return error(
             StatusCode::BAD_REQUEST,
