@@ -40,10 +40,12 @@ others.
 <!-- test: copy-settings -->
 ```sh
 cd deploy/small &&
-  { [ -e .env ] || cp .env.example .env; }
+  (umask 077 && { [ -e .env ] || cp .env.example .env; }) &&
+  chmod 600 .env
 ```
 
-An `.env` you already have is kept.
+`.env` holds passwords and provider keys, so only your account may read it. An `.env` you already
+have is kept.
 
 Open `.env` and fill it in:
 
@@ -95,9 +97,10 @@ same name. The file has routes for the groups `openai` and `anthropic` from the 
 **Models** page:
 
 1. **Add group**, named `openai` (or `anthropic`).
-2. **Add model**, with the name callers will use, in that group.
+2. **Add model** in that group, named exactly as the provider names it. The gateway sends the name
+   a caller uses to the provider unchanged.
 3. **Add route** to the model. The server label must be the group's name, such as `openai`; the
-   provider is `openai` or `anthropic`; the upstream model is the provider's name for it.
+   provider is `openai` or `anthropic`; the upstream model is the same name as the model's.
 4. Give the route a price: on **Price proposals**, choose **Import built-in prices** and approve
    the proposal, or open the route from the **Models** page and add rates yourself.
 5. **Approve** the model.
@@ -119,7 +122,7 @@ from a terminal, read it into a variable, so that it does not land in your shell
 printf 'Paste the key, then press Enter: '; read -rs KEY; echo
 ```
 
-Ask a model you approved (replace `general-chat` with its name):
+Ask a model you approved (replace `general-chat` with its name, the provider's own name for it):
 
 <!-- test: chat -->
 ```sh
@@ -380,9 +383,12 @@ writes them to one file, and replaces an earlier one only when all of it was wri
 
 <!-- test: backup -->
 ```sh
-docker compose exec -T postgres \
-  pg_dump --username companion --dbname companion --format custom > backup.dump.new &&
-  mv backup.dump.new backup.dump
+(
+  umask 077
+  docker compose exec -T postgres \
+    pg_dump --username companion --dbname companion --format custom > backup.dump.new &&
+    mv backup.dump.new backup.dump
+)
 ```
 
 Keep it somewhere else, with your `.env`, `gateway.yaml`, `cedar/` and `certs/`. No key's secret

@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -469,6 +470,12 @@ fn service_images() -> (String, String) {
     )
 }
 
+/// Who may read and write the file at `path`.
+fn mode(path: &Path) -> u32 {
+    let file = std::fs::metadata(path).expect("the file");
+    file.permissions().mode() & 0o777
+}
+
 /// Copies the settings file as the guide says and fills it in. Nothing starts while a required
 /// value is missing, and the message names it; the example has no value to fall back on.
 fn settings(deployment: &mut Deployment) {
@@ -476,6 +483,13 @@ fn settings(deployment: &mut Deployment) {
     let tree = deployment.tree.clone();
     let output = deployment.bash(&tree, &script, "");
     assert!(output.status.success(), "{}", shown(&output));
+    // The settings file is private when it is made, and one that was not is made so.
+    let env = deployment.folder().join(".env");
+    assert_eq!(mode(&env), 0o600);
+    std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o644)).expect("a mode");
+    let again = deployment.bash(&tree, &script, "");
+    assert!(again.status.success(), "{}", shown(&again));
+    assert_eq!(mode(&env), 0o600);
     std::fs::write(tree.join("test-servers.yaml"), test_servers()).expect("the test's file");
 
     let (companion, cedar) = service_images();
@@ -1052,6 +1066,7 @@ async fn backup_and_restore(
     let file = deployment.folder().join("backup.dump");
     let backup = std::fs::read(&file).expect("the backup");
     assert!(!backup.is_empty());
+    assert_eq!(mode(&file), 0o600, "it holds the audit records");
     api(
         admin,
         key,
