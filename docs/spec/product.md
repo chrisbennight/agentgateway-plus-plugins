@@ -176,8 +176,10 @@ second" means every companion instance applies the change within two seconds, wi
   keeps only the session cookie. A key without one gets the same answer as an unknown key, and a
   sign-in from another site is refused. The sessions of a key end within about a second when the
   key is revoked, blocked or expires, the secret used stops working, or its dashboard role is
-  changed or removed. A command makes a new admin key each time it runs, prints its secret once
-  and records it; there is no default key and no unprotected setup page.
+  changed or removed, and a session never lasts past an expiry its key has had since it began. The
+  sign-in page asks for a key only over https or from the computer itself. A command makes a new
+  admin key each time it runs, prints its secret once and records it; there is no default key and
+  no unprotected setup page.
 
 ### 3.2 Models and model groups
 

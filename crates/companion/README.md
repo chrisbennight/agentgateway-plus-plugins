@@ -1466,7 +1466,9 @@ dashboard role, gets one and the same refusal. A sign-in form from another site 
 A key's session ends at both instances from the next request after the key is revoked, blocked or
 expired, the secret that started it stops working, or its dashboard role is changed or removed,
 and does not come back when the key is unblocked or given the role again. Other changes keep the
-session, which holds what the key holds at each request.
+session, which holds what the key holds at each request. A session never lasts past an expiry the
+key has had since it began, so giving a key a later expiry, or none, does not lengthen its
+sessions: sign in again.
 
 **Programs and agents** send the key as `Authorization: Bearer <key>` or in `x-api-key`, to the
 admin API and to `/mcp`. A request that sends a key beside an
@@ -1493,10 +1495,11 @@ for a key in the team as for a person in it: block the key itself to stop it.
 **Without an identity provider**, leave out `[[admin.issuers]]` and `[[sign_in.admin_claims]]`
 (a mapping for an issuer the admin interface does not accept is refused). `[admin]` needs
 its `resource`, the address of the admin interface. Browsers keep the session cookie only from
-https, or from plain http at `localhost`, `127.0.0.1` or `[::1]`, so at any other address the
-sign-in page asks for no key. Where people open the interface
-at another address than `resource`, set it as `public_url` under `[admin.browser_sign_in]`, which
-may also set the session lifetimes there:
+https, or from plain http at `localhost`, `127.0.0.1` or `[::1]`, and the sign-in page asks for a
+key only over such a connection: it looks for the `Sec-Fetch-Site` header, which browsers send
+over nothing else, so a proxy in front of the service must pass it on. Where people open the
+interface at another address than `resource`, set it as `public_url` under
+`[admin.browser_sign_in]`, which may also set the session lifetimes there:
 
 ```toml
 [admin]

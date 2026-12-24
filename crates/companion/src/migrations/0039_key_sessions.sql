@@ -22,7 +22,10 @@ ALTER TABLE sessions
         END);
 CREATE INDEX sessions_by_key ON sessions (key_id) WHERE key_id IS NOT NULL;
 
--- The command that makes an admin key records it as made from the command line.
+-- The command that makes an admin key records it as made from the command line. The check only
+-- widens, so every record already there passes it and the history is not read again: it is
+-- added as not validated, and still applies to every record written from now on.
 ALTER TABLE admin_changes DROP CONSTRAINT admin_changes_interface_check;
 ALTER TABLE admin_changes ADD CONSTRAINT admin_changes_interface_check
-    CHECK (interface IN ('dashboard', 'api', 'mcp', 'source_job', 'settings', 'command'));
+    CHECK (interface IN ('dashboard', 'api', 'mcp', 'source_job', 'settings', 'command'))
+    NOT VALID;

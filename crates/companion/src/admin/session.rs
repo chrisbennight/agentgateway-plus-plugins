@@ -198,11 +198,13 @@ impl SignIn {
             max_hours: browser.map_or(DEFAULT_MAX_HOURS, |settings| settings.max_hours),
             provider,
         };
-        if !sign_in.takes_keys() {
+        if !reqwest::Url::parse(&sign_in.origin)
+            .is_ok_and(|address| crate::config::keeps_secure_cookies(&address))
+        {
             tracing::warn!(
                 address = %sign_in.origin,
                 "browsers keep the session cookie only from https, or from plain http on the \
-                 computer itself, so the sign-in page at this address asks for no API key"
+                 computer itself, so signing in to the dashboard at this address will not work"
             );
         }
         Ok(sign_in)
@@ -211,13 +213,6 @@ impl SignIn {
     /// The origin every change made with a session must come from.
     pub fn public_origin(&self) -> &str {
         &self.origin
-    }
-
-    /// Whether a key may be asked for: a browser keeps the session cookie for this address, so
-    /// the key is not sent over a connection others can read.
-    fn takes_keys(&self) -> bool {
-        reqwest::Url::parse(&self.origin)
-            .is_ok_and(|address| crate::config::keeps_secure_cookies(&address))
     }
 
     /// Whether an identity provider signs people in too.
@@ -403,21 +398,34 @@ fn same_token(expected: &str, token: Option<&str>) -> bool {
     })
 }
 
-/// Ends the sessions the key `id` started: all of them, or, unless `all`, only those of a key that
-/// has expired. Run in the transaction of the change, holding the key's record, after which none of
-/// those sessions may go on, not even if a later change undoes this one. Expiry is judged by the
-/// time of the statement, not of the transaction: the key may have expired while the change waited.
+/// Ends every session the key `id` started. Run in the transaction of a change that takes access,
+/// after which none of them may go on, not even if a later change undoes this one.
 pub(super) async fn end_for_key(
     transaction: &Transaction<'_>,
     id: &str,
-    all: bool,
+) -> Result<(), tokio_postgres::Error> {
+    transaction
+        .execute("DELETE FROM sessions WHERE key_id = $1", &[&id])
+        .await?;
+    Ok(())
+}
+
+/// Ends the sessions of the key `id` no later than the key expires. Run in the transaction that
+/// starts a session or writes the key's expiry, holding the key's record. A session then ends by
+/// every expiry its key has had since it began, so a key that lapsed gets none of them back with a
+/// later expiry, however long the change that extends it takes to commit.
+pub(super) async fn bound_to_key(
+    transaction: &Transaction<'_>,
+    id: &str,
 ) -> Result<(), tokio_postgres::Error> {
     transaction
         .execute(
-            "DELETE FROM sessions WHERE key_id = $1
-             AND ($2 OR EXISTS (SELECT 1 FROM users
-                                WHERE id = $1 AND expires_at <= clock_timestamp()))",
-            &[&id, &all],
+            "UPDATE sessions s
+             SET expires_at = u.expires_at,
+                 idle_expires_at = least(s.idle_expires_at, u.expires_at)
+             FROM users u
+             WHERE s.key_id = $1 AND u.id = s.key_id AND s.expires_at > u.expires_at",
+            &[&id],
         )
         .await?;
     Ok(())
@@ -623,9 +631,21 @@ fn html_response(sign_in: &SignIn, status: StatusCode, html: String) -> Response
     response
 }
 
-/// The sign-in page, with `message`, the identity provider's button if there is one, and the form
-/// for an API key.
-fn sign_in_page(sign_in: &SignIn, status: StatusCode, message: &str) -> Response {
+/// Whether the browser says its connection protects what it sends: browsers send the
+/// `Sec-Fetch-Site` header only over https or to the computer itself, whatever stands between
+/// them and this service.
+fn protected(headers: &HeaderMap) -> bool {
+    headers.contains_key("sec-fetch-site")
+}
+
+/// The sign-in page, with `message`, the identity provider's button if there is one, and, if the
+/// request's connection [is protected](protected), the form for an API key.
+fn sign_in_page(
+    sign_in: &SignIn,
+    headers: &HeaderMap,
+    status: StatusCode,
+    message: &str,
+) -> Response {
     let mut body = format!("<p id=\"message\">{}</p>\n", escaped(message));
     if let Some(provider) = &sign_in.provider {
         let link = format!(
@@ -646,8 +666,8 @@ fn sign_in_page(sign_in: &SignIn, status: StatusCode, message: &str) -> Response
     } else {
         "btn primary"
     };
-    if !sign_in.takes_keys() {
-        body.push_str("<p>Signing in here needs an https:// address.</p>\n");
+    if !protected(headers) {
+        body.push_str("<p>Signing in with a key needs an https:// address.</p>\n");
         return page(sign_in, status, "Sign in", &body);
     }
     body.push_str(&format!(
@@ -661,9 +681,10 @@ fn sign_in_page(sign_in: &SignIn, status: StatusCode, message: &str) -> Response
     page(sign_in, status, "Sign in", &body)
 }
 
-fn unreachable_page(sign_in: &SignIn, provider: &Oidc) -> Response {
+fn unreachable_page(sign_in: &SignIn, headers: &HeaderMap, provider: &Oidc) -> Response {
     sign_in_page(
         sign_in,
+        headers,
         StatusCode::SERVICE_UNAVAILABLE,
         &format!(
             "{} cannot be reached right now. Try again shortly.",
@@ -672,26 +693,29 @@ fn unreachable_page(sign_in: &SignIn, provider: &Oidc) -> Response {
     )
 }
 
-fn failed_page(sign_in: &SignIn) -> Response {
+fn failed_page(sign_in: &SignIn, headers: &HeaderMap) -> Response {
     sign_in_page(
         sign_in,
+        headers,
         StatusCode::BAD_REQUEST,
         "The sign-in did not complete. Sign in again.",
     )
 }
 
-fn starting_page(sign_in: &SignIn) -> Response {
+fn starting_page(sign_in: &SignIn, headers: &HeaderMap) -> Response {
     sign_in_page(
         sign_in,
+        headers,
         StatusCode::SERVICE_UNAVAILABLE,
         "The service is starting. Try again shortly.",
     )
 }
 
 /// The one answer to every key that does not sign in, so it tells nothing about the key.
-fn key_refused_page(sign_in: &SignIn) -> Response {
+fn key_refused_page(sign_in: &SignIn, headers: &HeaderMap) -> Response {
     sign_in_page(
         sign_in,
+        headers,
         StatusCode::UNAUTHORIZED,
         "This key cannot sign in. Check that all of it was pasted, and that it has a dashboard \
          role and may still be used.",
@@ -737,10 +761,10 @@ fn configured(state: &AdminState) -> &Oidc {
 }
 
 /// Sends the browser to the identity provider, to come back to `return_to`.
-async fn start(state: &AdminState, return_to: String) -> Response {
+async fn start(state: &AdminState, headers: &HeaderMap, return_to: String) -> Response {
     let (sign_in, oidc) = (&state.sign_in, configured(state));
     if !state.readiness.is_migrated() {
-        return starting_page(sign_in);
+        return starting_page(sign_in, headers);
     }
     let provider = match oidc.discover(&state.verifier).await {
         Ok(provider) => provider,
@@ -749,7 +773,7 @@ async fn start(state: &AdminState, return_to: String) -> Response {
                 error = %error,
                 "browser sign-in: cannot read the identity provider's settings"
             );
-            return unreachable_page(sign_in, oidc);
+            return unreachable_page(sign_in, headers, oidc);
         }
     };
     let (Ok(login_state), Ok(code_verifier), Ok(nonce)) = (random(), random(), random()) else {
@@ -778,7 +802,7 @@ async fn start(state: &AdminState, return_to: String) -> Response {
     };
     if let Err(error) = stored.await {
         tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot store a sign-in");
-        return starting_page(sign_in);
+        return starting_page(sign_in, headers);
     }
     let challenge = <base64ct::Base64UrlUnpadded as base64ct::Encoding>::encode_string(
         &Sha256::digest(code_verifier.as_bytes()),
@@ -805,10 +829,15 @@ async fn start(state: &AdminState, return_to: String) -> Response {
 }
 
 /// `GET /auth/login`: starts a sign-in, returning to the `return` path afterwards.
-pub async fn login(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
+pub async fn login(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let parameters = parameters(raw.as_deref());
     start(
         &state,
+        &headers,
         return_path(parameters.get("return").map(String::as_str)),
     )
     .await
@@ -822,18 +851,18 @@ pub async fn callback(
 ) -> Response {
     let (sign_in, oidc) = (&state.sign_in, configured(&state));
     if !state.readiness.is_migrated() {
-        return starting_page(sign_in);
+        return starting_page(sign_in, &headers);
     }
     let parameters = parameters(raw.as_deref());
     let Some(login_state) = parameters.get("state") else {
-        return failed_page(sign_in);
+        return failed_page(sign_in, &headers);
     };
     let started_here = named_cookie(&headers, LOGIN_COOKIE).is_some_and(|started| {
         Sha256::digest(started.as_bytes()) == Sha256::digest(login_state.as_bytes())
     });
     if !started_here {
         tracing::info!("browser sign-in: a return to a browser that did not start the sign-in");
-        return failed_page(sign_in);
+        return failed_page(sign_in, &headers);
     }
     // The sign-in is taken, so it completes at most once, whatever happens next.
     let taken = async {
@@ -854,11 +883,11 @@ pub async fn callback(
         Ok(Some(taken)) => taken,
         Ok(None) => {
             tracing::info!("browser sign-in: a return with an unknown or expired state");
-            return failed_page(sign_in);
+            return failed_page(sign_in, &headers);
         }
         Err(error) => {
             tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot read a sign-in");
-            return starting_page(sign_in);
+            return starting_page(sign_in, &headers);
         }
     };
     let Some(code) = parameters
@@ -866,13 +895,13 @@ pub async fn callback(
         .filter(|_| !parameters.contains_key("error"))
     else {
         tracing::info!("browser sign-in: the identity provider returned no code");
-        return failed_page(sign_in);
+        return failed_page(sign_in, &headers);
     };
     let provider = match oidc.discover(&state.verifier).await {
         Ok(provider) => provider,
         Err(error) => {
             tracing::warn!(error = %error, "browser sign-in: cannot read the identity provider's settings");
-            return unreachable_page(sign_in, oidc);
+            return unreachable_page(sign_in, &headers, oidc);
         }
     };
     let id_token = match oidc
@@ -882,7 +911,7 @@ pub async fn callback(
         Ok(token) => token,
         Err(error) => {
             tracing::warn!(error = %error, "browser sign-in: the code could not be exchanged");
-            return failed_page(sign_in);
+            return failed_page(sign_in, &headers);
         }
     };
     let (claims, admin) = match state
@@ -891,12 +920,12 @@ pub async fn callback(
         .await
     {
         Ok(verified) => verified,
-        Err(Refused::Unavailable) => return unreachable_page(sign_in, oidc),
+        Err(Refused::Unavailable) => return unreachable_page(sign_in, &headers, oidc),
         Err(Refused::Unauthenticated(reason)) => {
             tracing::warn!(reason, "browser sign-in: the ID token was refused");
-            return failed_page(sign_in);
+            return failed_page(sign_in, &headers);
         }
-        Err(Refused::Forbidden | Refused::Ambiguous) => return failed_page(sign_in),
+        Err(Refused::Forbidden | Refused::Ambiguous) => return failed_page(sign_in, &headers),
     };
     drop(id_token);
     let claims: Map<String, Value> = claims
@@ -939,7 +968,7 @@ pub async fn callback(
     };
     if let Err(error) = created.await {
         tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot store the session");
-        return starting_page(sign_in);
+        return starting_page(sign_in, &headers);
     }
     tracing::info!("browser sign-in: signed in");
     let mut response = redirect(&return_to);
@@ -1012,11 +1041,16 @@ async fn start_key_session(
             ],
         )
         .await?;
+    bound_to_key(&transaction, &key.id).await?;
     transaction.commit().await?;
-    // Only a key that signs in gets this far, so no one else can make the service write.
-    client
+    // Only a key that signs in gets this far, so no one else can make the service write. The
+    // session is committed and the old one gone, so a failure here must not lose the cookie.
+    if let Err(error) = client
         .execute("DELETE FROM sessions WHERE idle_expires_at <= now()", &[])
-        .await?;
+        .await
+    {
+        tracing::warn!(error = %crate::db::describe_any(&error.into()), "browser sign-in: cannot remove expired sessions");
+    }
     Ok(Some((value, key.id)))
 }
 
@@ -1029,30 +1063,39 @@ pub async fn sign_in_with_key(
 ) -> Response {
     let sign_in = &state.sign_in;
     if !state.readiness.is_migrated() {
-        return starting_page(sign_in);
+        return starting_page(sign_in, &headers);
     }
     if !from_this_site(sign_in, &headers) {
         return other_site_page(sign_in, "Sign in");
     }
-    let Ok(form) = axum::body::to_bytes(body, MAX_FORM_BYTES).await else {
-        return key_refused_page(sign_in);
+    let form = match axum::body::to_bytes(body, MAX_FORM_BYTES).await {
+        Ok(form) => form,
+        Err(error) => {
+            tracing::info!(error = %error, "browser sign-in: cannot read the sign-in form");
+            return sign_in_page(
+                sign_in,
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "The form could not be read. Sign in again.",
+            );
+        }
     };
     let Some(secret) = form_urlencoded::parse(&form)
         .find(|(name, _)| name == "key")
         .map(|(_, value)| value)
     else {
-        return key_refused_page(sign_in);
+        return key_refused_page(sign_in, &headers);
     };
     let old = cookie_value(&headers);
     let (value, id) = match start_key_session(&state.pool, sign_in, secret.trim(), old).await {
         Ok(Some(started)) => started,
         Ok(None) => {
             tracing::info!("browser sign-in: a key was refused");
-            return key_refused_page(sign_in);
+            return key_refused_page(sign_in, &headers);
         }
         Err(error) => {
             tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot start a session with a key");
-            return starting_page(sign_in);
+            return starting_page(sign_in, &headers);
         }
     };
     tracing::info!(key = %id, "browser sign-in: signed in with a key");
@@ -1064,30 +1107,30 @@ pub async fn sign_in_with_key(
 }
 
 /// `GET /auth/sign-in`: the sign-in page.
-pub async fn sign_in(State(state): State<AdminState>) -> Response {
-    let message = if state.sign_in.has_provider() {
+pub async fn sign_in(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    let message = if state.sign_in.has_provider() || !protected(&headers) {
         "Sign in to administer this deployment."
     } else {
         "Paste an API key that has a dashboard role."
     };
-    sign_in_page(&state.sign_in, StatusCode::OK, message)
+    sign_in_page(&state.sign_in, &headers, StatusCode::OK, message)
 }
 
 /// `GET /dashboard`: the signed-in landing page, or, without a session, straight to the
 /// identity provider, or to the sign-in page where there is none.
 pub async fn home(State(state): State<AdminState>, headers: HeaderMap) -> Response {
     if !state.readiness.is_migrated() {
-        return starting_page(&state.sign_in);
+        return starting_page(&state.sign_in, &headers);
     }
     let session = match find(&state.pool, &state.sign_in, &headers).await {
         Ok(Some(session)) => session,
         Ok(None) if state.sign_in.has_provider() => {
-            return start(&state, HOME_PATH.to_owned()).await;
+            return start(&state, &headers, HOME_PATH.to_owned()).await;
         }
-        Ok(None) => return sign_in(State(state)).await,
+        Ok(None) => return sign_in(State(state), headers).await,
         Err(error) => {
             tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot read a session");
-            return starting_page(&state.sign_in);
+            return starting_page(&state.sign_in, &headers);
         }
     };
     let sign_in = &state.sign_in;
@@ -1111,7 +1154,7 @@ pub async fn home(State(state): State<AdminState>, headers: HeaderMap) -> Respon
                     .join(", ")
             ),
         ),
-        Err(Refused::Unavailable) => return starting_page(sign_in),
+        Err(Refused::Unavailable) => return starting_page(sign_in, &headers),
         Err(_) => (
             StatusCode::FORBIDDEN,
             format!(
@@ -1146,7 +1189,7 @@ pub async fn home(State(state): State<AdminState>, headers: HeaderMap) -> Respon
 pub async fn logout(State(state): State<AdminState>, headers: HeaderMap, body: Body) -> Response {
     let sign_in = &state.sign_in;
     if !state.readiness.is_migrated() {
-        return starting_page(sign_in);
+        return starting_page(sign_in, &headers);
     }
     let refused = || other_site_page(sign_in, "Sign out");
     if !from_this_site(sign_in, &headers) {
@@ -1191,7 +1234,7 @@ pub async fn logout(State(state): State<AdminState>, headers: HeaderMap, body: B
             Ok(None) => return refused(),
             Err(error) => {
                 tracing::warn!(error = %crate::db::describe_any(&error), "browser sign-in: cannot end a session");
-                return starting_page(sign_in);
+                return starting_page(sign_in, &headers);
             }
         }
     }
@@ -1233,8 +1276,13 @@ async fn provider_sign_out(verifier: &Verifier, sign_in: &SignIn, oidc: &Oidc) -
 }
 
 /// `GET /auth/signed-out`: the sign-in page after signing out.
-pub async fn signed_out(State(state): State<AdminState>) -> Response {
-    sign_in_page(&state.sign_in, StatusCode::OK, "You are signed out.")
+pub async fn signed_out(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    sign_in_page(
+        &state.sign_in,
+        &headers,
+        StatusCode::OK,
+        "You are signed out.",
+    )
 }
 
 #[cfg(test)]
