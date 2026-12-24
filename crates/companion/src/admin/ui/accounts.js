@@ -445,14 +445,18 @@
   }
 
   function newTeam() {
-    dialog('New team',field('id','Team name') +
+    const modal = dialog('New team',field('id','Team name') +
       '<p class="hint">It gets the default budgets of a team. People join it through the identity provider; keys are moved into it here.</p>',
       'Create team', async data=>{
+        const form = $('form',modal);
         const id = data.get('id');
         checkTeamName(id);
         await api('/teams',{method:'POST',body:{id}});
-        location.hash = '/people/team/'+encode(id);
-        return 'Created the team '+teamLabel(id)+'.';
+        const message = 'Created the team '+teamLabel(id)+'.';
+        // Going to the team's page closes any open form, so not one opened since this one.
+        if (form.isConnected || !$('#dialog').open) location.hash = '/people/team/'+encode(id);
+        else notify(message);
+        return message;
       });
   }
 

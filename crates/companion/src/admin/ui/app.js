@@ -132,10 +132,11 @@
     arrival = message;
     location.hash = hash;
   }
-  // A form over the page. None opens while a secret is on screen: the form is then built aside,
-  // where its caller can still set it up, and the page says it was not opened.
+  // A form over the page. None opens over another dialog, so a form that is slow to arrive takes
+  // neither a secret nor what someone has typed since: it is then built aside, where its caller can
+  // still set it up, and the page says it was not opened.
   function dialog(title, fields, action, save, tone = 'primary') {
-    const modal = $('#secret-dialog').open ? document.createElement('dialog') : $('#dialog');
+    const modal = $('dialog[open]') ? document.createElement('dialog') : $('#dialog');
     modal.innerHTML = `<form><h2 id="dialog-title">${esc(title)}</h2>${fields}
       <p role="alert"></p><div class="actions"><button type="button" class="btn">Cancel</button>
       <button type="submit" class="btn ${tone}">${esc(action)}</button></div></form>`;
@@ -162,7 +163,7 @@
       } finally { button.disabled = false; }
     };
     if (modal.isConnected) modal.showModal();
-    else notify(title + ' was not opened while a secret was on screen.');
+    else notify(title + ' was not opened over another dialog.');
     return modal;
   }
 

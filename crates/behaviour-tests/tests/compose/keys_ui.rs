@@ -306,6 +306,134 @@ async fn theme(page: &Browser, theme: &str) {
     .await;
 }
 
+/// Answers that arrive late: none takes the place of a secret on screen or of a form opened
+/// since. Returns the secrets it was shown.
+async fn late_answers(page: &Browser, stack: &Stack) -> [String; 5] {
+    // A secret that arrives after its form was closed opens over the form opened since.
+    activate(page, "#new-key").await;
+    page.dialog("New API key").await;
+    hold(page, "POST", "/keys").await;
+    enter(page, "#dialog input[name=name]", "slow-job").await;
+    activate(page, "#dialog button[type=submit]").await;
+    until(page, "the request", "return !!window.answerNow;").await;
+    press(page, ESCAPE).await;
+    activate(page, "#new-key").await;
+    page.dialog("New API key").await;
+    page.script("window.answerNow(); delete window.answerNow;", json!([]))
+        .await;
+    let late = secret_shown(page, "Secret of key:slow-job", None).await;
+    activate(page, "#secret-dialog [data-done]").await;
+    secret_gone(page, &late).await;
+    page.dialog("New API key").await;
+    press(page, ESCAPE).await;
+
+    // A second secret does not take the place of one on screen: it follows it.
+    activate(page, "#new-key").await;
+    page.dialog("New API key").await;
+    hold(page, "POST", "/keys").await;
+    enter(page, "#dialog input[name=name]", "held-back").await;
+    activate(page, "#dialog button[type=submit]").await;
+    until(page, "the request", "return !!window.answerNow;").await;
+    press(page, ESCAPE).await;
+    activate(page, "#new-key").await;
+    page.dialog("New API key").await;
+    enter(page, "#dialog input[name=name]", "quick-job").await;
+    activate(page, "#dialog button[type=submit]").await;
+    let quick = secret_shown(page, "Secret of key:quick-job", None).await;
+    page.script("window.answerNow(); delete window.answerNow;", json!([]))
+        .await;
+    // Nothing shows that the held answer was read, so give the page time to act on it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(secret_field(page).await, quick.as_str());
+    activate(page, "#secret-dialog [data-done]").await;
+    let held = secret_shown(page, "Secret of key:held-back", None).await;
+    assert_ne!(held, quick);
+    activate(page, "#secret-dialog [data-done]").await;
+    secret_gone(page, &held).await;
+
+    // "Approve all", then off to a key's page to replace its secret before the list of tools has
+    // arrived: the form it would open does not open over the secret.
+    stack.sql(
+        "INSERT INTO mcp_tool_reviews (server,tool,fingerprint,definition) \
+         SELECT 'tickets', 'tool'||n, 'print', '{}' FROM generate_series(1,3) AS n",
+    );
+    page.screen("keys-reviews", "reviews?server=tickets", "Tool reviews")
+        .await;
+    hold(page, "GET", "limit=500").await;
+    activate(page, "[data-bulk]").await;
+    until(page, "the tools", "return !!window.answerNow;").await;
+    page.script("location.hash = '#/people/key/slow-job';", json!([]))
+        .await;
+    activate(page, "[data-key=replace]").await;
+    page.dialog("Replace the secret of key:slow-job").await;
+    activate(page, "#dialog button[type=submit]").await;
+    let kept = secret_shown(page, "New secret of key:slow-job", None).await;
+    page.script("window.answerNow(); delete window.answerNow;", json!([]))
+        .await;
+    page.notice("Approve all pending definitions was not opened over another dialog.")
+        .await;
+    absent(page, "dialog[open]:not(#secret-dialog)").await;
+    assert_eq!(secret_field(page).await, kept.as_str());
+    activate(page, "#secret-dialog [data-done]").await;
+    secret_gone(page, &kept).await;
+
+    // Nor does a late answer that moves the page close it.
+    page.script("location.hash = '#/people';", json!([])).await;
+    activate(page, "#new-team").await;
+    page.dialog("New team").await;
+    hold(page, "POST", "/teams").await;
+    enter(page, "#dialog input[name=id]", "slow-team").await;
+    activate(page, "#dialog button[type=submit]").await;
+    until(page, "the team", "return !!window.answerNow;").await;
+    press(page, ESCAPE).await;
+    page.script("location.hash = '#/people/key/slow-job';", json!([]))
+        .await;
+    activate(page, "[data-key=replace]").await;
+    page.dialog("Replace the secret of key:slow-job").await;
+    activate(page, "#dialog button[type=submit]").await;
+    let still = secret_shown(page, "New secret of key:slow-job", None).await;
+    page.script("window.answerNow(); delete window.answerNow;", json!([]))
+        .await;
+    page.heading("slow-team").await;
+    assert_eq!(secret_field(page).await, still.as_str());
+    activate(page, "#secret-dialog [data-done]").await;
+    secret_gone(page, &still).await;
+
+    // Nor does a form that is slow to arrive take the place of one opened since.
+    page.script("location.hash = '#/people/key/slow-job';", json!([]))
+        .await;
+    page.heading("key:slow-job").await;
+    hold(page, "GET", "/teams").await;
+    activate(page, "[data-key=move]").await;
+    until(page, "the teams", "return !!window.answerNow;").await;
+    activate(page, "[data-key=access]").await;
+    page.dialog("Change access of key:slow-job").await;
+    page.script("window.answerNow(); delete window.answerNow;", json!([]))
+        .await;
+    page.notice("Move key:slow-job was not opened over another dialog.")
+        .await;
+    page.dialog("Change access of key:slow-job").await;
+    press(page, ESCAPE).await;
+
+    // Nor does a late team move the page away from a form opened since.
+    page.script("location.hash = '#/people';", json!([])).await;
+    activate(page, "#new-team").await;
+    page.dialog("New team").await;
+    hold(page, "POST", "/teams").await;
+    enter(page, "#dialog input[name=id]", "later-team").await;
+    activate(page, "#dialog button[type=submit]").await;
+    until(page, "the team", "return !!window.answerNow;").await;
+    press(page, ESCAPE).await;
+    activate(page, "#new-key").await;
+    page.dialog("New API key").await;
+    page.script("window.answerNow(); delete window.answerNow;", json!([]))
+        .await;
+    page.notice("Created the team later-team.").await;
+    page.dialog("New API key").await;
+    press(page, ESCAPE).await;
+    [late, quick, held, kept, still]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
@@ -789,95 +917,7 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
         "{teams}"
     );
 
-    // A secret that arrives after its form was closed opens over the form opened since.
-    activate(&page, "#new-key").await;
-    page.dialog("New API key").await;
-    hold(&page, "POST", "/keys").await;
-    enter(&page, "#dialog input[name=name]", "slow-job").await;
-    activate(&page, "#dialog button[type=submit]").await;
-    until(&page, "the request", "return !!window.answerNow;").await;
-    press(&page, ESCAPE).await;
-    activate(&page, "#new-key").await;
-    page.dialog("New API key").await;
-    page.script("window.answerNow(); delete window.answerNow;", json!([]))
-        .await;
-    let late = secret_shown(&page, "Secret of key:slow-job", None).await;
-    activate(&page, "#secret-dialog [data-done]").await;
-    secret_gone(&page, &late).await;
-    page.dialog("New API key").await;
-    press(&page, ESCAPE).await;
-
-    // A second secret does not take the place of one on screen: it follows it.
-    activate(&page, "#new-key").await;
-    page.dialog("New API key").await;
-    hold(&page, "POST", "/keys").await;
-    enter(&page, "#dialog input[name=name]", "held-back").await;
-    activate(&page, "#dialog button[type=submit]").await;
-    until(&page, "the request", "return !!window.answerNow;").await;
-    press(&page, ESCAPE).await;
-    activate(&page, "#new-key").await;
-    page.dialog("New API key").await;
-    enter(&page, "#dialog input[name=name]", "quick-job").await;
-    activate(&page, "#dialog button[type=submit]").await;
-    let quick = secret_shown(&page, "Secret of key:quick-job", None).await;
-    page.script("window.answerNow(); delete window.answerNow;", json!([]))
-        .await;
-    // Nothing shows that the held answer was read, so give the page time to act on it.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(secret_field(&page).await, quick.as_str());
-    activate(&page, "#secret-dialog [data-done]").await;
-    let held = secret_shown(&page, "Secret of key:held-back", None).await;
-    assert_ne!(held, quick);
-    activate(&page, "#secret-dialog [data-done]").await;
-    secret_gone(&page, &held).await;
-
-    // "Approve all", then off to a key's page to replace its secret before the list of tools has
-    // arrived: the form it would open does not open over the secret.
-    stack.sql(
-        "INSERT INTO mcp_tool_reviews (server,tool,fingerprint,definition) \
-         SELECT 'tickets', 'tool'||n, 'print', '{}' FROM generate_series(1,3) AS n",
-    );
-    page.screen("keys-reviews", "reviews?server=tickets", "Tool reviews")
-        .await;
-    hold(&page, "GET", "limit=500").await;
-    activate(&page, "[data-bulk]").await;
-    until(&page, "the tools", "return !!window.answerNow;").await;
-    page.script("location.hash = '#/people/key/slow-job';", json!([]))
-        .await;
-    activate(&page, "[data-key=replace]").await;
-    page.dialog("Replace the secret of key:slow-job").await;
-    activate(&page, "#dialog button[type=submit]").await;
-    let kept = secret_shown(&page, "New secret of key:slow-job", None).await;
-    page.script("window.answerNow(); delete window.answerNow;", json!([]))
-        .await;
-    page.notice("Approve all pending definitions was not opened while a secret was on screen.")
-        .await;
-    absent(&page, "dialog[open]:not(#secret-dialog)").await;
-    assert_eq!(secret_field(&page).await, kept.as_str());
-    activate(&page, "#secret-dialog [data-done]").await;
-    secret_gone(&page, &kept).await;
-
-    // Nor does a late answer that moves the page close it.
-    page.script("location.hash = '#/people';", json!([])).await;
-    activate(&page, "#new-team").await;
-    page.dialog("New team").await;
-    hold(&page, "POST", "/teams").await;
-    enter(&page, "#dialog input[name=id]", "slow-team").await;
-    activate(&page, "#dialog button[type=submit]").await;
-    until(&page, "the team", "return !!window.answerNow;").await;
-    press(&page, ESCAPE).await;
-    page.script("location.hash = '#/people/key/slow-job';", json!([]))
-        .await;
-    activate(&page, "[data-key=replace]").await;
-    page.dialog("Replace the secret of key:slow-job").await;
-    activate(&page, "#dialog button[type=submit]").await;
-    let still = secret_shown(&page, "New secret of key:slow-job", None).await;
-    page.script("window.answerNow(); delete window.answerNow;", json!([]))
-        .await;
-    page.heading("slow-team").await;
-    assert_eq!(secret_field(&page).await, still.as_str());
-    activate(&page, "#secret-dialog [data-done]").await;
-    secret_gone(&page, &still).await;
+    let [late, quick, held, kept, still] = Box::pin(late_answers(&page, &stack)).await;
 
     // A default budget is for owners yet to come: its form names none, least of all Personal.
     api(
@@ -893,6 +933,22 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     activate(&page, "[aria-label='Default budgets'] [data-edit]").await;
     page.dialog("Every new team").await;
     press(&page, ESCAPE).await;
+
+    // A role mapping may name a team that really is called Personal, which is not no team.
+    api(
+        &admin,
+        &erin,
+        "POST",
+        "/role-mappings",
+        Some(
+            json!({"issuer": alice.rsplit_once('#').expect("an issuer").0, "claim": "groups", "value": "leads",
+            "role": "team_lead", "teams": ["Personal"]}),
+        ),
+        StatusCode::CREATED,
+    )
+    .await;
+    page.screen("keys-role-mappings", "access", "Access").await;
+    page.contains("Personal (team)").await;
     addresses.extend(requested(&page).await);
     page.close().await;
 

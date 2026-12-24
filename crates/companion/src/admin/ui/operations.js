@@ -342,7 +342,7 @@
       const html = pageHeader('Access','Roles come from identity provider claims.',
         admin(me)?button('Add role mapping','add','','primary'):'') +
         table('Role mappings',['Issuer','Claim','Value','Role','Teams',...actions],mappings.items.map((m,i)=>[
-          text(m.issuer),text(m.claim),text(m.value),text(m.role),m.team_claim?'Claim '+text(m.team_claim):m.teams?.map(esc).join('<br>')||'—',
+          text(m.issuer),text(m.claim),text(m.value),text(m.role),m.team_claim?'Claim '+text(m.team_claim):m.teams?.map(t=>esc(teamLabel(t))).join('<br>')||'—',
           ...(admin(me)?[button('Remove','remove',i)]:[])
         ])) +
         table('Agent permissions',['Agent','Issuer','Subject','Permission sets',...actions],agents.items.map((a,i)=>[
