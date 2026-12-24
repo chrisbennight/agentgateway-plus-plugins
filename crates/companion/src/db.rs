@@ -95,8 +95,10 @@ pub async fn wait_until_reachable(pool: &Pool, limit: Duration) -> Result<(), Er
             Ok(_) => return Ok(()),
             Err(error) if started.elapsed() >= limit => {
                 return Err(format!(
-                    "Postgres did not accept connections within {limit:?}: {}",
-                    describe_pool(&error)
+                    "Postgres did not accept connections within {limit:?}: {}; check \
+                     database.url (COMPANION_DATABASE_URL) and {}",
+                    describe_pool(&error),
+                    crate::config::DATABASE_PASSWORD_ENV
                 )
                 .into());
             }

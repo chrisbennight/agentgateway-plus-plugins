@@ -1,6 +1,6 @@
 //! Whether a caller may use a model: the policy stage.
 //!
-//! The settings choose one of two policies, and there is no default:
+//! The settings choose one of two policies; without a choice it is the first:
 //!
 //! - [`CedarAuthzen`] asks the Cedar policy service (`crates/cedar-pdp`) over the AuthZEN
 //!   Authorization API on every gateway check and every server attempt. Anything other than a

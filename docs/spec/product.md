@@ -187,13 +187,14 @@ second" means every companion instance applies the change within two seconds, wi
   provider routes, its model group, its status (approved, pending approval, disabled) and the
   usage kinds it is expected to report.
 - **MDL-2** Model groups (which server group serves which models) are data edited in the
-  dashboard, the API and the MCP interface, applied within about a second. The settings file seeds
-  them at first start only, as it does for budgets today.
+  dashboard, the API and the MCP interface, applied within about a second. A settings file may
+  seed them at first start only, as it may budgets. A deployment does not need to: it then starts
+  with no groups and no models, and an admin creates them.
 - **MDL-3** A model must be approved before it is served. A request for a model that is not in the
   registry, is pending approval, or is disabled is refused at the gateway check with a reason the
   caller can read. A missing price is never a reason to refuse (see PRC-9).
-- **MDL-4** A new deployment imports the models in the settings file's groups once, as proposals
-  an admin approves. There is no upgrade path from earlier releases to preserve: nothing is in
+- **MDL-4** A new deployment imports the models in its settings file's groups, if any, once, as
+  proposals an admin approves. There is no upgrade path from earlier releases to preserve: nothing is in
   production.
 - **MDL-5** The gateway's own routes stay in its configuration file. The dashboard shows models
   the gateway was asked for that the registry lacks, so the two cannot silently drift apart.
@@ -513,8 +514,15 @@ with the design artwork). The design review must fix two known weaknesses before
 
 - **NFR-1** No environment-specific values in the product: no host names, networks, paths,
   identity-provider names or demo users outside the clearly marked example deployment.
-- **NFR-2** All settings come from the settings file and environment variables documented in one
-  place; the dashboard's public address and the identity provider's address are settings.
+- **NFR-2** All settings come from environment variables and an optional settings file,
+  documented in one place; the dashboard's public address and the identity provider's address are
+  settings. Where both give a setting, the variable wins and startup says so. A deployment without
+  an identity provider needs no file: the database, the public addresses and sign-in with a key are
+  enough, and everything else has a safe default, with access rules decided by the policy service
+  unless the deployment says otherwise. Lists whose entries have several parts, such as identity
+  providers, are given in the file. A missing or wrong setting stops startup with a message that
+  names the setting and its variable, never its value; a value of the wrong type in the file is
+  named by its line and column.
 - **NFR-3** Any OpenID Connect provider that issues standard tokens works. Tests run only in the
   project's own continuous integration, with Keycloak inside the test stack; no test uses an outside
   service or account.

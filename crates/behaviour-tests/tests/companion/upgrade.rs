@@ -1,9 +1,7 @@
-//! Upgrading from the previous release while it still runs: the settings sections it reads are
-//! accepted and ignored with a warning, so every instance can be upgraded before they are removed.
+//! Upgrading from the previous release: the settings sections it read that are gone, and a writer
+//! other tests use to read the service's log.
 
 use std::sync::Arc;
-
-use crate::support::Database;
 
 /// A writer that keeps what the service logs, for a test to read.
 #[derive(Clone, Default)]
@@ -33,45 +31,19 @@ impl Captured {
     }
 }
 
-/// During a rolling upgrade the settings file still holds the sections the previous release
-/// reads (`[prices]`, `[realtime]`). This release starts with them, ignores them, and warns about
-/// each by name, so the sections can be removed once every instance runs this release.
-#[tokio::test(flavor = "current_thread")]
-async fn the_previous_releases_sections_are_ignored_with_a_warning() {
-    let database = Database::migrated().await;
-    let settings = crate::support::config_with(
-        &database.url,
-        "[prices]\nfile = \"/etc/companion/prices.toml\"\n\n\
-         [realtime]\nendpoint = \"ws://realtime:8000/v1/realtime\"\nmodel = \"general-chat\"\n\
-         provider = \"custom\"\nmax_seconds = 60\n",
-    );
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let started = companion::server::start(settings, async {
-        let _ = stopped.await;
-    })
-    .await
-    .expect("starts with the old sections");
-    drop(guard);
-    crate::support::wait_until_ready(&started).await;
-    let logged = captured.text();
-    for section in ["[prices]", "[realtime]"] {
-        assert!(
-            logged.contains(&format!("the {section} settings section is ignored"))
-                && logged.contains("remove it once every instance runs this version"),
-            "{section} warning missing from:\n{logged}"
-        );
+/// The sections the previous release read (`[prices]`, `[realtime]`) are no longer settings: a
+/// file that still has one does not start the service, so nobody believes it still applies.
+#[test]
+fn the_previous_releases_sections_are_refused() {
+    let file = "[database]\nurl = \"postgres://companion@db/companion\"\n";
+    companion::config::Config::parse(file).expect("valid");
+    for section in [
+        "[prices]\nfile = \"/etc/companion/prices.toml\"",
+        "[realtime]\nendpoint = \"ws://realtime:8000/v1/realtime\"\nmodel = \"general-chat\"",
+    ] {
+        let error = companion::config::Config::parse(&format!("{file}{section}\n"))
+            .expect_err("refused")
+            .to_string();
+        assert!(error.ends_with("unknown setting"), "{error}");
     }
-    stop.send(()).expect("running");
-    started
-        .finished
-        .await
-        .expect("task")
-        .expect("stopped cleanly");
 }

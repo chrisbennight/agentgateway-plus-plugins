@@ -417,7 +417,7 @@ Each test's name says what it checks, and the comment at the top of most files s
 | `role_mappings` | Role mappings are written once from the settings, and a change applies at both instances | |
 | `spending` | Totals equal the ledger, retention, reports and CSV, and what each role may read | |
 | `tool_reviews` | Tool definition review in every mode, as callers meet it | yes |
-| `upgrade` | Settings sections of the previous release are ignored with a warning | |
+| `upgrade` | Removed settings sections of the previous release stop startup | |
 | `usage_charges` | Charges for every kind of usage, from the gateway's own reports | yes |
 
 ## Compose stack tests

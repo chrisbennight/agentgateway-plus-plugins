@@ -8,7 +8,15 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# The companion's own command line, so a test can start it as an operator does, with environment
+# variables. Cargo gives a test the programs of its own package only.
+[[bin]]
+name = "companion-under-test"
+path = "../companion/src/main.rs"
+
 [dependencies]
+# What the companion's command line needs. Already in the lockfile through the companion service.
+clap = { version = "4.6.10", features = ["derive", "env"] }
 # The Cedar policy service, run inside the test process with the example policies.
 cedar-pdp = { path = "../cedar-pdp" }
 # The companion service, run inside the test process against Postgres and agentgateway.

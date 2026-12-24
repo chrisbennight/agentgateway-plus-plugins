@@ -41,7 +41,9 @@
       all('/models'), all('/model-groups'), all('/unregistered-models?limit=500'), all('/unrouted-labels?limit=500'), all('/rate-kinds')
     ]);
     const editable = admin(me);
-    const actions = editable ? button('group','Add group') + button('model','Add model',true) : '';
+    // A model belongs to a group, so without one there is nothing to add a model to.
+    const hasGroups = groups.length > 0;
+    const actions = editable ? button('group','Add group',!hasGroups) + (hasGroups ? button('model','Add model',true) : '') : '';
     const html = pageHeader('Models', 'Review models, their routes and current rates in US dollars.', actions) +
       table('Registry', ['Model / group','Status','Provider routes','Current rates', ...(editable ? ['Actions'] : [])],
         models.flatMap((m,i) => (m.routes.length ? m.routes : [null]).map(r => [
@@ -51,10 +53,10 @@
           r ? stack(link(r.id,r.server_label),esc(r.upstream_provider) + ' · ' + esc(r.upstream_model)) : '—',
           r ? rates(r.price) : '—',
           ...(editable ? [button('change-'+i,'Edit model') + button('route-'+i,'Add route') + (m.status === 'approved' ? '' : button('approve-'+i,'Approve',true))] : [])
-        ]))) +
-      table('Model groups', ['Group','Description'], groups.map(g => [esc(g.name),esc(g.description)])) +
+        ])), hasGroups ? 'No models yet.' : 'No models yet. A model belongs to a model group, so add a group first.') +
+      table('Model groups', ['Group','Description'], groups.map(g => [esc(g.name),esc(g.description)]), 'No model groups yet.') +
       table('Requested but unregistered (latest 500)', ['Model','Requests','Last seen', ...(editable ? ['Actions'] : [])],
-        unknown.map((u,i) => [esc(u.model),esc(u.requests),time(u.last_seen), ...(editable ? [button('register-'+i,'Register')] : [])])) +
+        unknown.map((u,i) => [esc(u.model),esc(u.requests),time(u.last_seen), ...(editable ? [hasGroups ? button('register-'+i,'Register') : 'Add a group first'] : [])])) +
       table('Missing routes (latest 500)', ['Model','Server label','Last seen'], missing.map(u => [esc(u.model),esc(u.server_label),time(u.last_seen)]));
     function modelForm(name = '', model) {
       dialog(model ? 'Edit ' + name : 'Add model', (model ? '' : field('name','Model',name)) +
