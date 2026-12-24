@@ -1219,8 +1219,9 @@ an [API key](#signing-in-with-an-api-key) with admin access, or a browser sessio
   above).
 - **Team scope.** A permission held over teams only reaches the operations the OpenAPI document
   marks `x-team-scoped` (budgets, requests, decisions and spending), and only the data of those
-  teams: a list holds only their rows, and naming another team, another kind of budget owner, or
-  a user with no retained records in those teams, or a request with a decision of another team is refused with 403. Every other operation is
+  teams: a list holds only their rows, and naming another team, another kind of budget owner, a
+  user with no retained records in those teams who is not a key now in one of them, or a request
+  with a decision of another team is refused with 403. Every other operation is
   refused with 403.
 - No valid token: 401 with `WWW-Authenticate: Bearer`. A valid token without a listed claim, or
   whose role (or agent's permission sets) does not hold the operation's permission (a viewer on
@@ -1308,7 +1309,7 @@ an [API key](#signing-in-with-an-api-key) with admin access, or a browser sessio
 | `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and spending this period against their personal, team and organization budgets. |
 | `GET /my/models` | `read_own_usage` | The policy-filtered model list of the signed-in person or key, and current prices; empty for a key without model access. |
 | `GET /spending/months` | `read_spending` | Retained calendar month boundaries, newest first. The current month has an open end. |
-| `GET /team-members?team=...` | `read` | Observed members and their personal budget warnings for a team in scope. Page with `after` and `limit`. |
+| `GET /team-members?team=...` | `read` | The members of a team in scope: people seen on its requests, and the keys now assigned to it. Each has a warning for its own budgets, and a key has its `blocked`, `expires_at` and `revoked_at`. Page with `after` and `limit`. |
 | `POST /import` | `remove_budgets` | Import a budget file (see below). |
 
 A caller's request history counts whole requests per page. A tool list check (`mcp`) and response filtering (`mcp_list`) use separate request IDs. The filter logs one decision for the whole list, allowed when the list was answered. Filtering decisions by `server` also finds the lists that came from that server. Filtering by `tool` finds calls, because a list does not name its tools; releases up to 1.1 also recorded each listed tool, as `mcp_list`. To load the next page of that history, pass the first decision ID of the oldest request as `before`. In `view=decisions`, each page counts individual decisions instead. Pass its `next_before` as `before`. Records leave out tool arguments and results.
@@ -1429,6 +1430,9 @@ curl -X POST http://127.0.0.1:9200/api/v1/keys \
   and its arguments with every key secret removed, so one sent by mistake is not stored.
 - **Versions.** A change states the key's `version` as read, and is refused with 409 if the key
   has changed since.
+- **In the dashboard.** People and teams lists the keys and creates them. A key's page moves,
+  limits and replaces it, changes its access, and blocks and revokes it. A key's organization is
+  shown there and set only through the API.
 - **History.** Changes are recorded as `key.create`, `key.change`, `key.secret_replace` and
   `key.revoke` with the target `user` and the key's id; a block as for any user.
 - **Budgets** of an existing key are read and changed like any user's (`owner` `user`, its id).
@@ -1515,9 +1519,17 @@ from this address. Sign out ends the session at both instances.
 - Budgets shows those closest to a limit first. Administrators can change limits and manage
   defaults, export settings as JSON or import a budget file. People and teams links spending,
   requests and refusals to a caller. Blocking takes effect on the next request.
-- Team leads see their teams and members observed in retained activity. A warning shows
-  when a personal budget reaches 80% without disclosing the limit or individual spending
-  outside those teams.
+- People and teams lists API keys, people, teams and organizations. Administrators create teams
+  and keys there. The page of a person or key shows its own budgets and spending, with its team's
+  budgets beside them. A key's page also changes it (see [API keys](#api-keys)) and says what a
+  full admin key can do. A person's page says their team and role come from the identity
+  provider; the team shown is that of their latest request. A new secret is shown once, in a
+  dialog that is emptied when it closes or the page is left.
+- Keys are shown as active, blocked, expired or revoked. Someone without a team is shown as
+  "Personal"; a team really called that is written "Personal (team)".
+- Team leads see their teams, the people observed in retained activity and the keys in those
+  teams. A warning shows when a member's own budget reaches 80% without disclosing the limit or
+  individual spending outside those teams.
 - My usage shows the signed-in person's spending, recent decisions, applicable budgets and
   models visible to the model listing policy with current route prices. Supply the same
   team, organization and policy role claims on the dashboard ID token as on model access
@@ -1533,6 +1545,9 @@ from this address. Sign out ends the session at both instances.
   spending rollup lag and job status. A missing comparison does not confirm delivery.
 
 ### Spending
+
+In the CSV exports the `team` column says `Personal` where there is no team; the JSON reports give
+`null`. A team whose name is "Personal", in any case, is written with ` (team)` after it.
 
 A report uses the requested periods for complete intervals. For partial weeks and months it
 uses daily totals while they are retained, and for partial days it uses available hourly totals.

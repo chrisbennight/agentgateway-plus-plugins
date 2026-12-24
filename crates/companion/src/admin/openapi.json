@@ -5571,7 +5571,7 @@
             "$ref": "#/components/responses/Unavailable"
           },
           "200": {
-            "description": "The report as CSV: a header, then one line per row in the report's order, with `priced_<kind>` and `unpriced_<kind>` columns when `usage=true`. Text a spreadsheet would read as a formula is prefixed with an apostrophe.",
+            "description": "The report as CSV: a header, then one line per row in the report's order, with `priced_<kind>` and `unpriced_<kind>` columns when `usage=true`. Text a spreadsheet would read as a formula is prefixed with an apostrophe. In the `team` column, spending without a team is written `Personal`, which is no team's id; a team called that, in any case, or that with `(team)` added, is written with ` (team)` added.",
             "content": {
               "text/csv": {
                 "schema": {
@@ -6038,7 +6038,7 @@
             "$ref": "#/components/responses/Unavailable"
           },
           "200": {
-            "description": "The report as CSV: a header, then one line per row in the report's order, with `priced_<kind>` and `unpriced_<kind>` columns when `usage=true`. Text a spreadsheet would read as a formula is prefixed with an apostrophe.",
+            "description": "The report as CSV: a header, then one line per row in the report's order, with `priced_<kind>` and `unpriced_<kind>` columns when `usage=true`. Text a spreadsheet would read as a formula is prefixed with an apostrophe. In the `team` column, spending without a team is written `Personal`, which is no team's id; a team called that, in any case, or that with `(team)` added, is written with ` (team)` added.",
             "content": {
               "text/csv": {
                 "schema": {
@@ -6593,7 +6593,7 @@
     },
     "/api/v1/team-members": {
       "get": {
-        "summary": "Members seen on requests for one team and whether a personal budget has reached 80 percent",
+        "summary": "A team's members: people seen on its requests and keys assigned to it",
         "operationId": "list_team_members",
         "x-permission": "read",
         "security": [
@@ -6618,7 +6618,7 @@
             "$ref": "#/components/responses/Unavailable"
           },
           "200": {
-            "description": "Members seen on requests for one team and whether a personal budget has reached 80 percent.",
+            "description": "The members, by id, each with whether a budget of its own has reached 80 percent. A person is a member once seen on a request of the team; a key while it is assigned to the team, also before its first request.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6627,8 +6627,14 @@
                     "items": {
                       "type": "array",
                       "items": {
-                        "type": "object"
+                        "$ref": "#/components/schemas/TeamMember"
                       }
+                    },
+                    "next_after": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   }
                 }
@@ -10244,6 +10250,39 @@
           "changed": {
             "type": "boolean",
             "description": "Only in answers to a change."
+          }
+        }
+      },
+      "TeamMember": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "near_limit": {
+            "type": "boolean",
+            "description": "Whether a budget of the member's own has reached 80 percent."
+          },
+          "key": {
+            "type": "object",
+            "description": "Present for an API key: what tells its state, as `Key` does.",
+            "properties": {
+              "blocked": {
+                "type": "boolean"
+              },
+              "expires_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revoked_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
           }
         }
       },

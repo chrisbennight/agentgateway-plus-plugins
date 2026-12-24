@@ -24,6 +24,26 @@
   const glyph = (kind) => `<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">${GLYPHS[kind]}</svg>`;
   const status = (kind, word) => `<span class="status status--${kind}">${glyph(kind)}<span>${esc(word)}</span></span>`;
 
+  // "Personal" is what a person or key without a team is called on screen. It is never a team.
+  // A team that is really called that is written apart, as the spending export writes it.
+  const teamLabel = team => team == null ? 'Personal' :
+    /^personal( \(team\))*$/i.test(team) ? team + ' (team)' : team;
+  // What stops a key. A revoked key is only that: nothing else about it matters again.
+  function keyStops(key) {
+    if (key.revoked_at) return [['critical','Revoked']];
+    const stops = [];
+    if (key.blocked) stops.push(['critical','Blocked']);
+    if (key.expires_at && Date.parse(key.expires_at) <= Date.now()) stops.push(['neutral','Expired']);
+    return stops;
+  }
+  const keyWords = key => keyStops(key).map(([, word]) => word).join(', ') || 'Active';
+  const keyState = key => (keyStops(key).length ? keyStops(key) : [['good','Active']])
+    .map(([kind, word]) => status(kind, word)).join(' ');
+  // The limited admin permissions a key or an agent can hold.
+  const permissionSets = ['read','read_access','read_health','propose_prices','manage_budgets','remove_budgets',
+    'manage_models','remove_models','approve_models','approve_prices','block_callers','manage_keys','review_tool_definitions','manage_tool_review_modes',
+    'set_prices','read_spending','read_prices','read_own_usage','read_identity'];
+
   function budgetState(p) {
     if (p >= 100) return { kind: 'critical', word: 'Used up', fill: 'fill-critical' };
     if (p >= 80) return { kind: 'warning', word: 'Near limit', fill: 'fill-warning' };
@@ -99,11 +119,17 @@
   function notify(message) { $('#notice').textContent = message; }
   // What to say on the page an action leads to.
   let arrival = '';
-  function dialog(title, fields, action, save) {
+  // Open a page and say there what has happened.
+  function go(hash, message) {
+    if (location.hash === hash) { refresh(); notify(message); return; }
+    arrival = message;
+    location.hash = hash;
+  }
+  function dialog(title, fields, action, save, tone = 'primary') {
     const modal = $('#dialog');
     modal.innerHTML = `<form><h2 id="dialog-title">${esc(title)}</h2>${fields}
       <p role="alert"></p><div class="actions"><button type="button" class="btn">Cancel</button>
-      <button type="submit" class="btn primary">${esc(action)}</button></div></form>`;
+      <button type="submit" class="btn ${tone}">${esc(action)}</button></div></form>`;
     $('.actions button[type=button]', modal).onclick = () => modal.close();
     $('form', modal).onsubmit = async event => {
       event.preventDefault();
@@ -113,8 +139,10 @@
       button.disabled = true;
       try {
         const page = location.hash;
-        const message = await save(new FormData(form)) || 'Saved.';
-        if (!form.isConnected) return;
+        const answer = await save(new FormData(form));
+        // Null: what `save` showed, such as a new secret, stays.
+        if (answer === null || !form.isConnected) return;
+        const message = answer || 'Saved.';
         modal.close();
         if (location.hash !== page) { arrival = message; return; }
         refresh();
@@ -125,6 +153,41 @@
     };
     modal.showModal();
     return modal;
+  }
+
+  // A key's secret, shown this once. It is held only by this field, which closing the dialog
+  // empties and removes: it goes into no address, browser storage or log. `closed` runs when the
+  // person closes the dialog, and not when they leave the page behind it.
+  function secretDialog(title, secret, closed) {
+    const modal = $('#dialog');
+    modal.innerHTML = `<div class="stack"><h2 id="dialog-title">${esc(title)}</h2>
+      <p>Copy the secret now and keep it safe. It is shown once and cannot be shown again.</p>
+      <label class="field">Secret<input class="input secret" readonly autocomplete="off" spellcheck="false"></label>
+      <p role="status"></p>
+      <div class="actions"><button type="button" class="btn" data-copy>Copy</button>
+      <button type="button" class="btn primary" data-done>Done</button></div></div>`;
+    const field = $('input', modal);
+    field.value = secret;
+    const page = location.hash;
+    modal.addEventListener('close', () => {
+      field.value = '';
+      modal.replaceChildren();
+      if (location.hash === page) closed();
+    }, {once: true});
+    $('[data-copy]', modal).onclick = async () => {
+      const note = $('[role=status]', modal);
+      try {
+        await navigator.clipboard.writeText(field.value);
+        note.textContent = 'Copied.';
+      } catch {
+        field.select();
+        note.textContent = 'The browser did not allow copying. Copy the selected secret with your keyboard.';
+      }
+    };
+    $('[data-done]', modal).onclick = () => modal.close();
+    if (!modal.open) modal.showModal();
+    field.focus();
+    field.select();
   }
 
   function theme() {
@@ -183,6 +246,7 @@
   window.dashboard = Object.freeze({
     register: screen => screens.set(screen.path, screen),
     api, all, $, esc, money, count, icon, status, meterFluid, hbars, pageHeader, table, dialog, notify, refresh,
+    go, secretDialog, teamLabel, keyState, keyWords, permissionSets,
   });
   if (!$('#csrf').value) { location.replace('/dashboard'); return; }
   $('#skip').onclick = event => { event.preventDefault(); $('#main').focus(); };
@@ -195,5 +259,11 @@
   matchMedia('(prefers-color-scheme:dark)').addEventListener('change', theme);
   theme();
   addEventListener('hashchange', () => { refresh(); notify(arrival); arrival = ''; });
+  // A page kept for the back button must not keep a dialog, which may hold a secret.
+  addEventListener('pagehide', () => {
+    for (const field of $('#dialog').querySelectorAll('input')) field.value = '';
+    $('#dialog').close();
+    $('#dialog').replaceChildren();
+  });
   addEventListener('DOMContentLoaded', refresh, {once:true});
 })();

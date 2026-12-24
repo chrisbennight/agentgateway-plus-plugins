@@ -1,6 +1,7 @@
 (() => {
   "use strict";
-  const {register, api, all, $, pageHeader, hbars, esc, money, count, table, meterFluid, status, dialog} = window.dashboard;
+  const {register, api, all, $, pageHeader, hbars, esc, money, count, table, meterFluid, status, dialog, notify, teamLabel, keyState, keyWords} = window.dashboard;
+  const keys = window.keys;
   const read = ['admin','viewer','team_lead'];
   const spending = [...read, 'finance_viewer'];
   const full = me => me.roles.some(role => ['admin','viewer'].includes(role));
@@ -15,9 +16,12 @@
   const used = b => `${meterFluid(percent(b))} ${percent(b).toFixed(1)}%${b.used_up ? ' ' + status('critical','Used up') : percent(b)>=80 ? ' '+status('warning','Near limit') : ''}`;
   const title = text => text[0].toUpperCase()+text.slice(1);
   const field = (name,label,attributes='') => `<label class="field">${esc(label)}<input name="${name}" class="input" required ${attributes}></label>`;
-  const select = (name,label,values,current) => `<label class="field">${esc(label)}<select name="${name}" class="input">${values.map(v=>`<option value="${esc(v)}" ${current===v?'selected':''}>${esc(title(v))}</option>`).join('')}</select></label>`;
+  // What a spending category is called: a user is a person or an API key.
+  const category = name => name==='user' ? 'Individual' : title(name);
+  const select = (name,label,values,current,text=title) => `<label class="field">${esc(label)}<select name="${name}" class="input">${values.map(v=>`<option value="${esc(v)}" ${current===v?'selected':''}>${esc(text(v))}</option>`).join('')}</select></label>`;
   const link = (target,text) => `<a href="#/${esc(target)}">${esc(text)}</a>`;
-  const person = (owner,id) => link('people/'+owner+'/'+encode(id),id);
+  const person = (owner,id) => link('people/'+owner+'/'+encode(id),owner==='team'?teamLabel(id):id);
+  const teamCell = team => team==null ? teamLabel(null) : person('team',team);
   const reset = b => b.resets_at ? date(b.resets_at) : '—';
   const period = b => b.length ? b.length+' from '+b.start : b.period;
   const reportPath = params => '/spending?' + new URLSearchParams(params);
@@ -29,6 +33,16 @@
       esc(r.last_decision?.reason || r.gateway?.reason), amount(r.cost)
     ]));
   }
+
+  // The state of each key, by id, for a list that names keys. Only admins and viewers read keys; a
+  // team lead's members carry the state of those in their teams.
+  const allKeys = async () => new Map((await all('/keys?limit=500')).map(key=>[key.id,key]));
+  const memberKeys = list => new Map(list.filter(m=>m.key).map(m=>[m.id,m.key]));
+  async function keysListed(me) {
+    if (full(me)) return allKeys();
+    return lead(me) ? memberKeys(await members(me.teams)) : new Map();
+  }
+  const withState = (html,id,states) => states?.has(id) ? html+' '+keyState(states.get(id)) : html;
 
   async function attention(me) {
     const alerts = [];
@@ -72,15 +86,18 @@
       const filter = team ? {team} : {};
       const selector = teams.length ? `<label class="field">Team<select class="input" id="overview-team">
         ${full(me)?'<option value="">All teams</option>':''}
-        ${teams.map(t=>`<option ${t===team?'selected':''} value="${esc(t)}">${esc(t)}</option>`).join('')}
+        ${teams.map(t=>`<option ${t===team?'selected':''} value="${esc(t)}">${esc(teamLabel(t))}</option>`).join('')}
       </select></label>` : '';
-      const [people,models,alerts] = await Promise.all([
-        ...[by,'model'].map(d=>all(reportPath({period:'month',by:d,...filter,limit:500}))), attention(me)
+      const [people,models,alerts,states] = await Promise.all([
+        ...[by,'model'].map(d=>all(reportPath({period:'month',by:d,...filter,limit:500}))), attention(me),
+        by==='user' ? keysListed(me) : null
       ]);
       function panel(items,dimension) {
-        const rows = items.map(r=>({name:r[dimension] || 'Unknown',value:+r.cost, sub:count(r.requests)+(r.requests===1?' request':' requests')}))
+        const name = r => dimension==='team' ? teamLabel(r.team) : r[dimension] || 'Unknown';
+        const state = r => dimension==='user' && states.has(r.user) ? ' · key '+keyWords(states.get(r.user)).toLowerCase() : '';
+        const rows = items.map(r=>({name:name(r),value:+r.cost, sub:count(r.requests)+(r.requests===1?' request':' requests')+state(r)}))
           .sort((a,b)=>b.value-a.value).slice(0,8);
-        return `<section class="panel"><div class="panel-head"><h2>Spending by ${dimension==='user'?'member':dimension}</h2><span class="end">${link('spending?'+new URLSearchParams({by:dimension,...filter}),'All '+dimension+'s')}</span></div>${rows.length?hbars(rows):'<p>No spending yet.</p>'}</section>`;
+        return `<section class="panel"><div class="panel-head"><h2>Spending by ${dimension==='user'?'member':dimension}</h2><span class="end">${link('spending?'+new URLSearchParams({by:dimension,...filter}),dimension==='user'?'All individuals':'All '+dimension+'s')}</span></div>${rows.length?hbars(rows):'<p>No spending yet.</p>'}</section>`;
       }
       const html = pageHeader('Overview','This month so far',selector) +
         certificate(models.reduce((sum,m)=>sum+Number(m.cost),0),
@@ -97,13 +114,13 @@
     const next = new URLSearchParams(query);
     next.set('before',page.next_before);
     return pageHeader('Charged requests',`${date(query.get('from'))} to ${date(query.get('to'))} (exclusive)`) +
-      table('Usage behind this figure',['Started','User','Team','Model','Request','Cost'],
-        page.items.map(r=>[date(r.started_at),esc(r.user),esc(r.team),esc(r.model),esc(r.request_id),amount(r.cost)])) +
+      table('Usage behind this figure',['Started','Individual','Team','Model','Request','Cost'],
+        page.items.map(r=>[date(r.started_at),esc(r.user),esc(teamLabel(r.team)),esc(r.model),esc(r.request_id),amount(r.cost)])) +
       (page.next_before ? link('spending/requests?'+next,'Older requests') : '');
   }
 
   register({path:'spending',title:'Spending',icon:'chart-column',group:'Spending',roles:spending,
-    async render({query,parts}) {
+    async render({me,query,parts}) {
       if (parts[0]==='requests') return charged(query);
       const calendar = await api('/spending/months');
       const months = calendar.items.map(m=>m.from.slice(0,7));
@@ -125,14 +142,16 @@
         page.from = query.get('from');
         page.to = query.get('to');
       }
-      const first = await api(reportPath(page));
+      const [first,states] = await Promise.all([api(reportPath(page)), by==='user' ? keysListed(me) : null]);
+      const named = (dimension,value) => dimension==='team' ? esc(teamLabel(value)) : esc(value??'Unknown');
+      const rowName = r => by==='user' && r.user!=null ? withState(person('user',r.user),r.user,states) : named(by,r[by]);
       params.from = first.from;
       params.to = first.to;
       const next = new URLSearchParams({...params,month,after:first.next_after});
       const csv = values => '/api/v1/spending/export?'+esc(new URLSearchParams(values));
       const controls = `<form class="filters" id="report">
         ${select('month','Month',months,month)}${select('period','Intervals',['month','week','day','hour'],period)}
-        ${select('by','Group by',dimensions,by)}
+        ${select('by','Group by',dimensions,by,category)}
         <button class="btn primary">Apply</button>${link('spending','Clear filters')}</form>`;
       const drill = r => {
         if (!r.period_end) return 'Unavailable';
@@ -149,10 +168,10 @@
       const html = pageHeader('Spending',`${date(first.from)} to ${date(first.to)} (exclusive) · ${esc(calendar.time_zone)}`,
         `<a class="btn" download href="${csv(params)}">Export CSV</a>` +
         (first.next_after || page.after ? `<a class="btn" download href="${csv({...page,...params})}">Export page</a>` : '')) +
-        controls + filters.map(d=>`<p>${title(d)} · ${esc(params[d])}</p>`).join('') +
+        controls + filters.map(d=>`<p>${category(d)} · ${named(d,params[d])}</p>`).join('') +
         `<p>Report total · ${amount(first.totals.cost)} · ${count(first.totals.requests)} requests</p>` +
-        table('Spending by '+by,['Period start',title(by),'Requests','Cost','Details'],
-          first.items.map(r=>[date(r.period_start),esc(r[by]??'Unknown'),count(r.requests),amount(r.cost),drill(r)])) +
+        table('Spending by '+category(by).toLowerCase(),['Period start',category(by),'Requests','Cost','Details'],
+          first.items.map(r=>[date(r.period_start),rowName(r),count(r.requests),amount(r.cost),drill(r)])) +
         (first.next_after ? link('spending?'+next,'Next page') : '');
       return {html, bind(root) {
         $('#report',root).onsubmit = event=>{
@@ -164,27 +183,30 @@
       }};
     }});
 
-  function budgetTable(items, editable, defaults=false) {
+  function budgetTable(items, editable, defaults=false, states=null) {
     const name = defaults ? 'Default budgets' : 'Current budgets';
     const columns = defaults ? ['Owner','Period','Limit'] :
       ['Owner','Period','Limit','Spent','Left','Used','Resets'];
     if (editable) columns.push('Actions');
     return table(name,columns,items.map((b,i)=>{
-      const row = [defaults ? title(b.owner) : `${title(b.owner)} · ${esc(b.owner_id)} <span class="muted">#${esc(b.id)}</span>`,esc(period(b)),amount(b.limit)];
+      const owner = () => b.owner==='team' ? esc(teamLabel(b.owner_id)) : withState(esc(b.owner_id),b.owner_id,states);
+      const row = [defaults ? title(b.owner) : `${title(b.owner)} · ${owner()} <span class="muted">#${esc(b.id)}</span>`,esc(period(b)),amount(b.limit)];
       if (!defaults) row.push(amount(b.spent),amount(b.remaining),used(b),reset(b));
       if (editable) row.push(`<button class="btn sm" data-edit="${i}">Edit</button> <button class="btn sm danger" data-remove="${i}">Remove</button>`);
       return row;
     }));
   }
 
-  function addBudget(defaults) {
+  // `holder` is the key or person a new budget is for, when its page already says who.
+  function addBudget(defaults, holder) {
     const target = defaults ? 'default budget' : 'budget';
-    const form = dialog('New '+target,select('owner','Owner',owners) +
-      (defaults ? '' : field('id','Owner ID')) +
+    const form = dialog('New '+target+(holder ? ' for '+holder : ''),(holder ? '' : select('owner','Owner',owners) +
+      (defaults ? '' : field('id','Owner ID'))) +
       select('period','Period',['hour','day','week','month','custom'],'month') +
       `<div id="custom" hidden>${field('length','Duration (for example 6h)')}${field('start','First start with time zone offset')}</div>` +
       field('limit','Limit in dollars','inputmode="decimal"'), 'Create', async data=>{
-        await api(defaults?'/default-budgets':'/budgets',{method:'POST',body:Object.fromEntries(data)});
+        const body = {...Object.fromEntries(data), ...(holder ? {owner:'user',id:holder} : {})};
+        await api(defaults?'/default-budgets':'/budgets',{method:'POST',body});
         return 'Created '+target+'.';
       });
     const unit = $('select[name=period]', form);
@@ -200,7 +222,8 @@
     const action = remove ? 'Remove' : 'Edit';
     const what = defaults ? 'default budget' : 'budget';
     const path = (defaults ? '/default-budgets/' : '/budgets/') + b.id;
-    dialog(action+' '+what,`<p>${title(b.owner)} ${esc(b.owner_id)} · ${esc(period(b))} · ${amount(b.limit)}</p>` +
+    const owner = b.owner==='team' ? teamLabel(b.owner_id) : b.owner_id;
+    dialog(action+' '+what,`<p>${title(b.owner)} ${esc(owner)} · ${esc(period(b))} · ${amount(b.limit)}</p>` +
       (remove ? '<p>This limit will no longer apply.</p>' :
         field('limit','Limit in dollars',`value="${esc(b.limit)}" inputmode="decimal"`)),
       remove?'Remove':'Save',async data=>{
@@ -210,11 +233,13 @@
       });
   }
 
+  // An id with `key:` that is not a key managed here names one of the gateway's own settings.
+  const kind = m => m.key ? 'API key' : m.id.startsWith('key:') ? 'Key in gateway settings' : 'Person';
   function memberTable(members) {
-    return table('Team members',['Member','Team','Personal budget'],members.map(m=>[
-      person('user',m.id),person('team',m.team),
+    return table('Team members',['Member','Type','Team','Key state','Own budget'],members.map(m=>[
+      person('user',m.id),kind(m),person('team',m.team),m.key ? keyState(m.key) : '—',
       m.near_limit ? status('warning','Near or at a limit') : 'No warnings'
-    ]));
+    ]),'No members yet. A person is listed after their first request, and an API key as soon as it is in the team.');
   }
   async function members(teams) {
     return (await Promise.all(teams.map(async team=>
@@ -224,8 +249,9 @@
   register({path:'budgets',title:'Budgets',icon:'wallet',group:'Spending',roles:read,
     async render({me}) {
       const editable = canWrite(me);
-      const [items,defaults,team] = await Promise.all([
-        all('/budgets?limit=500'),full(me)?all('/default-budgets'):[],lead(me)?members(me.teams):[]
+      const [items,defaults,team,states] = await Promise.all([
+        all('/budgets?limit=500'),full(me)?all('/default-budgets'):[],lead(me)?members(me.teams):[],
+        full(me)?allKeys():null
       ]);
       items.sort((a,b)=>percent(b)-percent(a));
       const actions = (full(me)?'<a class="btn" download href="/api/v1/export">Export JSON</a>':'')+
@@ -234,7 +260,7 @@
         `<div class="filters" id="budget-filter"><label class="field">Owner ID<input class="input" type="search"></label>
           ${select('owner','Owner',['all',...owners])}${select('period','Period',['all','hour','day','week','month','custom'])}
           ${select('usage','Usage',['all','near limit','used up'])}</div>` +
-        budgetTable(items,editable) + (full(me)?budgetTable(defaults,editable,true):memberTable(team));
+        budgetTable(items,editable,false,states) + (full(me)?budgetTable(defaults,editable,true):memberTable(team));
       return {html,bind(root) {
         const filters = $('#budget-filter',root);
         filters.oninput = ()=>{
@@ -270,49 +296,183 @@
     }});
 
   const resource = owner => '/'+owner+'s';
-  async function detail(me, owner, id) {
-    if (!owners.includes(owner) || (lead(me) && owner==='organization')) throw new Error('Your roles do not allow this page.');
+  const section = (heading,body,end='') => `<section class="panel section-gap" aria-label="${esc(heading)}">
+    <div class="panel-head"><h2>${esc(heading)}</h2>${end?`<span class="end">${end}</span>`:''}</div>${body}</section>`;
+  const facts = pairs => `<dl class="facts">${pairs.map(([name,value])=>`<dt>${esc(name)}</dt><dd>${value}</dd>`).join('')}</dl>`;
+  const reach = key => [key.model_access&&'Models',key.tool_access&&'MCP tools'].filter(Boolean).join(', ') || 'Nothing';
+  const adminAccess = key => key.dashboard_role ? 'Dashboard role: '+esc(keys.words(key.dashboard_role)) :
+    key.permission_sets.length ? 'Permissions: '+esc(key.permission_sets.map(keys.words).join(', ')) : 'None';
+  const expiry = key => key.expires_at ? date(key.expires_at) : 'Never';
+
+  function keyFacts(key) {
+    const earlier = key.replaced_secrets.map(s=>`ends in ${esc(s.hint)}, works until ${date(s.ends_at)}`);
+    return section('Key',facts([
+      ['Team',teamCell(key.team)],
+      ['Organization',key.organization ? person('organization',key.organization) : 'None'],
+      ['May reach',reach(key)],
+      ['Admin access',adminAccess(key)],
+      ['Roles for access policies',esc(key.roles.join(', ') || 'None')],
+      ['Expires',expiry(key)],
+      ['Secret',key.hint ? 'ends in '+esc(key.hint) : 'None'],
+      ...(earlier.length ? [['Replaced secrets still working',earlier.join('<br>')]] : []),
+      ['Created',date(key.created_at)],
+      ...(key.revoked_at ? [['Revoked',date(key.revoked_at)]] : [])
+    ]));
+  }
+
+  // The team and where it comes from, for an individual whose record this page cannot change.
+  // `team` is undefined when nothing the viewer can read says it.
+  function teamAndRole(id,team) {
+    const value = team===undefined ? 'Not known until their next request' : teamCell(team);
+    if (keys.name(id)) return section('API key',facts([['Team',value]]));
+    if (id.startsWith('key:')) return section('Team and role',facts([['Team',value]]) +
+      '<p>This key is listed in the gateway’s own settings, which set its team and roles.</p>');
+    return section('Team and role',facts([['Team',value]]) +
+      '<p>Their team and role come from the identity provider. Change them there; they cannot be changed here.</p>');
+  }
+
+  function budgetPanel(heading,budgets,editable,add='') {
+    const rows = budgets.map((b,i)=>`<div class="meter-row">
+      <span class="who">${esc(title(period(b)))} · ${amount(b.spent)} of ${amount(b.limit)}</span>
+      <span class="vals">${percent(b).toFixed(1)}%${b.used_up ? ' '+status('critical','Used up') : percent(b)>=80 ? ' '+status('warning','Near limit') : ''}</span>
+      ${meterFluid(percent(b))}
+      <span class="muted">${b.resets_at ? 'Resets '+date(b.resets_at) : ''}</span>
+      <span class="vals">${editable ? `<button class="btn sm" data-edit="${i}" aria-label="Edit ${esc(period(b))} budget">Edit</button>
+        <button class="btn sm danger" data-remove="${i}" aria-label="Remove ${esc(period(b))} budget">Remove</button>` : ''}</span></div>`);
+    return section(heading,rows.join('') || '<p>No budget.</p>',add);
+  }
+
+  // A person's or an API key's page: their own budgets and spending, and their team's budget beside.
+  async function individual(me,id) {
+    const path = '/users/'+encode(id);
+    const filter = new URLSearchParams({user:id});
+    const keyName = keys.name(id);
+    // A team lead reads neither a member's own budgets nor the keys themselves.
+    const [record,key,budgets,report,recent,member] = await Promise.all([
+      full(me) ? api(path) : null,
+      full(me) && keyName ? api('/keys/'+encode(keyName)) : null,
+      lead(me) ? [] : all('/budgets?owner=user&owner_id='+encode(id)),
+      api(reportPath({user:id,period:'month'})),
+      api('/requests?'+filter),
+      lead(me) ? members(me.teams).then(list=>list.find(m=>m.id===id)) : null
+    ]);
+    // A key's team is stored. A person's comes with each request, from the identity provider.
+    const team = key ? key.team : keyName ? member?.team : recent.items.length ? recent.items[0].team : undefined;
+    const teamBudgets = team ? await all('/budgets?owner=team&owner_id='+encode(team)) : [];
+    const state = key || member?.key;
+    const changeable = canWrite(me) && !key?.revoked_at;
+    const ownKey = !!key && changeable;
+    const block = !record?.blocked;
+    const action = block ? 'Block' : 'Unblock';
+    const button = (label,name,style='') => `<button class="btn ${style}" data-key="${name}">${label}</button>`;
+    const actions = (ownKey ? button('Move','move')+button('Change access','access')+button('Replace secret','replace') : '') +
+      (changeable ? `<button id="block" class="btn ${block?'danger':''}">${action}</button>` : '') +
+      (ownKey ? button('Revoke','revoke','danger') : '');
+    const type = keyName ? 'API key' : id.startsWith('key:') ? 'Key in gateway settings' : 'Person';
+    const own = lead(me) ? '' : budgetPanel(keyName?'Budgets of this key':'Budgets of this person',budgets,ownKey,
+      ownKey ? '<button class="btn sm" id="add-budget">New budget</button>' : '');
+    const shared = team ? budgetPanel('Budgets of the team '+teamLabel(team),teamBudgets,false,person('team',team)) : '';
+    const html = pageHeader(id,
+      `${type} · ${amount(report.totals.cost)} this month · ${link('spending?'+new URLSearchParams({by:'model',user:id}),'Spending by model')} · ${link('people','People and teams')}`,
+      actions) +
+      `<p class="states">${state ? keyState(state) : record?.blocked ? status('critical','Blocked') : ''}</p>` +
+      (key?.dashboard_role==='admin' ? keys.fullAdmin : '') +
+      (key ? keyFacts(key) : teamAndRole(id,team)) +
+      (own && shared ? `<div class="grid cols-2">${own}${shared}</div>` : own+shared) +
+      requests(recent.items);
+    return {html,bind(root) {
+      if (changeable) $('#block',root).onclick = ()=>dialog(action+' '+(keyName?'key':'user'),
+        `<p>${esc(id)}</p><p>${block?'The next request will be refused.':'Policy and budget checks will still apply.'}</p>`,
+        action, async ()=>{
+          await api(path+'/'+action.toLowerCase(),{method:'POST',body:{version:record.version}});
+          return action+'ed '+id+'.';
+        });
+      if (!ownKey) return;
+      for (const control of root.querySelectorAll('[data-key]'))
+        control.onclick = async ()=>{
+          try { await keys[control.dataset.key](key); }
+          catch (error) { notify(error.message); }
+        };
+      $('#add-budget',root).onclick = ()=>addBudget(false,id);
+      for (const control of root.querySelectorAll('[data-edit],[data-remove]'))
+        control.onclick = ()=>changeBudget(budgets[control.dataset.edit??control.dataset.remove],false,control.dataset.remove!==undefined);
+    }};
+  }
+
+  // A team's or an organization's page.
+  async function group(me,owner,id) {
+    if (lead(me) && owner==='organization') throw new Error('Your roles do not allow this page.');
     const path = resource(owner)+'/'+encode(id);
     const filter = new URLSearchParams({[owner]:id});
     const [record,budgets,report,recent,team] = await Promise.all([
       full(me)?api(path):null,
-      lead(me)&&owner==='user'?[]:all('/budgets?owner='+owner+'&owner_id='+encode(id)),
+      all('/budgets?owner='+owner+'&owner_id='+encode(id)),
       api(reportPath({[owner]:id,period:'month'})),
       owner==='organization'?api('/spending/requests?'+filter):api('/requests?'+filter),
       owner==='team'?members([id]):[]
     ]);
     const block = !record?.blocked;
     const action = block?'Block':'Unblock';
-    const editable = canWrite(me)&&owner!=='organization';
-    const html = pageHeader(id,`${title(owner)} · ${amount(report.totals.cost)} this month · ${link('people','People and teams')}`,
+    const editable = canWrite(me)&&owner==='team';
+    const name = owner==='team' ? teamLabel(id) : id;
+    const html = pageHeader(name,`${title(owner)} · ${amount(report.totals.cost)} this month · ${link('people','People and teams')}`,
       editable ? `<button id="block" class="btn ${block?'danger':''}">${action}</button>`:'') +
       (record?.blocked ? status('critical','Blocked'):'')+
-      (lead(me)&&owner==='user'?'':budgetTable(budgets,false))+
+      budgetTable(budgets,false)+
       (owner==='team'?memberTable(team):'')+
       (owner==='organization'? table('Recent charges',['Started','User','Model','Cost'],recent.items.map(r=>[date(r.started_at),esc(r.user),esc(r.model),amount(r.cost)])):requests(recent.items));
     return {html,bind(root) {
       if (!editable) return;
       $('#block',root).onclick = ()=>dialog(action+' '+owner,
-        `<p>${esc(id)}</p><p>${block?'The next request will be refused.':'Policy and budget checks will still apply.'}</p>`,
+        `<p>${esc(name)}</p><p>${block?'The next request will be refused.':'Policy and budget checks will still apply.'}</p>`,
         action, async ()=>{
           await api(path+'/'+action.toLowerCase(),{method:'POST',body:{version:record.version}});
-          return action+'ed '+id+'.';
+          return action+'ed '+name+'.';
         });
     }};
   }
 
+  function newTeam() {
+    dialog('New team',field('id','Team name') +
+      '<p class="hint">It gets the default budgets of a team. People join it through the identity provider; keys are moved into it here.</p>',
+      'Create team', async data=>{
+        const id = data.get('id');
+        await api('/teams',{method:'POST',body:{id}});
+        location.hash = '/people/team/'+encode(id);
+        return 'Created the team '+teamLabel(id)+'.';
+      });
+  }
+
   register({path:'people',title:'People and teams',icon:'users',group:'Spending',roles:read,
     async render({me,parts}) {
-      if (parts.length===2) return detail(me,...parts);
-      const header = pageHeader('People and teams','Choose a record to see current spending and recent activity.');
-      if (lead(me)) return header+table('Teams',['Team'],me.teams.map(id=>[person('team',id)]))+memberTable(await members(me.teams));
-      const groups = await Promise.all(owners.map(async owner=>{
-        const records = await all(resource(owner)+'?limit=500');
-        return table(title(owner)+'s',owner==='organization'?['Organization','Created']:[title(owner),'Created','Access'],
-          records.map(r=>[person(owner,r.id),date(r.created_at),
-            ...(owner==='organization'?[]:[r.blocked?status('critical','Blocked'):status('good','Active')])]));
-      }));
-      return header+groups.join('');
+      if (parts.length===2) {
+        const [owner,id] = parts;
+        if (owner==='key') return individual(me,'key:'+id);
+        if (!owners.includes(owner)) throw new Error('Your roles do not allow this page.');
+        return owner==='user' ? individual(me,id) : group(me,owner,id);
+      }
+      const about = 'People, API keys and teams. Choose one to see its budgets, spending and recent activity.';
+      if (lead(me)) return pageHeader('People and teams',about)+
+        table('Teams',['Team'],me.teams.map(id=>[person('team',id)]))+memberTable(await members(me.teams));
+      const [apiKeys,...groups] = await Promise.all([all('/keys?limit=500'),
+        ...owners.map(owner=>all(resource(owner)+'?limit=500'))]);
+      // A key is listed with the keys, where its state is, and not again with the users.
+      const managed = new Set(apiKeys.map(key=>key.id));
+      const [users,teams,organizations] = groups;
+      const access = r => r.blocked ? status('critical','Blocked') : status('good','Active');
+      const html = pageHeader('People and teams',about,
+        canWrite(me) ? '<button class="btn" id="new-team">New team</button><button class="btn primary" id="new-key">New API key</button>' : '') +
+        table('API keys',['Key','Team','State','May reach','Admin access','Expires'],apiKeys.map(key=>[
+          link('people/key/'+encode(key.name),key.id),teamCell(key.team),keyState(key),reach(key),adminAccess(key),expiry(key)
+        ]),'No API keys yet.') +
+        table('Users',['User','Created','Access'],users.filter(r=>!managed.has(r.id)).map(r=>[person('user',r.id),date(r.created_at),access(r)])) +
+        table('Teams',['Team','Created','Access'],teams.map(r=>[person('team',r.id),date(r.created_at),access(r)])) +
+        table('Organizations',['Organization','Created'],organizations.map(r=>[person('organization',r.id),date(r.created_at)]));
+      return {html,bind(root) {
+        if (!canWrite(me)) return;
+        $('#new-team',root).onclick = newTeam;
+        $('#new-key',root).onclick = ()=>keys.create().catch(error=>notify(error.message));
+      }};
     }});
 
   function prices(routes) {

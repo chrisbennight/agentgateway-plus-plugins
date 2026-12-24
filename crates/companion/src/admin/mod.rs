@@ -1419,6 +1419,7 @@ async fn asset(Path(name): Path<String>) -> Response {
         "seal-dark.svg" => ("image/svg+xml", include_bytes!("ui/seal-dark.svg")),
         "seal.svg" => ("image/svg+xml", include_bytes!("ui/seal.svg")),
         "operations.js" => ("text/javascript", include_bytes!("ui/operations.js")),
+        "keys.js" => ("text/javascript", include_bytes!("ui/keys.js")),
         "accounts.js" => ("text/javascript", include_bytes!("ui/accounts.js")),
         "catalog.js" => ("text/javascript", include_bytes!("ui/catalog.js")),
         _ => return not_found().await,
@@ -1989,7 +1990,8 @@ fn caller_of(parameters: &HashMap<String, String>) -> Result<Caller, Response> {
 }
 
 /// A team lead may name a user only if a kept request or spending total links
-/// that user to a team the lead can read. The data query still filters every row.
+/// that user to a team the lead can read, or the user is a key that is in one. The data query
+/// still filters every row.
 async fn check_user(state: &AdminState, scope: &Scope, user: Option<&str>) -> Result<(), Response> {
     let (Scope::Teams(teams), Some(user)) = (scope, user) else {
         return Ok(());
@@ -1999,7 +2001,8 @@ async fn check_user(state: &AdminState, scope: &Scope, user: Option<&str>) -> Re
         let client = state.pool.get().await?;
         let row = client.query_one(
             "SELECT EXISTS (SELECT FROM audit_log WHERE point IN ('gateway', 'mcp', 'mcp_list') AND user_id = $1 AND team_id = ANY($2))
-             OR EXISTS (SELECT FROM spend_rollups WHERE level IN ('hour','day','week','month') AND user_id = $1 AND team_id = ANY($2))",
+             OR EXISTS (SELECT FROM spend_rollups WHERE level IN ('hour','day','week','month') AND user_id = $1 AND team_id = ANY($2))
+             OR EXISTS (SELECT FROM users WHERE id = $1 AND kind = 'key' AND team_id = ANY($2))",
             &[&user, &teams]).await?;
         Ok::<bool,StoreError>(row.try_get(0)?)
     }.await.map_err(failed)?;
