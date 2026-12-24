@@ -1,7 +1,7 @@
 // Operations pages share the dashboard's authenticated API and navigation.
 (() => {
   'use strict';
-  const {register, api, $, esc, status, pageHeader, table, dialog, notify, refresh, count} = window.dashboard;
+  const {register, api, $, esc, status, pageHeader, table, dialog, notify, refresh, count, teamLabel, checkTeamName, permissionSets} = window.dashboard;
   const roles = ['admin','viewer'];
   const admin = me => me.roles.includes('admin');
   const text = value => esc(value ?? '—');
@@ -51,6 +51,8 @@
     ['outcome','Outcome',['','allowed','refused']],['reason','Reason'],
     ['from','From (UTC)',null,'datetime-local'],['until','Until (UTC)',null,'datetime-local']
   ];
+  // A record of a known caller without a team is "Personal"; one of no caller has neither.
+  const team = (name, user) => name != null || user ? esc(teamLabel(name)) : '—';
   const result = d => d.allowed ? status('good','Allowed') : status('critical','Refused');
   const sum = (counts,name) => counts.reduce((total,c)=>total+c[name],0);
   const target = d => d.tool_counts ?
@@ -93,7 +95,7 @@
           if (!details.get('until') || details.get('until')>end) details.set('until',end);
           return [esc(r.day),link('audit?'+details,r.reason),count(r.count)];
         })) : table('Decisions',['Time','Caller','Team','Target','Outcome','Reason and details','Request'],
-          page.items.map(d=>[time(d.recorded_at),text(d.user||d.caller_kind),text(d.team),target(d),result(d),detail(d),
+          page.items.map(d=>[time(d.recorded_at),text(d.user||d.caller_kind),team(d.team,d.user),target(d),result(d),detail(d),
             d.request_id?link('audit/'+encodeURIComponent(d.request_id)+'?'+query,'View trail'):'—']))) +
         next('audit',query,page);
       return {html,bind(root){bindSearch(root,'audit',grouped);}};
@@ -109,7 +111,7 @@
         const c = r.caller;
         answer = `<section class="panel"><p>${r.visible ? status('good','Not hidden') : status('critical','Hidden')} ${text(r.explanation)}</p></section>` +
           table('What each check says',['Check','Answer'],[
-            ['Caller',`Team ${text(c.team)}, organization ${text(c.organization)}, roles ${text(c.roles.join(', ')||null)}, ${c.seen_at ? 'as in the latest MCP request at '+time(c.seen_at) : 'as the key\'s record says now'}`],
+            ['Caller',`Team ${team(c.team,query.get('user'))}, organization ${text(c.organization)}, roles ${text(c.roles.join(', ')||null)}, ${c.seen_at ? 'as in the latest MCP request at '+time(c.seen_at) : 'as the key\'s record says now'}`],
             ['Blocked',text(r.blocked||'No')],
             ['Policy',(r.policy.allowed?'Allows it':'Does not allow it')+' · '+text(r.policy.reason)+' · Version '+text(r.policy.version)],
             ['Tool review',text(r.review||'Does not hide it')]
@@ -309,11 +311,8 @@
     }
   });
 
-  const sets = ['read','read_access','read_health','propose_prices','manage_budgets','remove_budgets',
-    'manage_models','remove_models','approve_models','approve_prices','block_callers','manage_keys','review_tool_definitions','manage_tool_review_modes',
-    'set_prices','read_spending','read_prices','read_own_usage','read_identity'];
   function editAgent(agent) {
-    const choices = [...new Set([...sets,...agent.permission_sets])].map(name=>`<label class="checkbox">
+    const choices = [...new Set([...permissionSets,...agent.permission_sets])].map(name=>`<label class="checkbox">
       <input type="checkbox" name="sets" value="${esc(name)}" ${agent.permission_sets.includes(name)?'checked':''}>
       ${esc(name.replaceAll('_',' '))}</label>`).join('');
     dialog('Permission sets',`<p>${text(agent.issuer)} · ${text(agent.subject)}</p>
@@ -330,6 +329,7 @@
         const body = Object.fromEntries(form);
         if (body.teams) body.teams = body.teams.split('\n').filter(Boolean);
         else delete body.teams;
+        body.teams?.forEach(checkTeamName);
         if (!body.team_claim) delete body.team_claim;
         await api('/role-mappings',{method:'POST',body});
         return 'Role mapping added.';
@@ -342,7 +342,7 @@
       const html = pageHeader('Access','Roles come from identity provider claims.',
         admin(me)?button('Add role mapping','add','','primary'):'') +
         table('Role mappings',['Issuer','Claim','Value','Role','Teams',...actions],mappings.items.map((m,i)=>[
-          text(m.issuer),text(m.claim),text(m.value),text(m.role),m.team_claim?'Claim '+text(m.team_claim):m.teams?.map(esc).join('<br>')||'—',
+          text(m.issuer),text(m.claim),text(m.value),text(m.role),m.team_claim?'Claim '+text(m.team_claim):m.teams?.map(t=>esc(teamLabel(t))).join('<br>')||'—',
           ...(admin(me)?[button('Remove','remove',i)]:[])
         ])) +
         table('Agent permissions',['Agent','Issuer','Subject','Permission sets',...actions],agents.items.map((a,i)=>[

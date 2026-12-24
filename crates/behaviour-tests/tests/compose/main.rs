@@ -30,6 +30,7 @@ mod audio;
 mod budgets;
 mod images;
 mod key_sign_in;
+mod keys_ui;
 mod kserve;
 mod mcp;
 #[allow(dead_code)]

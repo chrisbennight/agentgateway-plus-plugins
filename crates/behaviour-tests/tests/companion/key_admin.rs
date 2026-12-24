@@ -1043,6 +1043,87 @@ async fn a_team_lead_key_reads_only_its_own_team() {
     }
 }
 
+/// A team's members are the people seen on its requests and the keys assigned to it: a new key at
+/// once, with what tells its state, and no longer once it moves. A team lead reads a key of its
+/// own team, also before its first request, and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_lists_its_people_and_its_keys() {
+    let deployment = Deployment::start().await;
+    for (name, team) in [("new", "blue"), ("gone", "blue"), ("elsewhere", "red")] {
+        deployment.key(json!({"name": name, "team": team})).await;
+    }
+    let version = deployment.version("gone").await;
+    deployment
+        .admin_does("POST", "/keys/gone/revoke", json!({"version": version}))
+        .await;
+    let lead = deployment
+        .key(json!({"name": "lead", "dashboard_role": "team_lead", "team": "blue"}))
+        .await;
+    let person = "https://issuer.example#pat";
+    deployment
+        .database
+        .execute(&format!(
+            "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, allowed,
+                                    status, reason)
+             VALUES (now(), lpad('1', 32, '0'), 'gateway', '{person}', 'blue', true, 200, 'test')"
+        ))
+        .await;
+    let members = async |query: &str| {
+        let path = format!("/team-members?team=blue{query}");
+        let (status, listed) = deployment
+            .send(1, With::Bearer(&lead), "GET", &path, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        listed
+    };
+    let ids = |listed: &Value| {
+        listed["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|member| member["id"].as_str().expect("an id").to_owned())
+            .collect::<Vec<_>>()
+    };
+    let listed = members("").await;
+    assert_eq!(
+        ids(&listed),
+        [person, "key:gone", "key:lead", "key:new"],
+        "{listed}"
+    );
+    assert_eq!(listed["items"][0].get("key"), None, "{listed}");
+    assert!(
+        listed["items"][1]["key"]["revoked_at"].is_string(),
+        "{listed}"
+    );
+    assert_eq!(
+        listed["items"][3]["key"],
+        json!({"blocked": false, "expires_at": null, "revoked_at": null})
+    );
+    // People and keys page as one list.
+    let first = members("&limit=2").await;
+    assert_eq!(ids(&first), [person, "key:gone"]);
+    assert_eq!(first["next_after"], "key:gone");
+    let rest = members("&limit=2&after=key:gone").await;
+    assert_eq!(ids(&rest), ["key:lead", "key:new"]);
+
+    let read = async |path: &str| {
+        deployment
+            .send(1, With::Bearer(&lead), "GET", path, None)
+            .await
+            .0
+    };
+    for path in ["/requests?user=key:new", "/spending?user=key:new"] {
+        assert_eq!(read(path).await, StatusCode::OK, "{path}");
+    }
+    assert_eq!(
+        read("/requests?user=key:elsewhere").await,
+        StatusCode::FORBIDDEN
+    );
+    deployment.change_key("new", json!({"team": "red"})).await;
+    assert_eq!(ids(&members("").await), [person, "key:gone", "key:lead"]);
+    assert_eq!(read("/requests?user=key:new").await, StatusCode::FORBIDDEN);
+}
+
 /// A blocked team stops its members' requests to models and tools. It does not affect
 /// administration, for a key in the team as for a person in it.
 #[tokio::test(flavor = "multi_thread")]

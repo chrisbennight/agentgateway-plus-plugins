@@ -804,8 +804,29 @@ fn csv_field(text: &str) -> String {
     }
 }
 
+/// What the team column of an export says of a team, or of none. Spending without a team is
+/// labelled "Personal", which is no team's id. So that the label never merges with a team that an
+/// identity provider or an admin calls that, such a team is written with " (team)" added, and so is
+/// one already ending in it, so no two teams are written the same. The dashboard writes teams the
+/// same way.
+fn team_label(team: Option<&str>) -> String {
+    let Some(team) = team else {
+        return "Personal".to_owned();
+    };
+    let mut base = team.to_ascii_lowercase();
+    while let Some(shorter) = base.strip_suffix(" (team)") {
+        base.truncate(shorter.len());
+    }
+    if base == "personal" {
+        format!("{team} (team)")
+    } else {
+        team.to_owned()
+    }
+}
+
 /// `rows` of `report` as CSV: a header, then one line per row, with each usage kind's priced and
-/// unpriced quantities in columns of their own when the report has usage.
+/// unpriced quantities in columns of their own when the report has usage. The team column names
+/// teams as [`team_label`] does.
 fn csv(report: &Report, rows: &[Row], zone: &Zone) -> String {
     let kinds: BTreeSet<&String> = rows
         .iter()
@@ -838,8 +859,9 @@ fn csv(report: &Report, rows: &[Row], zone: &Zone) -> String {
     out.push_str("\r\n");
     for row in rows {
         let mut fields = vec![zone.show(row.period_start)];
-        for value in &row.values {
+        for (dimension, value) in report.by.iter().zip(&row.values) {
             fields.push(match value {
+                _ if *dimension == Dimension::Team => team_label(value.as_str()),
                 Value::Null => String::new(),
                 Value::String(text) => text.clone(),
                 other => other.to_string(),
@@ -1366,6 +1388,30 @@ mod tests {
             csv(&report, &rows, &zone),
             "period_start,team,cost,cost_nanos,requests,priced_input_text,unpriced_input_text\r\n\
              1970-01-01T00:00:00Z,blue,1.50,1500000000,3,10,0\r\n"
+        );
+    }
+
+    #[test]
+    fn no_team_is_labelled_personal_and_no_team_is_written_as_that() {
+        let written = [
+            None,
+            Some("Personal"),
+            Some("personal (team)"),
+            Some("Personal (team)"),
+            Some("Personal projects"),
+            Some("blue (team)"),
+        ]
+        .map(team_label);
+        assert_eq!(
+            written,
+            [
+                "Personal",
+                "Personal (team)",
+                "personal (team) (team)",
+                "Personal (team) (team)",
+                "Personal projects",
+                "blue (team)",
+            ]
         );
     }
 }

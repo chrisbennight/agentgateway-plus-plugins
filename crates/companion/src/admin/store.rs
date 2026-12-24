@@ -348,7 +348,16 @@ pub(super) async fn members(
         .await?
         .iter()
         .map(|row| {
-            Ok(json!({"id":row.try_get::<_,String>(0)?, "near_limit":row.try_get::<_,bool>(1)?}))
+            let mut member =
+                json!({"id":row.try_get::<_,String>(0)?, "near_limit":row.try_get::<_,bool>(1)?});
+            if row.try_get::<_, bool>(2)? {
+                member["key"] = json!({
+                    "blocked": row.try_get::<_, bool>(3)?,
+                    "expires_at": row.try_get::<_, Option<String>>(4)?,
+                    "revoked_at": row.try_get::<_, Option<String>>(5)?,
+                });
+            }
+            Ok(member)
         })
         .collect()
 }
