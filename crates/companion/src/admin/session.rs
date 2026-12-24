@@ -465,8 +465,8 @@ fn named_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 
 /// The session the request's cookie names, if it has not expired; using it pushes its idle expiry
 /// back. A session from an identity provider since replaced no longer counts. A key's session
-/// counts only while the secret that started it signs its key in and the key has a dashboard role,
-/// and is ended otherwise.
+/// counts only while the secret that started it signs its key in and the key has the dashboard
+/// role it had then, and is ended otherwise.
 pub async fn find(
     pool: &Pool,
     sign_in: &SignIn,
@@ -488,7 +488,7 @@ pub async fn find(
                  idle_expires_at = least(now() + make_interval(secs => $2), expires_at)
              WHERE id_digest = $1 AND (issuer = $3 OR key_id IS NOT NULL)
                AND idle_expires_at > now() AND expires_at > now()
-             RETURNING issuer, subject, claims::text, csrf_token, key_id, key_secret",
+             RETURNING issuer, subject, claims::text, csrf_token, key_id, key_secret, key_role",
             &[&digest(&value), &idle, &issuer],
         )
         .await?;
@@ -499,9 +499,16 @@ pub async fn find(
     let who = match row.try_get::<_, Option<String>>(4)? {
         Some(key_id) => {
             let secret: Vec<u8> = row.try_get(5)?;
+            let role: String = row.try_get(6)?;
+            // The role is compared here too, so it does not matter whether whoever changed it
+            // ended the key's sessions.
             let admin = keys::find_by_hash(&client, &secret)
                 .await?
-                .filter(|key| key.id == key_id && key.usable() && key.dashboard_role.is_some())
+                .filter(|key| {
+                    key.id == key_id
+                        && key.usable()
+                        && key.dashboard_role.is_some_and(|held| held.name() == role)
+                })
                 .and_then(Admin::key);
             let Some(admin) = admin else {
                 client
@@ -513,11 +520,12 @@ pub async fn find(
                 return Ok(None);
             };
             // A change that takes access ends the key's sessions as it commits, and may have
-            // come between reading the session and reading the key: the session must still be
-            // there, or what was just read is not for it.
+            // come between reading the session and reading the key, as may the session's end:
+            // the session must still be there and not over, or what was just read is not for it.
             if client
                 .query_opt(
-                    "SELECT 1 FROM sessions WHERE id_digest = $1",
+                    "SELECT 1 FROM sessions WHERE id_digest = $1
+                     AND idle_expires_at > now() AND expires_at > now()",
                     &[&digest(&value)],
                 )
                 .await?
@@ -1010,8 +1018,11 @@ async fn start_key_session(
         .await?;
     let Some(key) = keys::find_by_hash(&transaction, &hashed)
         .await?
-        .filter(|key| key.usable() && key.dashboard_role.is_some())
+        .filter(keys::Found::usable)
     else {
+        return Ok(None);
+    };
+    let Some(role) = key.dashboard_role else {
         return Ok(None);
     };
     if let Some(old) = old {
@@ -1026,15 +1037,16 @@ async fn start_key_session(
     let (idle, lifetime) = sign_in.lifetimes();
     transaction
         .execute(
-            "INSERT INTO sessions (id_digest, key_id, key_secret, csrf_token,
+            "INSERT INTO sessions (id_digest, key_id, key_secret, key_role, csrf_token,
                                    idle_expires_at, expires_at)
-             VALUES ($1, $2, $3, $4,
-                     now() + make_interval(secs => least($5::float8, $6::float8)),
-                     now() + make_interval(secs => $6::float8))",
+             VALUES ($1, $2, $3, $4, $5,
+                     now() + make_interval(secs => least($6::float8, $7::float8)),
+                     now() + make_interval(secs => $7::float8))",
             &[
                 &digest(&value),
                 &key.id,
                 &hashed,
+                &role.name(),
                 &csrf_token,
                 &idle,
                 &lifetime,

@@ -66,7 +66,7 @@ tool_list_timeout_ms = 5000   # optional: for all questions about one MCP tool l
 #                             # Only for tests and trying things out; never a default.
 
 [sign_in]
-model_resource = "https://models.example"  # required with admin or MCP
+model_resource = "https://models.example"  # required with MCP and with admin.issuers
 # mcp_resource = "https://mcp.example.test/mcp"
 
 [sign_in.claims]              # Optional top-level names shared across issuers

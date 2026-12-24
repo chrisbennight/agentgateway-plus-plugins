@@ -789,6 +789,63 @@ async fn a_session_ended_while_it_is_being_read_gets_nothing_new() {
     assert_eq!(answered.0, StatusCode::UNAUTHORIZED, "{}", answered.1);
 }
 
+/// A session that ends while its key is being looked up gets nothing from the lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_ends_while_it_is_being_read_gets_nothing() {
+    let deployment = Deployment::start().await;
+    let secret = deployment
+        .key(json!({"name": "ending", "dashboard_role": "viewer"}))
+        .await;
+    let session = deployment.sign_in(0, &secret).await;
+
+    // Holds the lookup of the key, which comes after the session is read, until the session is
+    // over.
+    let mut held = deployment.database.pool.get().await.expect("connection");
+    let held = held.transaction().await.expect("transaction");
+    held.batch_execute("LOCK TABLE key_secrets IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("locked");
+    let (answered, ()) = tokio::join!(
+        deployment.send(0, With::Cookie(&session), "GET", "/me", None),
+        async {
+            deployment.wait_for_a_lock("key_secrets").await;
+            held.batch_execute(
+                "UPDATE sessions SET idle_expires_at = now(), expires_at = now()
+                 WHERE key_id = 'key:ending'",
+            )
+            .await
+            .expect("ended");
+            held.commit().await.expect("committed");
+        }
+    );
+    assert_eq!(answered.0, StatusCode::UNAUTHORIZED, "{}", answered.1);
+}
+
+/// A key with another dashboard role than at sign-in has ended its sessions, also when whoever
+/// changed the role left them in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_when_its_key_has_another_role_however_that_happened() {
+    let deployment = Deployment::start().await;
+    let secret = deployment
+        .key(json!({"name": "promoted", "dashboard_role": "viewer"}))
+        .await;
+    let session = deployment.sign_in(0, &secret).await;
+    deployment.me(&session).await;
+
+    let client = deployment.database.pool.get().await.expect("connection");
+    client
+        .execute(
+            "UPDATE users SET dashboard_role = 'admin' WHERE id = 'key:promoted'",
+            &[],
+        )
+        .await
+        .expect("changed");
+    deployment.assert_ended(&session, "another role").await;
+    // Signing in again gives the role the key has now.
+    let session = deployment.sign_in(0, &secret).await;
+    deployment.me(&session).await;
+}
+
 /// A change that began before a key expired, and finishes after, does not bring back the key's
 /// sessions with a later expiry.
 #[tokio::test(flavor = "multi_thread")]

@@ -130,7 +130,7 @@ The Compose tests run model sign-in, admin sign-in, and downstream exchange usin
 
 ## Token audiences
 
-An audience identifies the API allowed to accept a token. Set `sign_in.model_resource` to the public model URL, `admin.resource` to the admin URL, and `sign_in.mcp_resource` to the public MCP URL in the companion configuration. Enabling admin or MCP requires the model URL. When none of these settings are present, the gateway checks only the model audience.
+An audience identifies the API allowed to accept a token. Set `sign_in.model_resource` to the public model URL, `admin.resource` to the admin URL, and `sign_in.mcp_resource` to the public MCP URL in the companion configuration. MCP requires the model URL, and so does `admin.issuers`; an admin interface that takes only API keys does not. When none of these settings are present, the gateway checks only the model audience.
 
 Add issuer-specific identifiers with `sign_in.issuers[].audiences` for models and `admin.issuers[].audiences` for admin. Set `jwtAuth.audiences` on the gateway to the model URL and its aliases for that issuer. For MCP, set `mcpAuthentication.resourceMetadata.resource` and an entry of `mcpAuthentication.audiences` to the MCP URL. That URL is the recommended audience for all tools and servers. For a provider that cannot issue it, add the audience it does issue, such as a client ID, to `mcpAuthentication.audiences` and to `sign_in.issuers[].mcp_audiences`. The same identifier can be listed for models and for MCP.
 
@@ -245,10 +245,11 @@ budgets, blocks, charges, the audit log and the change history name both the sam
 - **Administration.** A key with a dashboard role or admin permissions administers the
   deployment, so no identity provider is needed; a command makes the first admin key (see
   [signing in with an API key](../crates/companion/README.md#signing-in-with-an-api-key)). A
-  dashboard sign-in with a key is a row in `sessions` holding the key's id and the digest of the
-  secret used. Each request looks the key up again by that digest, so the session holds what the
-  key holds then and no more. A block and a change of dashboard role also delete the key's
-  sessions, so undoing them brings none back.
+  dashboard sign-in with a key is a row in `sessions` holding the key's id, the digest of the
+  secret used and the dashboard role the key had. Each request looks the key up again by that
+  digest, so the session holds what the key holds then and no more, and ends if the key has
+  another role. A block and a change of dashboard role also delete the key's sessions, so undoing
+  them brings none back.
 
 Model and MCP requests accept these keys, as the next section describes. A key is refused from
 the next request at every instance once it is revoked, expired, or blocked, or its team is. An open
