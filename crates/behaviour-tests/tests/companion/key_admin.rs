@@ -403,7 +403,7 @@ async fn a_command_makes_an_admin_key_each_time_with_or_without_the_service() {
         count(
             &database,
             "SELECT count(*) FROM admin_changes
-             WHERE action = 'key.create' AND admin = 'command-line' AND interface = 'command'"
+             WHERE action = 'key.create' AND admin = 'command-line' AND interface = 'settings'"
         )
         .await,
         3

@@ -4230,7 +4230,7 @@
             "name": "admin",
             "in": "query",
             "required": false,
-            "description": "Only changes by this admin, `issuer#subject`.",
+            "description": "Only changes by this admin: `issuer#subject` for a person or agent signed in at an identity provider, `key:<name>` for an API key, `command-line` for the `--create-admin-key` command, `settings` for the settings file, or a price source's name.",
             "schema": {
               "type": "string"
             }
@@ -7432,7 +7432,7 @@
           },
           "admin": {
             "type": "string",
-            "description": "Who made the change: `issuer#subject`."
+            "description": "Who made the change: `issuer#subject` for a person or agent signed in at an identity provider, `key:<name>` for an API key, `command-line` for the `--create-admin-key` command, `settings` for the settings file, or a price source's name."
           },
           "action": {
             "type": "string",
@@ -7485,10 +7485,9 @@
               "api",
               "mcp",
               "source_job",
-              "settings",
-              "command"
+              "settings"
             ],
-            "description": "Through which interface the change was made: `api` with an access token or API key, `dashboard` with a browser session, `mcp` through the MCP interface, `command` for a key made with `--create-admin-key`."
+            "description": "Through which interface the change was made: `api` with an access token or API key, `dashboard` with a browser session, `mcp` through the MCP interface, `source_job` by a price source's run, and `settings` from the settings file or, for the actor `command-line`, by the `--create-admin-key` command."
           },
           "idempotency_key": {
             "type": [

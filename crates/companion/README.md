@@ -1450,7 +1450,7 @@ docker compose exec companion-1 /usr/local/bin/companion --create-admin-key
 ```
 
 It creates a key with the `admin` role and no model or tool access, records that in the change
-history (`key.create` by `command-line`, interface `command`), and writes the secret, and nothing
+history (`key.create` by `command-line`, interface `settings`), and writes the secret, and nothing
 else, to standard output. It works against the configured database whether or not the service is
 running; on a new database it first applies the migrations and the settings' budgets, as a
 starting instance does. Each run makes another key, so a lost key never locks a deployment. A name

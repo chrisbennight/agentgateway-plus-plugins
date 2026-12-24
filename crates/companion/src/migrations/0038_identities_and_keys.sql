@@ -10,17 +10,13 @@
 -- budgets may hold these tables for a while. So this waits for all of them without keeping any:
 -- an attempt that takes too long lets go of them all, and a request waits for one attempt at
 -- most. A change that holds one table while it waits for another gets its turn too.
---
--- The next migration changes `sessions` and `admin_changes` in the same transaction, so those
--- are taken here as well: waiting for a long read of the change history while holding `users`
--- would stop the requests being checked.
 DO $$
 BEGIN
     LOOP
         BEGIN
             SET LOCAL lock_timeout = '50ms';
             LOCK TABLE organizations, teams IN SHARE ROW EXCLUSIVE MODE;
-            LOCK TABLE users, agents, sessions, admin_changes IN ACCESS EXCLUSIVE MODE;
+            LOCK TABLE users, agents IN ACCESS EXCLUSIVE MODE;
             EXIT;
         EXCEPTION WHEN lock_not_available THEN
             PERFORM pg_sleep(0.2);

@@ -640,7 +640,7 @@ pub async fn create_admin_key(
         budgets: Vec::new(),
     };
     let actor = Actor {
-        interface: Interface::Command,
+        interface: Interface::Settings,
         ..Actor::person(COMMAND_ACTOR)
     };
     let admin = Admin::person(actor.id.clone(), vec![AdminRole::Admin], BTreeSet::new());

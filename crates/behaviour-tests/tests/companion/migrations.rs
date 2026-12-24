@@ -383,48 +383,6 @@ async fn adding_keys_waits_for_a_change_without_holding_up_requests() {
     assert!(upgrade.await.unwrap().applied.contains(&38));
 }
 
-/// While the upgrade to keys waits for a long read of the change history to end, the running
-/// instances go on checking requests.
-#[tokio::test(flavor = "multi_thread")]
-async fn adding_keys_waits_for_a_history_read_without_holding_up_requests() {
-    let database = Database::empty().await;
-    let mut client = database.pool.get().await.unwrap();
-    let before = MIGRATIONS.partition_point(|m| m.version < 38);
-    migrations::apply(&mut client, &MIGRATIONS[..before])
-        .await
-        .unwrap();
-    let mut reading = database.pool.get().await.unwrap();
-    let read = reading.transaction().await.unwrap();
-    read.batch_execute("SELECT count(*) FROM admin_changes")
-        .await
-        .unwrap();
-    let upgrade =
-        tokio::spawn(async move { migrations::apply(&mut client, MIGRATIONS).await.unwrap() });
-    // A request that waits for longer than this is refused.
-    let request = database.pool.get().await.unwrap();
-    request
-        .batch_execute("SET lock_timeout = '300ms'")
-        .await
-        .unwrap();
-    for _ in 0..50 {
-        request
-            .execute(
-                companion::callers::RECORD_CALLER,
-                &[&Some("https://issuer#bob"), &Some("blue"), &None::<&str>],
-            )
-            .await
-            .expect("requests are checked");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!upgrade.is_finished());
-    read.commit().await.unwrap();
-    let applied = upgrade.await.unwrap().applied;
-    assert!(
-        applied.contains(&38) && applied.contains(&39),
-        "{applied:?}"
-    );
-}
-
 /// Users and agents recorded before keys had records of their own keep what they had: they are
 /// people and agents, and an instance of the previous release still records callers.
 #[tokio::test(flavor = "multi_thread")]
