@@ -192,27 +192,32 @@ impl SignIn {
             }),
             None => None,
         };
-        let origin = admin.public_origin();
-        if !reqwest::Url::parse(&origin)
-            .is_ok_and(|address| crate::config::keeps_secure_cookies(&address))
-        {
-            tracing::warn!(
-                address = %origin,
-                "browsers keep the session cookie only from https, or from plain http on the \
-                 computer itself, so signing in to the dashboard at this address will not work"
-            );
-        }
-        Ok(Self {
-            origin,
+        let sign_in = Self {
+            origin: admin.public_origin(),
             idle_minutes: browser.map_or(DEFAULT_IDLE_MINUTES, |settings| settings.idle_minutes),
             max_hours: browser.map_or(DEFAULT_MAX_HOURS, |settings| settings.max_hours),
             provider,
-        })
+        };
+        if !sign_in.takes_keys() {
+            tracing::warn!(
+                address = %sign_in.origin,
+                "browsers keep the session cookie only from https, or from plain http on the \
+                 computer itself, so the sign-in page at this address asks for no API key"
+            );
+        }
+        Ok(sign_in)
     }
 
     /// The origin every change made with a session must come from.
     pub fn public_origin(&self) -> &str {
         &self.origin
+    }
+
+    /// Whether a key may be asked for: a browser keeps the session cookie for this address, so
+    /// the key is not sent over a connection others can read.
+    fn takes_keys(&self) -> bool {
+        reqwest::Url::parse(&self.origin)
+            .is_ok_and(|address| crate::config::keeps_secure_cookies(&address))
     }
 
     /// Whether an identity provider signs people in too.
@@ -400,7 +405,8 @@ fn same_token(expected: &str, token: Option<&str>) -> bool {
 
 /// Ends the sessions the key `id` started: all of them, or, unless `all`, only those of a key that
 /// has expired. Run in the transaction of the change, holding the key's record, after which none of
-/// those sessions may go on, not even if a later change undoes this one.
+/// those sessions may go on, not even if a later change undoes this one. Expiry is judged by the
+/// time of the statement, not of the transaction: the key may have expired while the change waited.
 pub(super) async fn end_for_key(
     transaction: &Transaction<'_>,
     id: &str,
@@ -409,7 +415,8 @@ pub(super) async fn end_for_key(
     transaction
         .execute(
             "DELETE FROM sessions WHERE key_id = $1
-             AND ($2 OR EXISTS (SELECT 1 FROM users WHERE id = $1 AND expires_at <= now()))",
+             AND ($2 OR EXISTS (SELECT 1 FROM users
+                                WHERE id = $1 AND expires_at <= clock_timestamp()))",
             &[&id, &all],
         )
         .await?;
@@ -497,6 +504,19 @@ pub async fn find(
                     .await?;
                 return Ok(None);
             };
+            // A change that takes access ends the key's sessions as it commits, and may have
+            // come between reading the session and reading the key: the session must still be
+            // there, or what was just read is not for it.
+            if client
+                .query_opt(
+                    "SELECT 1 FROM sessions WHERE id_digest = $1",
+                    &[&digest(&value)],
+                )
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
             Who::Key(admin)
         }
         None => {
@@ -626,6 +646,10 @@ fn sign_in_page(sign_in: &SignIn, status: StatusCode, message: &str) -> Response
     } else {
         "btn primary"
     };
+    if !sign_in.takes_keys() {
+        body.push_str("<p>Signing in here needs an https:// address.</p>\n");
+        return page(sign_in, status, "Sign in", &body);
+    }
     body.push_str(&format!(
         "<form class=\"signin-key\" method=\"post\" action=\"{KEY_PATH}\">\n\
          <label for=\"key\">API key</label>\n\

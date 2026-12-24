@@ -953,11 +953,13 @@ impl Config {
         }
         if let Some(admin) = &mut config.admin {
             check_resource(&admin.resource)?;
-            if config
-                .sign_in
-                .issuers
-                .iter()
-                .any(|i| i.audiences.contains(&admin.resource))
+            // Also without admin issuers: a model token that names the admin URL is refused.
+            if config.sign_in.model_resource.as_ref() == Some(&admin.resource)
+                || config
+                    .sign_in
+                    .issuers
+                    .iter()
+                    .any(|i| i.audiences.contains(&admin.resource))
             {
                 return Err("the admin URL cannot be a model audience".into());
             }
@@ -1673,6 +1675,13 @@ mod tests {
             origin(admin("https://admin.example.test/api", "").expect("valid")),
             "https://admin.example.test"
         );
+        // A model token that named the admin URL would be refused, so the two stay apart.
+        let shared = Config::parse(&format!(
+            "{MINIMAL}\n[sign_in]\nmodel_resource = 'https://admin.example.test'\n\
+             [admin]\nresource = 'https://admin.example.test'\n"
+        ))
+        .expect_err("the admin URL is the model URL");
+        assert!(shared.to_string().contains("model audience"), "{shared}");
         // The address and session lifetimes can be set without naming a provider.
         let sign_in = "[admin.browser_sign_in]\npublic_url = 'http://localhost:9200'\n\
                        idle_minutes = 5\n";

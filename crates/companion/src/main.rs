@@ -81,7 +81,7 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 tracing::error!(
-                    "no key was created: {}",
+                    "--create-admin-key failed: {}",
                     companion::db::describe_any(&error)
                 );
                 ExitCode::FAILURE

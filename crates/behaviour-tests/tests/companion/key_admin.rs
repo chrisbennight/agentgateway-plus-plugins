@@ -262,6 +262,23 @@ impl Deployment {
         }
     }
 
+    /// Waits until a statement that names `table` waits for a lock.
+    async fn wait_for_a_lock(&self, table: &str) {
+        let since = Instant::now();
+        let waiting = format!(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE '%{table}%'"
+        );
+        while self.count(&waiting).await == 0 {
+            assert!(
+                since.elapsed() < Duration::from_secs(20),
+                "a statement waits for {table}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn text(&self, sql: &str) -> String {
         let client = self.database.pool.get().await.expect("connection");
         client.query_one(sql, &[]).await.expect("a row").get(0)
@@ -730,6 +747,100 @@ async fn a_keys_sessions_end_with_its_access() {
     assert_eq!(deployment.me(&session).await["teams"], json!(["red"]));
 }
 
+/// A request whose session is read just before a change ends it does not take what the key holds
+/// after that change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ended_while_it_is_being_read_gets_nothing_new() {
+    let deployment = Deployment::start().await;
+    let secret = deployment
+        .key(json!({"name": "rising", "dashboard_role": "viewer"}))
+        .await;
+    let session = deployment.sign_in(0, &secret).await;
+
+    // Holds the lookup of the key, which comes after the session is read, while a change that
+    // ends the session and widens the key is committed.
+    let mut change = deployment.database.pool.get().await.expect("connection");
+    let change = change.transaction().await.expect("transaction");
+    change
+        .batch_execute("LOCK TABLE key_secrets IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("locked");
+    let (answered, ()) = tokio::join!(
+        deployment.send(0, With::Cookie(&session), "GET", "/me", None),
+        async {
+            deployment.wait_for_a_lock("key_secrets").await;
+            change
+                .batch_execute(
+                    "DELETE FROM sessions WHERE key_id = 'key:rising';
+                     UPDATE users SET dashboard_role = 'admin' WHERE id = 'key:rising'",
+                )
+                .await
+                .expect("changed");
+            change.commit().await.expect("committed");
+        }
+    );
+    assert_eq!(answered.0, StatusCode::UNAUTHORIZED, "{}", answered.1);
+}
+
+/// A change that began before a key expired, and finishes after, does not bring back the key's
+/// sessions with a later expiry.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_extended_too_late_brings_no_session_back() {
+    let deployment = Deployment::start().await;
+    let secret = deployment
+        .key(json!({"name": "lapsing", "dashboard_role": "viewer"}))
+        .await;
+    let session = deployment.sign_in(0, &secret).await;
+    let soon = deployment.in_seconds(4).await;
+    deployment
+        .change_key("lapsing", json!({"expires_at": soon}))
+        .await;
+    let version = deployment.version("lapsing").await;
+
+    // Holds the key's record, so the extension waits until the key has expired.
+    let mut held = deployment.database.pool.get().await.expect("connection");
+    let held = held.transaction().await.expect("transaction");
+    held.batch_execute("SELECT 1 FROM users WHERE id = 'key:lapsing' FOR UPDATE")
+        .await
+        .expect("locked");
+    let (_, ()) = tokio::join!(
+        deployment.admin_does(
+            "PATCH",
+            "/keys/lapsing",
+            json!({"version": version, "expires_at": null}),
+        ),
+        async {
+            deployment.wait_for_a_lock("users").await;
+            deployment.pass(&soon).await;
+            held.commit().await.expect("released");
+        }
+    );
+    deployment
+        .assert_ended(&session, "extended after it expired")
+        .await;
+}
+
+/// Over plain HTTP to another computer a browser would not keep the session, so the sign-in page
+/// does not ask for a key that would cross the network for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_key_is_asked_for_over_plain_http() {
+    let database = Database::migrated().await;
+    let settings = config_with(
+        &database.url,
+        "[admin]\nresource = 'http://admin.example'\nlisten = '127.0.0.1:0'\n",
+    );
+    let instance = Instance::start(settings, &[]).await;
+    let response = browser()
+        .get(format!("{}/auth/sign-in", instance.admin()))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = response.text().await.expect("text");
+    assert!(page.contains("needs an https:// address"), "{page}");
+    assert!(!page.contains("<input"), "{page}");
+}
+
 /// A `team_lead` key reads its own team only, and none if it has no team.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_team_lead_key_reads_only_its_own_team() {
@@ -1029,6 +1140,16 @@ async fn a_limited_key_works_like_an_agent_with_the_same_permissions() {
         let (status, refused) = send(&limited, method, path, Some(body)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
     }
+
+    // The model list is the key's own: empty without model access, and listed with it.
+    let (status, models) = send(&limited, "GET", "/my/models", None).await;
+    assert_eq!(status, StatusCode::OK, "{models}");
+    assert_eq!(models["data"], json!([]), "{models}");
+    let reader = create(json!({"name": "reader", "permission_sets": ["read"],
+                               "model_access": true}))
+    .await;
+    let listed = mcp(&reader).call_tool("list_my_models", json!({})).await;
+    assert_eq!(listed.result()["isError"], false, "{}", listed.body);
 
     // A key without a dashboard role or permissions is refused, even one that may use models.
     let (status, refused) = send(&models_only, "GET", "/me", None).await;

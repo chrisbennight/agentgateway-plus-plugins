@@ -100,7 +100,7 @@ pub struct Admin {
     /// For an agent, the permissions its data grants it now (see [`super::agents`]); empty for a
     /// person.
     pub granted: Vec<Permission>,
-    /// Only a verified person, or a key with a dashboard role, has model policy attributes.
+    /// Only a verified person, or a key, has model policy attributes.
     pub caller: Option<Caller>,
     /// Whether the models the policies allow are theirs to use: false for a key without model
     /// access.
@@ -138,27 +138,26 @@ impl Admin {
     /// holding them. Its `roles` are for access policies and grant nothing here. Whether the key
     /// may be used at all is for the caller to check first (see [`Found::usable`]).
     pub fn key(key: Found) -> Option<Self> {
-        let Some(role) = key.dashboard_role else {
-            if key.permission_sets.is_empty() {
-                return None;
+        let mut admin = match key.dashboard_role {
+            Some(role) => {
+                let teams = match role {
+                    AdminRole::TeamLead => key.team.iter().cloned().collect(),
+                    _ => BTreeSet::new(),
+                };
+                Self::person(key.id.clone(), vec![role], teams)
             }
-            let granted = super::agents::granted(&key.permission_sets);
-            return Some(Self::agent(key.id, granted));
+            None if key.permission_sets.is_empty() => return None,
+            None => Self::agent(key.id.clone(), super::agents::granted(&key.permission_sets)),
         };
-        let teams = match role {
-            AdminRole::TeamLead => key.team.iter().cloned().collect(),
-            _ => BTreeSet::new(),
-        };
-        let mut person = Self::person(key.id.clone(), vec![role], teams);
-        person.models = key.model_access;
-        person.caller = Some(Caller {
+        admin.models = key.model_access;
+        admin.caller = Some(Caller {
             kind: CallerKind::ApiKey,
             user: Some(key.id),
             team: key.team,
             org: key.org,
             roles: key.roles,
         });
-        Some(person)
+        Some(admin)
     }
 
     /// Whether this is an agent.

@@ -1306,7 +1306,7 @@ an [API key](#signing-in-with-an-api-key) with admin access, or a browser sessio
 | `GET /my/spending`, `/my/spending/export` | `read_own_usage` | The signed-in person's own spending report and its CSV, with the same parameters except `user`, `team` and `organization`. |
 | `GET /my/spending/requests` | `read_own_usage` | Charged requests behind one of the signed-in person’s figures, including route and group filters. |
 | `GET /my/requests`, `/my/budgets` | `read_own_usage` | The signed-in person's own latest requests, and spending this period against their personal, team and organization budgets. |
-| `GET /my/models` | `read_own_usage` | The signed-in person's policy-filtered model list and current prices. |
+| `GET /my/models` | `read_own_usage` | The policy-filtered model list of the signed-in person or key, and current prices; empty for a key without model access. |
 | `GET /spending/months` | `read_spending` | Retained calendar month boundaries, newest first. The current month has an open end. |
 | `GET /team-members?team=...` | `read` | Observed members and their personal budget warnings for a team in scope. Page with `after` and `limit`. |
 | `POST /import` | `remove_budgets` | Import a budget file (see below). |
@@ -1469,7 +1469,8 @@ and does not come back when the key is unblocked or given the role again. Other 
 session, which holds what the key holds at each request.
 
 **Programs and agents** send the key as `Authorization: Bearer <key>` or in `x-api-key`, to the
-admin API and to `/mcp`. A request with a key and any other credential is refused.
+admin API and to `/mcp`. A request that sends a key beside an
+`Authorization` header or a second key is refused.
 
 ```sh
 curl -s http://127.0.0.1:9200/api/v1/me -H "x-api-key: $ADMIN_KEY"
@@ -1492,7 +1493,8 @@ for a key in the team as for a person in it: block the key itself to stop it.
 **Without an identity provider**, leave out `[[admin.issuers]]` and `[[sign_in.admin_claims]]`
 (a mapping for an issuer the admin interface does not accept is refused). `[admin]` needs
 its `resource`, the address of the admin interface. Browsers keep the session cookie only from
-https, or from plain http at `localhost`, `127.0.0.1` or `[::1]`; where people open the interface
+https, or from plain http at `localhost`, `127.0.0.1` or `[::1]`, so at any other address the
+sign-in page asks for no key. Where people open the interface
 at another address than `resource`, set it as `public_url` under `[admin.browser_sign_in]`, which
 may also set the session lifetimes there:
 

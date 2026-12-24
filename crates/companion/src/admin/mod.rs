@@ -1276,7 +1276,10 @@ fn refusal(refused: Refused) -> Response {
             );
             unauthenticated("Sign in with a valid access token or API key.")
         }
-        Refused::Ambiguous => unauthenticated("Send an access token or an API key, not both."),
+        Refused::Ambiguous => {
+            tracing::debug!("admin interface: refused a key sent beside another credential");
+            unauthenticated("Send an access token or an API key, not both.")
+        }
         Refused::Forbidden => error(
             StatusCode::FORBIDDEN,
             "forbidden",
