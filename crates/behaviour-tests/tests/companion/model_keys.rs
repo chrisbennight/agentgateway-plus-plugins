@@ -27,9 +27,10 @@ use envoy_types::pb::envoy::service::auth::v3::authorization_client::Authorizati
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
-use tokio_tungstenite::connect_async;
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::foundations::Instance;
 use crate::policy::PolicyService;
@@ -829,8 +830,27 @@ async fn each_key_is_held_to_its_own_budget_and_its_teams() {
     );
 }
 
+/// The `error.type` an open voice session is ended with, which has to reach it within a few
+/// seconds of `since`, before the session closes.
+async fn ended(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>, since: Instant) -> String {
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("the session is ended in time")
+        .expect("told why")
+        .expect("a message");
+    assert!(
+        since.elapsed() < Duration::from_secs(3),
+        "the session ended only after {:?}",
+        since.elapsed()
+    );
+    let event: Value = serde_json::from_str(frame.to_text().expect("text")).expect("an event");
+    assert_eq!(event["type"], "error", "{event}");
+    event["error"]["type"].as_str().expect("a type").to_owned()
+}
+
 /// A revoked, expired or blocked key, and a key of a blocked team, is refused by both instances
-/// from the next request, and recorded by its id.
+/// from the next request, and recorded by its id. Its open voice session is ended too, as is one
+/// of a key moved to another team.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_key_is_refused_by_both_instances_at_once() {
     let deployment = Deployment::start(Setup {
@@ -844,6 +864,9 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
         .key(json!({"name": "teamed", "team": "green"}))
         .await;
     let expiring = deployment.key(json!({"name": "expiring"})).await;
+    let moved = deployment
+        .key(json!({"name": "moved", "team": "red"}))
+        .await;
 
     let chat = |at: usize, key: &str| {
         let gateway = &deployment.gateways[at];
@@ -875,11 +898,24 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
     for key in [&revoked, &blocked, &teamed, &expiring] {
         works(key).await;
     }
+    let open = async |key: &str| {
+        connect_async(voice_request(&deployment, key))
+            .await
+            .expect("an approved session")
+            .0
+    };
+    let mut revoked_voice = open(&revoked).await;
+    let mut blocked_voice = open(&blocked).await;
+    let mut teamed_voice = open(&teamed).await;
+    let mut expiring_voice = open(&expiring).await;
+    let mut moved_voice = open(&moved).await;
 
     deployment
         .admin(Method::POST, "/keys/revoked/revoke", json!({"version": 1}))
         .await;
-    refused(&revoked, StatusCode::UNAUTHORIZED, Instant::now()).await;
+    let since = Instant::now();
+    refused(&revoked, StatusCode::UNAUTHORIZED, since).await;
+    assert_eq!(ended(&mut revoked_voice, since).await, "unauthenticated");
 
     deployment
         .admin(
@@ -888,7 +924,9 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
             json!({"version": 1}),
         )
         .await;
-    refused(&blocked, StatusCode::FORBIDDEN, Instant::now()).await;
+    let since = Instant::now();
+    refused(&blocked, StatusCode::FORBIDDEN, since).await;
+    assert_eq!(ended(&mut blocked_voice, since).await, "blocked");
 
     let green = deployment
         .admin(Method::GET, "/teams/green", json!({}))
@@ -900,7 +938,21 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
             json!({"version": green["version"]}),
         )
         .await;
-    refused(&teamed, StatusCode::FORBIDDEN, Instant::now()).await;
+    let since = Instant::now();
+    refused(&teamed, StatusCode::FORBIDDEN, since).await;
+    assert_eq!(ended(&mut teamed_voice, since).await, "blocked");
+
+    deployment
+        .admin(
+            Method::PATCH,
+            "/keys/moved",
+            json!({"version": 1, "team": "blue"}),
+        )
+        .await;
+    assert_eq!(
+        ended(&mut moved_voice, Instant::now()).await,
+        "budget_changed"
+    );
 
     deployment
         .database
@@ -917,7 +969,9 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
     )
     .await
     .expect("the key expires");
-    refused(&expiring, StatusCode::UNAUTHORIZED, Instant::now()).await;
+    let since = Instant::now();
+    refused(&expiring, StatusCode::UNAUTHORIZED, since).await;
+    assert_eq!(ended(&mut expiring_voice, since).await, "unauthenticated");
 
     let records = "SELECT count(*) FROM audit_log
                    WHERE user_id = $1 AND NOT allowed AND caller_kind = 'api_key'";
@@ -930,12 +984,14 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
             "the API key has expired or its secret was replaced",
         ),
     ] {
-        assert_eq!(deployment.count(records, id).await, 2, "{id}");
+        // One for the request to each instance, and one for the voice session.
+        assert_eq!(deployment.count(records, id).await, 3, "{id}");
         let why = "SELECT count(*) FROM audit_log WHERE reason = $1";
-        assert_eq!(deployment.count(why, reason).await, 2, "{reason}");
+        assert_eq!(deployment.count(why, reason).await, 3, "{reason}");
     }
+    assert_eq!(deployment.count(records, "key:moved").await, 1);
     let database = deployment.whole_database().await;
-    for key in [&revoked, &blocked, &teamed, &expiring] {
+    for key in [&revoked, &blocked, &teamed, &expiring, &moved] {
         assert_absent(&database, key, "the database, its audit log included");
     }
 }

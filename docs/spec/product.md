@@ -331,7 +331,8 @@ The audit log keeps its current guarantees: every decision recorded before the c
 answered, and records that cannot be edited or deleted for six months. These MCP requests write
 no record: one without a credential, with an unknown key or with two keys, so that strangers cannot
 fill the log; one whose key could not be looked up; and one that only connects and is accepted.
-The companion's metrics count the refused ones. A token that is expired or not genuine is refused
+Nor does a model request without a verified token whose credential signs nobody in, such as an
+unknown key or two keys. The companion's metrics count the refused ones. A token that is expired or not genuine is refused
 by the gateway itself, without a record or a count in the companion.
 
 - **AUD-1** Search decisions by caller, team, model, MCP server or tool, outcome, refusal reason
@@ -511,8 +512,9 @@ with the design artwork). The design review must fix two known weaknesses before
 
 - **NFR-6** Two companion instances serve checks, the admin API, the MCP interface and the
   dashboard. Restarting or upgrading one at a time refuses no requests (as today). The only
-  exception is the upgrade from 1.x to the next major version: model and MCP requests, also those
-  of people who sign in, are refused until both the companion and the gateway file are changed.
+  exception is the upgrade from 1.x to the next major version: requests to model and MCP servers,
+  also those of people who sign in, are refused until both the companion and the gateway file are
+  changed.
 - **NFR-7** Data changes (prices, models, groups, budgets, roles, permissions) need no restart and
   apply on every instance within about a second.
 - **NFR-8** A failing price source, roll-up job or charging problem never affects request checks.

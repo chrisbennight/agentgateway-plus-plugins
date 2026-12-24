@@ -115,9 +115,12 @@ pins what the deployment relies on, and an agentgateway upgrade checks it again 
   [Signing keys and rotation](../keycloak/README.md#signing-keys-and-rotation) describes how to
   rotate without refusing anyone and how to shorten the wait.
 - **API keys and token exchange.** API-key callers have no token to exchange, so they cannot use
-  a group with token exchange: the example Cedar rules refuse them the KServe model (403), and an
-  API key whose team may use the premium model gets 400 `token_required` when agentgateway tries
-  the exchange.
+  a group with token exchange. A key that the access rules permit a model there gets 400
+  `token_required` when agentgateway tries the exchange; with the example Cedar rules, that is a key
+  of the team `ml-platform` for the premium model and a key with the role `researcher` for the KServe
+  model. The model list follows the access rules, so it names those models for such a key. To hide a
+  model from keys and refuse it with 403 instead, add
+  `when { principal has kind && principal.kind == "person" }` to its rules.
 - **API keys and uploads.** agentgateway cannot tell whether a key is known before it calls the
   gateway check, so it sends the check the body of a transcription or image edit whose key starts
   like a real one, up to 16 MiB. The companion looks the key up before it parses the body and
@@ -153,9 +156,9 @@ request that passes sign-in is refused with 403, because the gateway check fails
 
 In 1.x a model request's API key was an entry in this gateway's file, and stood for its team. Now keys are made in the companion (see [API keys](../../crates/companion/README.md#api-keys)), each with its own id `key:<name>`. The entries in the gateway's file stop working, and both the companion and the gateway file change.
 
-**Every model request is refused while the companion and the gateway file are of different versions**, also those of people who sign in. An older companion refuses every server check from the new file, and this companion refuses every server check from an older file. Plan an interruption, and make the [MCP changes](#mcp-listener) in it too:
+**While the companion and the gateway file are of different versions, requests to model servers are refused**, also those of people who sign in. An older companion refuses every server check from the new file, and this companion refuses every server check from an older file. Plan an interruption, and make the [MCP changes](#mcp-listener) in it too:
 
-1. In your Cedar schema, add `kind?: String,` to `entity User`, and reload the policy service. The new policy service does not start without it. Change policies that name `apikey:<team>`: name the key, `key:<name>`, or its team, `principal in Team::"<team>"`.
+1. In your Cedar schema, add `kind?: String,` to `entity User`, and reload the policy service. The new policy service does not start without it. Change policies that name `apikey:<team>`, which stood for a team's keys: name the key, `key:<name>`, or write `principal in Team::"<team>"` with `when { principal has kind && principal.kind == "key" }`. Without that condition the rule also covers the people in the team.
 2. Upgrade both companion instances.
 3. Replace the gateway file, or make the changes below to your own.
 4. Create a key for each program that used one, with its team, and give it to the program. Programs keep sending it in `x-api-key`. A key's budgets and blocks are those of the user `key:<name>`.
@@ -201,7 +204,7 @@ Use this file only with a companion of the same version. Earlier releases do not
 
 1. Remove `mcp_api_keys` from `companion.toml` and upgrade the companion.
 2. Replace the gateway file. The routes `tools-api-key` and `tool-calls-api-key` and their `keys` are gone. Servers under `key-servers` need no entry of their own any more.
-3. Create a new key for each program that used one, as in [Credentials for MCP](#credentials-for-mcp). The old keys no longer work for tools. Change policies and blocks that name `key:<team>#<name>` to the new `key:<name>`. For tools, also change policies that name `apikey:<team>`, the caller that a key without a name used to be: permit the new `key:<name>`, or the team.
+3. Create a new key for each program that used one, as in [Credentials for MCP](#credentials-for-mcp). The old keys no longer work for tools. Change policies and blocks that name `key:<team>#<name>` to the new `key:<name>`. For tools, also change policies that name `apikey:<team>`, the caller that a key without a name used to be: permit the new `key:<name>`, or the team's keys, as in step 1 of [Upgrading the model gateway from 1.x](#upgrading-the-model-gateway-from-1x).
 
 Before deploying, replace the public MCP URL in the companion and gateway configs, the issuer, its signing key and token endpoints, the two upstream addresses, and the exchange audience. Register the clients with the provider. The example expects the issuer to accept an exchange for `docs-audience`. The default Keycloak demo does not configure this setup. Mount the certificate bundle and stored key for `tickets` as read-only files at the paths in the example. Keep TLS verification enabled.
 

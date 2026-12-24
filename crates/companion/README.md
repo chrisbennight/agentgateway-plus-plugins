@@ -187,8 +187,7 @@ max_seconds = 3600
 3. Connect over WebSocket through the public gateway using
    `GET /v1/realtime?model=gpt-realtime` with the usual sign-in header. Use a secure connection
    outside the private network. The only query parameter is `model`. The companion makes a
-   fresh upstream connection with that model. It does not forward the caller's headers. An open
-   session is not checked again for a block or a revoked or expired key; `max_seconds` bounds it.
+   fresh upstream connection with that model. It does not forward the caller's headers.
 
 The relay supports text WebSocket frames for audio buffer append, commit and clear,
 conversation item creation, response creation and cancellation. Use one explicit response
@@ -205,12 +204,15 @@ The gateway's end-of-session log cannot charge the session again. The
 gateway counter comparison excludes relay responses because the gateway does not count
 them individually.
 
-The relay checks budgets before opening the upstream connection, before each response
-request, after each completion and once a second during all sessions. A response
-can carry spending over the limit. Its completion is returned and the session closes with
-an audit record. A changed budget assignment or period also requires reconnecting. The
-session ends after `max_seconds` even if it still has budget. A refusal includes an error event
-with the reason and, if the budget was spent, when it resets.
+The relay checks budgets, and whether the caller may still make requests, before opening the
+upstream connection, before each response request, after each completion and once a second during
+all sessions. A response can carry spending over the limit. Its completion is returned and the
+session closes with an audit record. A session also closes when its user or team is blocked, or its
+API key is revoked, blocked, expired or no longer allowed to use models. A changed budget
+assignment or period, or a key moved to another team or organization, requires reconnecting.
+Replacing a key's secret does not close a session opened with the earlier secret; revoke the key to
+end it. The session ends after `max_seconds` even if it still has budget. A refusal includes an
+error event with the reason and, if the budget was spent, when it resets.
 
 If the database is unavailable for five seconds, the connection closes and the writer keeps
 retrying the response in memory. A process failure or an outage that lasts beyond the shutdown
@@ -335,8 +337,8 @@ already use:
 - reads whether the user or the team is blocked. A blocked caller is refused with 403 and an
   error of type `blocked`, and the audit record names them. Nothing is cached, so a block (setting
   `blocked` in `users` or `teams`) applies from the next request; blocking a team also refuses its
-  API keys. The server checks of a request already allowed do not read the records again, and an
-  open [live voice](#live-voice) session is not checked again for a block.
+  API keys. The server checks of a request already allowed do not read the records again. An
+  open [live voice](#live-voice) session does, and ends.
 
 A key managed through the admin API has a user record of its own, which only creating the key
 makes (see [API keys](#api-keys)).

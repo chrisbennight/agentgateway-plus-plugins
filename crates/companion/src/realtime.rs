@@ -2,6 +2,10 @@
 //! against the approved session before its completion is returned to the caller.
 use crate::{
     Error,
+    check::{
+        identity::{Api, Caller, CallerKind, key_caller},
+        pipeline::Refusal,
+    },
     config::Config,
     ledger::{self, Report, Usage},
     metrics::Metrics,
@@ -248,7 +252,43 @@ impl Relay {
     }
 }
 
+fn membership_changed() -> Refusal {
+    Refusal::new(
+        409,
+        "budget_changed",
+        "Budgets changed. Reconnect to start a new session.",
+        "budget period or membership changed",
+    )
+}
+
 impl Session {
+    /// What now stops the session's caller: a blocked user or team; a key that was revoked or
+    /// blocked, has expired or may no longer use models; and a key moved to another team or
+    /// organization, whose responses would otherwise still be charged to the one it left.
+    async fn caller_refusal(&self, r: &Relay) -> Result<Option<Refusal>, Error> {
+        let Some(user) = self.owners.user.as_deref() else {
+            return Ok(None);
+        };
+        if let Some(key) = crate::keys::by_id(&r.pool, user).await? {
+            let (now, refusal) = key_caller(key, Api::Model);
+            if refusal.is_some() {
+                return Ok(refusal);
+            }
+            if now.team != self.owners.team || now.org != self.owners.org {
+                return Ok(Some(membership_changed()));
+            }
+        }
+        // A blocked user or team, whichever way the caller signed in.
+        let caller = Caller {
+            kind: CallerKind::Token,
+            user: Some(user.to_owned()),
+            team: self.owners.team.clone(),
+            org: self.owners.org.clone(),
+            roles: Vec::new(),
+        };
+        Ok(crate::callers::standing(&r.pool, &caller).await?.refusal())
+    }
+
     // An intervening charge or reset can invalidate the earlier approval. Append
     // that decision under the original request so request history shows the refusal.
     async fn audit_refusal(
@@ -281,6 +321,11 @@ impl Session {
         )
         .await??;
         let ids = budgets.iter().map(|b| b.id).collect();
+        if let Some(refusal) =
+            tokio::time::timeout(Duration::from_secs(3), self.caller_refusal(r)).await??
+        {
+            return Ok((Some(refusal), ids));
+        }
         if let Some(budget) = budgets
             .iter()
             .filter(|b| b.used_up())
@@ -293,17 +338,7 @@ impl Session {
                 self.budget_ids.contains(&b.id)
                     && (b.period_start..b.period_end).contains(&self.start)
             });
-        Ok((
-            (!unchanged).then(|| {
-                crate::check::pipeline::Refusal::new(
-                    409,
-                    "budget_changed",
-                    "Budgets changed. Reconnect to start a new session.",
-                    "budget period or membership changed",
-                )
-            }),
-            ids,
-        ))
+        Ok(((!unchanged).then(membership_changed), ids))
     }
 
     async fn checked_refusal(
@@ -318,7 +353,7 @@ impl Session {
                 relay.metrics.count_stage_error(Stage::Budget);
                 (
                     Some(crate::check::pipeline::Refusal::failed(
-                        "realtime budget check failed",
+                        "realtime budget or caller check failed",
                     )),
                     None,
                     CheckOutcome::Failed,

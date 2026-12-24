@@ -244,8 +244,8 @@ budgets, blocks, charges, the audit log and the change history name both the sam
 
 Model and MCP requests accept these keys, as the next section describes. A key is refused from
 the next request at every instance once it is revoked, expired, or blocked, or its team is. An open
-live voice session is checked for its budgets while it runs, but not again for a block or a revoked
-key, the same as for a person's token.
+live voice session is checked again about once a second and before each response, and ends then
+(see [live voice](../crates/companion/README.md#live-voice)).
 
 ## Passing an API key's identity through the gateway
 
