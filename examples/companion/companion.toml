@@ -6,6 +6,8 @@
 # "premium" chat group, and the "kserve-fraud" KServe group), the example Cedar rules in
 # examples/cedar, and the demo users of examples/keycloak, and gives the ml-platform team a
 # budget of one dollar a day.
+#
+# An environment variable wins over a setting given here (crates/companion/README.md, "Settings").
 
 [listen]
 # On all interfaces of the container, so agentgateway can reach it. Keep the container on a
@@ -29,7 +31,7 @@ charge_pool_size = 4
 # Two chat groups (one also serves embeddings) and one KServe group, named as in the agentgateway
 # example's routes. They are imported once, at the first start, with every model pending until an
 # admin approves it through the admin API; after that the database holds them and changes to this
-# section have no effect, though it must still list at least one group. A new group also needs its route in agentgateway's configuration, which
+# section have no effect. A new group also needs its route in agentgateway's configuration, which
 # agentgateway reloads while running.
 [model_groups]
 general = ["general-chat", "general-embed"]

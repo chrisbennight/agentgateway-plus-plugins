@@ -21,4 +21,5 @@ its usage is served and recorded as unpriced.
 
 [The example settings](../../crates/companion/README.md#the-example-settings) in the companion
 service's README says what the demo users may do with them, and its
-[Settings](../../crates/companion/README.md#settings) section describes every setting.
+[Settings](../../crates/companion/README.md#settings) section describes every setting and the
+environment variable that can give it instead.

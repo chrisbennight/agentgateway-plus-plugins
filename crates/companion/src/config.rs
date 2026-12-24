@@ -1,19 +1,28 @@
-//! Settings, read from a TOML file, with secrets from environment variables.
+//! Settings, from environment variables and an optional TOML file.
 //!
-//! The file holds nothing secret. The database password, if Postgres needs one, comes from the
-//! environment variable [`DATABASE_PASSWORD_ENV`]; a database URL in the file that contains a
-//! password is refused, so a password cannot end up in a file by mistake.
+//! One structure, [`Config`], holds the settings whichever source gave them. Most settings have
+//! an environment variable (see `environment.rs`), which wins over the file; startup says which
+//! settings both give. Lists whose entries have several parts are read from the file only. Every
+//! setting a deployment without an identity provider needs has a variable, so it needs no file.
 //!
-//! Unknown settings are refused rather than ignored, so a misspelt setting cannot silently fall
-//! back to a default. Error messages name the setting that is wrong, never a secret value.
+//! Secrets are read from the environment only: the database password from
+//! [`DATABASE_PASSWORD_ENV`] and the sign-in client secret from [`SIGN_IN_CLIENT_SECRET_ENV`].
+//! A database URL that contains a password is refused, so a password cannot end up in a file or
+//! a log by mistake.
+//!
+//! Unknown settings in the file are refused rather than ignored, so a misspelt setting cannot
+//! silently fall back to a default. Error messages name the setting that is wrong and its
+//! variable, never a secret value.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::Error;
+use crate::environment::{Variables, name_variables, variable};
 
 /// The environment variable holding the database password, if Postgres needs one.
 pub const DATABASE_PASSWORD_ENV: &str = "COMPANION_DATABASE_PASSWORD";
@@ -25,6 +34,13 @@ pub const SIGN_IN_CLIENT_SECRET_ENV: &str = "COMPANION_SIGN_IN_CLIENT_SECRET";
 /// The token types accepted from an issuer that is not configured otherwise: access tokens
 /// (RFC 9068).
 pub const DEFAULT_TOKEN_TYPES: [&str; 2] = ["at+jwt", "application/at+jwt"];
+
+/// Where the settings file is read from when the command line and `COMPANION_CONFIG` name none,
+/// if there is a file there.
+pub const DEFAULT_SETTINGS_FILE: &str = "/etc/companion/companion.toml";
+
+/// The policy service's address when none is given: its own default, on this machine.
+pub const DEFAULT_POLICY_URL: &str = "http://127.0.0.1:8180";
 
 /// The longest model or group name accepted, in bytes.
 pub const MAX_NAME_BYTES: usize = 256;
@@ -40,27 +56,22 @@ pub const MAX_MODELS: usize = 1_000;
 pub struct Config {
     #[serde(default)]
     pub listen: Listen,
+    #[serde(default)]
     pub database: Database,
     #[serde(default)]
     pub sign_in: SignIn,
     /// Each server group and the models it serves: `group = ["model", ...]`. A model belongs to
     /// at most one group. Imported once, at the first start of a new deployment, as groups and as
     /// models pending approval; after that the registry is changed through the admin API (see
-    /// [`crate::groups`]).
+    /// [`crate::groups`]). None by default: an admin creates groups and models.
+    #[serde(default)]
     pub model_groups: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     pub policy: Policy,
     #[serde(default)]
     pub budgets: BudgetSettings,
     #[serde(default)]
     pub mcp: McpSettings,
-    /// Removed: prices come only from agentgateway's `modelCatalog`. Accepted and ignored for one
-    /// release, so instances of the previous release, which still read it, keep their prices
-    /// while every instance is upgraded in turn (see [`Config::ignored_sections`]).
-    #[serde(default)]
-    prices: Option<serde::de::IgnoredAny>,
-    /// The legacy relay settings are ignored. Opt in to catalog pricing with `live_voice`.
-    #[serde(default)]
-    realtime: Option<serde::de::IgnoredAny>,
     /// Optional live voice relay using the database price catalog.
     pub live_voice: Option<crate::realtime::Settings>,
     /// Comparing the recorded usage counts with agentgateway's request and token counters (see
@@ -77,6 +88,19 @@ pub struct Config {
     pub admin: Option<AdminSettings>,
     #[serde(default)]
     pub log: Log,
+    /// Where these settings came from, for [`Config::report_sources`].
+    #[serde(skip)]
+    sources: Sources,
+}
+
+/// Where the settings came from.
+#[derive(Clone, Debug, Default)]
+struct Sources {
+    file: Option<PathBuf>,
+    /// The settings the file and the environment both give.
+    overridden: Vec<&'static str>,
+    /// Environment variables with the service's prefix that are not settings.
+    unknown: Vec<String>,
 }
 
 /// The admin interface: an HTTP JSON API and a small web page on a port of its own. Admins sign
@@ -89,7 +113,8 @@ pub struct AdminSettings {
     /// Restrict the admin MCP endpoint to tokens mapped to the agent role.
     #[serde(default)]
     pub mcp_agents_only: bool,
-    /// The public URL of the admin API.
+    /// The public URL of the admin API. Required for an admin interface.
+    #[serde(default)]
     pub resource: String,
     /// Where the admin interface listens. On this machine only by default.
     #[serde(default = "default_admin_listen")]
@@ -144,6 +169,7 @@ pub struct BrowserSignIn {
     /// `https://gateway-admin.example.com`: the identity provider returns browsers to
     /// `<public_url>/auth/callback`, and a change made with a session must come from a page of
     /// this address.
+    #[serde(default)]
     pub public_url: String,
     /// The identity provider, exactly as in its tokens' `iss` claim. Its settings are read from
     /// `<issuer>/.well-known/openid-configuration`. It must also be in `admin.issuers`, whose
@@ -207,6 +233,9 @@ impl BrowserSignIn {
     }
 
     fn check(&self, admin: &AdminSettings) -> Result<(), Error> {
+        if self.public_url.is_empty() {
+            return Err(missing("admin.browser_sign_in.public_url"));
+        }
         let public = reqwest::Url::parse(&self.public_url)
             .map_err(|_| "admin.browser_sign_in.public_url is not a valid URL")?;
         if !matches!(public.scheme(), "http" | "https")
@@ -234,8 +263,8 @@ impl BrowserSignIn {
         }
         if self.idle_minutes == 0 || self.max_hours == 0 || self.max_hours > MAX_SESSION_HOURS {
             return Err(format!(
-                "admin.browser_sign_in: idle_minutes must be at least 1, and max_hours from 1 to \
-                 {MAX_SESSION_HOURS}"
+                "admin.browser_sign_in.idle_minutes must be at least 1, and \
+                 admin.browser_sign_in.max_hours from 1 to {MAX_SESSION_HOURS}"
             )
             .into());
         }
@@ -246,10 +275,11 @@ impl BrowserSignIn {
                 || !self.additional_scopes.is_empty()
             {
                 return Err(
-                    "admin.browser_sign_in: give issuer, client_id and display_name together to \
-                     sign in with an identity provider, or leave all of them and \
-                     additional_scopes out"
-                        .into(),
+                    "give admin.browser_sign_in.issuer, admin.browser_sign_in.client_id and \
+                     admin.browser_sign_in.display_name together to sign in with an identity \
+                     provider, or leave all of them and admin.browser_sign_in.additional_scopes \
+                     out"
+                    .into(),
                 );
             }
             return Ok(());
@@ -276,7 +306,9 @@ impl BrowserSignIn {
         }
         if provider.client_id.trim().is_empty() || provider.display_name.trim().is_empty() {
             return Err(
-                "admin.browser_sign_in: client_id and display_name must not be empty".into(),
+                "admin.browser_sign_in.client_id and admin.browser_sign_in.display_name must not \
+                 be empty"
+                    .into(),
             );
         }
         if self
@@ -351,16 +383,27 @@ fn audience_list<'de, D: serde::Deserializer<'de>>(
     Ok(values)
 }
 
-fn check_resource(value: &str) -> Result<(), Error> {
-    let url = reqwest::Url::parse(value).map_err(|_| "invalid resource URL")?;
+/// The error for a setting that is required and was not given.
+fn missing(path: &str) -> Error {
+    format!(
+        "{path} is missing: set {}, or give it in the settings file",
+        variable(path)
+    )
+    .into()
+}
+
+fn check_resource(setting: &str, value: &str) -> Result<(), Error> {
+    let url = reqwest::Url::parse(value).map_err(|_| format!("{setting}: invalid resource URL"))?;
     if !crate::check::identity::is_http_url(value)
         || !url.username().is_empty()
         || url.password().is_some()
         || value.chars().any(char::is_whitespace)
     {
-        return Err(
-            "expected an HTTP or HTTPS resource URL without credentials, query or fragment".into(),
-        );
+        return Err(format!(
+            "{setting}: expected an HTTP or HTTPS resource URL without credentials, query or \
+             fragment"
+        )
+        .into());
     }
     Ok(())
 }
@@ -441,7 +484,8 @@ impl Default for Listen {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Database {
-    /// A `postgres://user@host:port/database` URL without a password.
+    /// A `postgres://user@host:port/database` URL without a password. Required.
+    #[serde(default)]
     pub url: String,
     /// The most connections open at once.
     #[serde(default = "default_pool_size")]
@@ -475,8 +519,20 @@ fn default_charge_pool_size() -> usize {
     4
 }
 
+impl Default for Database {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            pool_size: default_pool_size(),
+            audit_writers: default_audit_writers(),
+            startup_wait_seconds: default_startup_wait(),
+            charge_pool_size: default_charge_pool_size(),
+        }
+    }
+}
+
 /// Budgets: the time zone their periods follow, the budgets every new user, team, or
-/// organization receives, and budgets given to named owners at startup. See
+/// organization receives, and budgets given to named owners, both written at the first start. See
 /// [`crate::budgets`].
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -487,11 +543,10 @@ pub struct BudgetSettings {
     /// moment in both zones keeps its spending.
     #[serde(default = "default_time_zone")]
     pub time_zone: String,
-    /// The default budgets of new users, teams, and organizations. When given (even empty), they
-    /// replace the stored defaults at startup; when left out, the stored defaults are kept.
+    /// The default budgets of new users, teams, and organizations, written at the first start.
     pub defaults: Option<Vec<BudgetEntry>>,
-    /// Budgets of named users, teams, and organizations, added at startup if the owner has no
-    /// budget with the same period yet. Existing budgets are never changed.
+    /// Budgets of named users, teams, and organizations, added at the first start if the owner
+    /// has no budget with the same period yet. Existing budgets are never changed.
     #[serde(default)]
     pub initial: Vec<BudgetEntry>,
 }
@@ -711,9 +766,10 @@ fn default_token_types() -> Vec<String> {
     DEFAULT_TOKEN_TYPES.map(str::to_owned).to_vec()
 }
 
-/// What decides whether a signed-in caller may use a model. There is no default.
+/// What decides whether a signed-in caller may use a model: the Cedar policy service unless
+/// the settings say otherwise, so that nothing is allowed that its rules do not allow.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(try_from = "PolicySettings")]
 pub enum Policy {
     /// Every signed-in caller may use every model in a group. It must be chosen explicitly,
     /// because it allows more than a real policy would; it suits tests and trying things out.
@@ -723,41 +779,104 @@ pub enum Policy {
     Cedar(CedarSettings),
 }
 
+impl Default for Policy {
+    fn default() -> Self {
+        Self::Cedar(CedarSettings::default())
+    }
+}
+
+/// `[policy]` as written: its settings beside its kind, which is Cedar when left out.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicySettings {
+    #[serde(default)]
+    kind: PolicyKind,
+    url: Option<String>,
+    timeout_ms: Option<u64>,
+    tool_call_timeout_ms: Option<u64>,
+    tool_list_timeout_ms: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PolicyKind {
+    AllowSignedIn,
+    #[default]
+    Cedar,
+}
+
+/// What `[policy]` says when settings of the Cedar policy come with another kind.
+const ONLY_CEDAR_SETTINGS: &str = "policy.kind \"allow-signed-in\" takes no other policy setting: \
+                                   remove policy.url and the policy time limits, or set \
+                                   policy.kind to \"cedar\"";
+
+impl TryFrom<PolicySettings> for Policy {
+    type Error = &'static str;
+
+    fn try_from(settings: PolicySettings) -> Result<Self, Self::Error> {
+        let PolicySettings {
+            kind,
+            url,
+            timeout_ms,
+            tool_call_timeout_ms,
+            tool_list_timeout_ms,
+        } = settings;
+        match kind {
+            PolicyKind::AllowSignedIn => {
+                if url.is_some()
+                    || timeout_ms.is_some()
+                    || tool_call_timeout_ms.is_some()
+                    || tool_list_timeout_ms.is_some()
+                {
+                    return Err(ONLY_CEDAR_SETTINGS);
+                }
+                Ok(Self::AllowSignedIn {})
+            }
+            PolicyKind::Cedar => {
+                let default = CedarSettings::default();
+                Ok(Self::Cedar(CedarSettings {
+                    url: url.unwrap_or(default.url),
+                    timeout_ms: timeout_ms.unwrap_or(default.timeout_ms),
+                    tool_call_timeout_ms: tool_call_timeout_ms
+                        .unwrap_or(default.tool_call_timeout_ms),
+                    tool_list_timeout_ms: tool_list_timeout_ms
+                        .unwrap_or(default.tool_list_timeout_ms),
+                }))
+            }
+        }
+    }
+}
+
 /// The longest time limit for one question to the policy service, in milliseconds. It is
 /// well inside the time agentgateway allows a check, because the budget and the audit record
 /// still need time after the policy answers.
 pub const MAX_POLICY_TIMEOUT_MS: u64 = 250;
 
 /// Where the Cedar policy service is, and how long to wait for it.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CedarSettings {
     /// `http://host:port` of the policy service, on a private network: no path, user name,
     /// password, query, or fragment. Only plain HTTP is supported.
     pub url: String,
     /// How long to wait for each answer before refusing the request, in milliseconds.
-    #[serde(default = "default_policy_timeout_ms")]
     pub timeout_ms: u64,
     /// How long to wait for the answer about one MCP tool call, in milliseconds. It is longer than
     /// `timeout_ms` because the question carries the arguments, which can be megabytes.
-    #[serde(default = "default_tool_call_timeout_ms")]
     pub tool_call_timeout_ms: u64,
     /// How long the answers about all the tools of one MCP tool list may take together, in
     /// milliseconds.
-    #[serde(default = "default_tool_list_timeout_ms")]
     pub tool_list_timeout_ms: u64,
 }
 
-fn default_tool_call_timeout_ms() -> u64 {
-    1500
-}
-
-fn default_tool_list_timeout_ms() -> u64 {
-    5000
-}
-
-fn default_policy_timeout_ms() -> u64 {
-    150
+impl Default for CedarSettings {
+    fn default() -> Self {
+        Self {
+            url: DEFAULT_POLICY_URL.to_owned(),
+            timeout_ms: 150,
+            tool_call_timeout_ms: 1_500,
+            tool_list_timeout_ms: 5_000,
+        }
+    }
 }
 
 impl CedarSettings {
@@ -876,31 +995,149 @@ impl Default for Log {
 }
 
 impl Config {
-    /// Reads and checks the file at `path`.
-    pub fn load(path: &Path) -> Result<Self, Error> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        Self::parse(&text).map_err(|error| format!("{}: {error}", path.display()).into())
+    /// Reads and checks the settings: the file at `path`, if one is given, and the environment
+    /// variables of this process.
+    pub fn load(path: Option<&Path>) -> Result<Self, Error> {
+        let text = path.map(read_file).transpose()?;
+        Self::from_sources(path.zip(text.as_deref()), std::env::vars_os())
     }
 
-    /// Parses and checks settings written in TOML.
+    /// Parses and checks settings written in TOML, without any environment variable.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let mut config: Self = toml::from_str(text).map_err(|error| describe_toml(text, &error))?;
-        if let Some(model) = &config.sign_in.model_resource {
-            check_resource(model)?;
+        Self::from_sources(Some((Path::new(""), text)), std::iter::empty())
+    }
+
+    /// Parses and checks the settings of `file` (its path and text), if there is one, with the
+    /// `environment` variables over them.
+    pub fn from_sources(
+        file: Option<(&Path, &str)>,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Result<Self, Error> {
+        let variables = Variables::read(environment)?;
+        // The file is read on its own first, so a mistake in it is reported with its place.
+        let alone: Option<Self> = file
+            .map(|(path, text)| {
+                toml::from_str(text).map_err(|error| {
+                    let error = describe_toml(text, &error);
+                    if path.as_os_str().is_empty() {
+                        error
+                    } else {
+                        format!("{}: {error}", path.display()).into()
+                    }
+                })
+            })
+            .transpose()?;
+        let password_in_file = alone.as_ref().is_some_and(|config| {
+            config
+                .database_url()
+                .is_ok_and(|url| url.get_password().is_some())
+        });
+        let mut overridden = Vec::new();
+        let mut config = match alone {
+            Some(config) if variables.is_empty() => config,
+            _ => {
+                let mut table: toml::Table = match file {
+                    Some((_, text)) => {
+                        toml::from_str(text).map_err(|error| describe_toml(text, &error))?
+                    }
+                    None => toml::Table::new(),
+                };
+                overridden = variables.overlay(&mut table);
+                toml::Value::Table(table)
+                    .try_into()
+                    .map_err(|error: toml::de::Error| {
+                        // Each source was accepted on its own, so this is a combination of
+                        // them: name the variables that are part of it.
+                        let (reason, section) = if error.message().starts_with(ONLY_CEDAR_SETTINGS)
+                        {
+                            (ONLY_CEDAR_SETTINGS, "policy.")
+                        } else {
+                            (
+                                "the settings file and the environment variables do not go \
+                                     together",
+                                "",
+                            )
+                        };
+                        format!("{reason} (variables given: {})", variables.given(section))
+                    })?
+            }
+        };
+        // A password in the file is refused even where a variable replaces its URL.
+        if password_in_file && overridden.contains(&"database.url") {
+            return Err(format!(
+                "the settings file's database.url must not contain a password, even where \
+                 {} replaces it; set {DATABASE_PASSWORD_ENV} instead",
+                variable("database.url")
+            )
+            .into());
         }
-        if let Some(mcp) = &config.sign_in.mcp_resource {
-            check_resource(mcp)?;
-            let model = config.sign_in.model_resource.as_ref().ok_or(
+        config.sources = Sources {
+            file: file
+                .map(|(path, _)| path.to_owned())
+                .filter(|path| !path.as_os_str().is_empty()),
+            overridden,
+            unknown: variables.unknown,
+        };
+        config.finish().map_err(|error| {
+            let message = name_variables(&error.to_string());
+            match &config.sources.file {
+                Some(file) => format!("{}: {message}", file.display()),
+                None => message,
+            }
+        })?;
+        Ok(config)
+    }
+
+    /// What an operator should know about where the settings came from: each setting given both
+    /// in the file and in the environment, and each variable that is not a setting.
+    pub fn source_warnings(&self) -> Vec<String> {
+        let overridden = self
+            .sources
+            .overridden
+            .iter()
+            .map(|path| format!("{} wins over the settings file's {path}", variable(path)));
+        let unknown = self
+            .sources
+            .unknown
+            .iter()
+            .map(|name| format!("{name} is not a setting and is ignored"));
+        overridden.chain(unknown).collect()
+    }
+
+    /// Logs where the settings came from, with [`Config::source_warnings`].
+    pub fn report_sources(&self) {
+        match &self.sources.file {
+            Some(file) => tracing::info!(
+                file = %file.display(),
+                "settings from the file and environment variables"
+            ),
+            None => tracing::info!("no settings file: settings from environment variables"),
+        }
+        for warning in self.source_warnings() {
+            tracing::warn!("{warning}");
+        }
+    }
+
+    /// Checks the settings and completes those that follow from others.
+    fn finish(&mut self) -> Result<(), Error> {
+        if self.database.url.is_empty() {
+            return Err(missing("database.url"));
+        }
+        if let Some(model) = &self.sign_in.model_resource {
+            check_resource("sign_in.model_resource", model)?;
+        }
+        if let Some(mcp) = &self.sign_in.mcp_resource {
+            check_resource("sign_in.mcp_resource", mcp)?;
+            let model = self.sign_in.model_resource.as_ref().ok_or(
                 "sign_in.mcp_resource needs sign_in.model_resource: set it to the public model URL",
             )?;
             if mcp == model
-                || config
+                || self
                     .sign_in
                     .issuers
                     .iter()
                     .any(|issuer| issuer.audiences.contains(mcp))
-                || config.admin.as_ref().is_some_and(|admin| {
+                || self.admin.as_ref().is_some_and(|admin| {
                     mcp == &admin.resource
                         || admin
                             .issuers
@@ -922,7 +1159,7 @@ impl Config {
                      remove the setting"
                 )
             };
-            for (index, issuer) in config.sign_in.issuers.iter().enumerate() {
+            for (index, issuer) in self.sign_in.issuers.iter().enumerate() {
                 for (name, set) in [
                     ("mcp_audiences", !issuer.mcp_audiences.is_empty()),
                     (
@@ -936,38 +1173,49 @@ impl Config {
                 }
             }
         }
-        if let Some(admin) = &mut config.admin {
-            check_resource(&admin.resource)?;
+        if let Some(admin) = &mut self.admin {
+            if admin.resource.is_empty() {
+                return Err(missing("admin.resource"));
+            }
+            check_resource("admin.resource", &admin.resource)?;
             // Also without admin issuers: a model token that names the admin URL is refused.
-            if config.sign_in.model_resource.as_ref() == Some(&admin.resource)
-                || config
+            if self.sign_in.model_resource.as_ref() == Some(&admin.resource)
+                || self
                     .sign_in
                     .issuers
                     .iter()
                     .any(|i| i.audiences.contains(&admin.resource))
             {
-                return Err("the admin URL cannot be a model audience".into());
+                return Err(
+                    "admin.resource cannot be a model audience: it must differ from \
+                     sign_in.model_resource and every audience of sign_in.issuers"
+                        .into(),
+                );
             }
             for issuer in &mut admin.issuers {
                 // Admins' tokens are kept apart from callers' by their audiences.
-                let model = config
+                let model = self
                     .sign_in
                     .model_resource
                     .as_ref()
                     .ok_or("admin.issuers requires sign_in.model_resource")?;
                 issuer.audiences.push(admin.resource.clone());
                 if issuer.audiences.contains(model)
-                    || config.sign_in.issuers.iter().any(|other| {
+                    || self.sign_in.issuers.iter().any(|other| {
                         other.issuer == issuer.issuer
                             && other.audiences.iter().any(|a| issuer.audiences.contains(a))
                     })
                 {
-                    return Err("model and admin audiences overlap for the same issuer".into());
+                    return Err(
+                        "model and admin audiences overlap for the same issuer: keep \
+                                sign_in.model_resource and admin.resource, and the audiences of \
+                                sign_in.issuers and admin.issuers, apart"
+                            .into(),
+                    );
                 }
             }
         }
-        config.check()?;
-        Ok(config)
+        self.check()
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -1017,16 +1265,15 @@ impl Config {
             );
         }
         let claims = &self.sign_in.claims;
-        if [
-            &claims.user,
-            &claims.team,
-            &claims.organization,
-            &claims.roles,
-        ]
-        .iter()
-        .any(|name| name.is_empty())
-        {
-            return Err("sign_in.claims: a claim name is empty".into());
+        for (setting, name) in [
+            ("sign_in.claims.user", &claims.user),
+            ("sign_in.claims.team", &claims.team),
+            ("sign_in.claims.organization", &claims.organization),
+            ("sign_in.claims.roles", &claims.roles),
+        ] {
+            if name.is_empty() {
+                return Err(format!("{setting}: a claim name is empty").into());
+            }
         }
         for (index, issuer) in self.sign_in.issuers.iter().enumerate() {
             if self.sign_in.issuers[..index]
@@ -1174,35 +1421,12 @@ impl Config {
         Ok(url)
     }
 
-    /// The removed sections the settings still have, each with what replaced it: they are ignored,
-    /// and the service warns at startup. Remove them once every instance runs this release.
-    pub fn ignored_sections(&self) -> Vec<(&'static str, &'static str)> {
-        let mut ignored = Vec::new();
-        if self.prices.is_some() {
-            ignored.push((
-                "prices",
-                "prices now come only from the companion's price catalog, managed through \
-                 the admin API",
-            ));
-        }
-        if self.realtime.is_some() {
-            ignored.push((
-                "realtime",
-                "configure live_voice to charge each response using the provider route",
-            ));
-        }
-        ignored
-    }
-
     /// Each model's server group, checked: names are non-empty and at most [`MAX_NAME_BYTES`]
     /// long, without control characters, quotes, or backslashes; group names are also printable
     /// ASCII without spaces (a group name becomes a header value that routes match exactly); and
     /// no model is in two groups.
     pub fn model_routes(&self) -> Result<HashMap<String, String>, Error> {
         let mut routes = HashMap::new();
-        if self.model_groups.is_empty() {
-            return Err("model_groups lists no group".into());
-        }
         for (group, models) in &self.model_groups {
             if !is_plain_name(group) {
                 return Err(format!(
@@ -1231,6 +1455,47 @@ impl Config {
     }
 }
 
+impl Listen {
+    /// The address the running service answers `GET /readyz` on, from the settings file at
+    /// `path` and the environment. Nothing else of either is checked: the running service keeps
+    /// its settings when an edit to the file is not valid, so such an edit must not make the
+    /// health check fail.
+    pub fn http_address(
+        path: Option<&Path>,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Result<SocketAddr, Error> {
+        #[derive(Deserialize)]
+        struct Settings {
+            #[serde(default)]
+            listen: Listen,
+        }
+        let mut listen = match path {
+            Some(path) => {
+                toml::from_str::<Settings>(&read_file(path)?)
+                    .map_err(|_| "the settings file's [listen] section cannot be read")?
+                    .listen
+            }
+            None => Listen::default(),
+        };
+        let name = variable("listen.http");
+        if let Some((_, value)) = environment
+            .into_iter()
+            .find(|(key, value)| key.to_str() == Some(&name) && !value.is_empty())
+        {
+            listen.http = value
+                .to_str()
+                .and_then(|text| text.parse().ok())
+                .ok_or_else(|| format!("{name}: invalid value for listen.http"))?;
+        }
+        Ok(listen.http)
+    }
+}
+
+fn read_file(path: &Path) -> Result<String, Error> {
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()).into())
+}
+
 /// A description of a settings file error: where it is (line and column) and a fixed category. The parser's own message is never
 /// shown, because it can quote the file's text or the value it rejects, and the line could hold a
 /// secret pasted by mistake.
@@ -1240,6 +1505,8 @@ fn describe_toml(text: &str, error: &toml::de::Error) -> Error {
     let category = if message == EMPTY_AUDIENCE {
         // A fixed text of this file, which quotes nothing.
         EMPTY_AUDIENCE
+    } else if message.starts_with(ONLY_CEDAR_SETTINGS) {
+        ONLY_CEDAR_SETTINGS
     } else if message.starts_with("unknown field") {
         "unknown setting"
     } else if message.starts_with("missing field") {
@@ -1297,6 +1564,7 @@ pub(crate) fn is_model_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::environment::{Form, SETTINGS};
 
     const MINIMAL: &str = r#"
         [database]
@@ -1764,19 +2032,18 @@ mod tests {
     }
 
     #[test]
-    fn the_policy_must_be_chosen_explicitly() {
+    fn allowing_every_signed_in_caller_must_be_chosen_explicitly() {
         let without_policy = MINIMAL.replace("[policy]\n        kind = \"allow-signed-in\"", "");
-        assert!(Config::parse(&without_policy).is_err());
+        let config = Config::parse(&without_policy).expect("valid");
+        assert_eq!(config.policy, Policy::Cedar(CedarSettings::default()));
         let unknown = MINIMAL.replace("allow-signed-in", "allow-everyone");
         assert!(Config::parse(&unknown).is_err());
         let extra = MINIMAL.replace(
             "kind = \"allow-signed-in\"",
             "kind = \"allow-signed-in\"\nurl = \"http://cedar-pdp:8180\"",
         );
-        assert!(
-            Config::parse(&extra).is_err(),
-            "settings of another policy are refused"
-        );
+        let error = Config::parse(&extra).expect_err("settings of another policy are refused");
+        assert!(error.to_string().contains("policy.url"), "{error}");
     }
 
     #[test]
@@ -1808,8 +2075,10 @@ mod tests {
                 ..
             })
         ));
+        // Without an address, the policy service's own default on this machine.
+        let config = Config::parse(&cedar("")).expect("valid");
+        assert_eq!(config.policy, Policy::Cedar(CedarSettings::default()));
         for broken in [
-            "",
             "url = \"https://cedar-pdp:8180\"",
             "url = \"http://cedar-pdp:8180/access\"",
             "url = \"http://someone:FakeSecret123@cedar-pdp:8180\"",
@@ -1875,28 +2144,15 @@ mod tests {
         assert!(error.contains("at most"), "{error}");
     }
 
-    /// For one release the removed sections are accepted and ignored, so a file still holding
-    /// them, as the previous release needs during a rolling upgrade, starts; each is named for
-    /// the startup warning.
     #[test]
-    fn the_removed_price_and_realtime_settings_are_ignored_and_named() {
-        let config = Config::parse(&format!(
-            "{MINIMAL}\n[prices]\nfile = \"/etc/prices.toml\"\n\
-             [realtime]\nendpoint = \"ws://x\"\nmodel = \"m\"\n"
-        ))
-        .expect("accepted");
-        let names: Vec<&str> = config
-            .ignored_sections()
-            .iter()
-            .map(|(name, _)| *name)
-            .collect();
-        assert_eq!(names, ["prices", "realtime"]);
-        assert!(
-            Config::parse(MINIMAL)
-                .expect("valid")
-                .ignored_sections()
-                .is_empty()
-        );
+    fn removed_settings_are_refused_as_unknown() {
+        for section in [
+            "[prices]\nfile = \"/etc/prices.toml\"",
+            "[realtime]\nendpoint = \"ws://x\"\nmodel = \"m\"",
+        ] {
+            let error = Config::parse(&format!("{MINIMAL}\n{section}\n")).expect_err(section);
+            assert!(error.to_string().ends_with("unknown setting"), "{error}");
+        }
     }
 
     #[test]
@@ -2063,7 +2319,7 @@ mod tests {
             error.ends_with(": unknown setting") && !error.contains("levle"),
             "{error}"
         );
-        let missing = MINIMAL.replace("[policy]\n        kind = \"allow-signed-in\"", "");
+        let missing = format!("{MINIMAL}\n[[sign_in.issuers]]\naccept_untyped = true\n");
         let error = Config::parse(&missing).expect_err("refused").to_string();
         assert!(error.ends_with("missing setting"), "{error}");
         let twice = MINIMAL.replace("[\"fraud-detector\"]", "[\"fraud-detector\", \"model-a\"]");
@@ -2152,5 +2408,386 @@ mod tests {
             "url = \"postgres://companion@db:5432/companion\"\npool_size = 4\naudit_writers = 4",
         );
         assert!(Config::parse(&text).is_err());
+    }
+
+    fn variables(set: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        set.iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect()
+    }
+
+    /// The settings of `file`, if any, with these variables over them.
+    fn with(file: Option<&str>, set: &[(&str, &str)]) -> Result<Config, Error> {
+        Config::from_sources(
+            file.map(|text| (Path::new("companion.toml"), text)),
+            variables(set),
+        )
+    }
+
+    fn refused(file: Option<&str>, set: &[(&str, &str)]) -> String {
+        with(file, set).expect_err("refused").to_string()
+    }
+
+    const URL: (&str, &str) = (
+        "COMPANION_DATABASE_URL",
+        "postgres://companion@db:5432/companion",
+    );
+
+    #[test]
+    fn a_deployment_without_an_identity_provider_needs_only_variables() {
+        let config = with(
+            None,
+            &[URL, ("COMPANION_ADMIN_RESOURCE", "http://localhost:9200")],
+        )
+        .expect("enough to start");
+        assert_eq!(config.database.url, URL.1);
+        assert_eq!(config.database.pool_size, 48);
+        assert_eq!(config.listen.http, "127.0.0.1:9100".parse().unwrap());
+        assert!(config.model_groups.is_empty());
+        assert!(config.model_routes().expect("no models").is_empty());
+        assert_eq!(config.policy, Policy::Cedar(CedarSettings::default()));
+        assert!(config.sign_in.issuers.is_empty());
+        let admin = config.admin.expect("an admin interface");
+        assert!(admin.issuers.is_empty());
+        assert_eq!(admin.listen, "127.0.0.1:9200".parse().unwrap());
+        assert_eq!(admin.public_origin(), "http://localhost:9200");
+        // Without the address there is no admin interface, and the service still starts.
+        assert!(with(None, &[URL]).expect("valid").admin.is_none());
+    }
+
+    #[test]
+    fn a_variable_wins_over_the_file_and_is_reported() {
+        let file = format!("{MINIMAL}\n[log]\nlevel = \"warn\"\n");
+        let config = with(
+            Some(&file),
+            &[
+                ("COMPANION_LOG_LEVEL", "debug"),
+                ("COMPANION_DATABASE_POOL_SIZE", "7"),
+                (
+                    "COMPANION_DATABASE_URL",
+                    "postgres://other@elsewhere/companion",
+                ),
+            ],
+        )
+        .expect("valid");
+        assert_eq!(config.log.level, "debug");
+        assert_eq!(config.database.pool_size, 7);
+        assert_eq!(config.database.url, "postgres://other@elsewhere/companion");
+        // The rest of the file stands.
+        assert_eq!(config.model_groups.len(), 2);
+        // Only the settings both give are reported: the file leaves pool_size out.
+        assert_eq!(
+            config.source_warnings(),
+            [
+                "COMPANION_DATABASE_URL wins over the settings file's database.url",
+                "COMPANION_LOG_LEVEL wins over the settings file's log.level",
+            ]
+        );
+        assert!(
+            Config::parse(&file)
+                .expect("valid")
+                .source_warnings()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn variables_complete_what_the_file_leaves_out() {
+        let file = "[admin]\nlisten = \"0.0.0.0:9200\"\n";
+        let config = with(
+            Some(file),
+            &[URL, ("COMPANION_ADMIN_RESOURCE", "https://admin")],
+        )
+        .expect("valid");
+        let admin = config.admin.expect("admin");
+        assert_eq!(admin.resource, "https://admin");
+        assert_eq!(admin.listen, "0.0.0.0:9200".parse().unwrap());
+    }
+
+    #[test]
+    fn an_empty_variable_is_not_set() {
+        let config = with(
+            Some(MINIMAL),
+            &[("COMPANION_DATABASE_URL", ""), ("COMPANION_LOG_LEVEL", "")],
+        )
+        .expect("valid");
+        assert_eq!(
+            config.database.url,
+            "postgres://companion@db:5432/companion"
+        );
+        assert!(config.source_warnings().is_empty());
+    }
+
+    #[test]
+    fn allowing_every_caller_in_the_environment_replaces_the_files_policy() {
+        let file = MINIMAL.replace(
+            "kind = \"allow-signed-in\"",
+            "kind = \"cedar\"\nurl = \"http://cedar-pdp:8180\"",
+        );
+        let config =
+            with(Some(&file), &[("COMPANION_POLICY_KIND", "allow-signed-in")]).expect("valid");
+        assert_eq!(config.policy, Policy::AllowSignedIn {});
+        let reported = ["COMPANION_POLICY_KIND wins over the settings file's policy.kind"];
+        assert_eq!(config.source_warnings(), reported);
+        // Also where the file's section leaves its kind out.
+        let unnamed = file.replace("kind = \"cedar\"\n", "");
+        let config = with(
+            Some(&unnamed),
+            &[("COMPANION_POLICY_KIND", "allow-signed-in")],
+        )
+        .expect("valid");
+        assert_eq!(config.source_warnings(), reported);
+        // A Cedar setting beside that choice is still a mistake, wherever it comes from.
+        for (file, set) in [
+            (
+                Some(MINIMAL),
+                vec![URL, ("COMPANION_POLICY_URL", "http://cedar-pdp:8180")],
+            ),
+            (
+                None,
+                vec![
+                    URL,
+                    ("COMPANION_POLICY_KIND", "allow-signed-in"),
+                    ("COMPANION_POLICY_TIMEOUT_MS", "100"),
+                ],
+            ),
+        ] {
+            let error = refused(file, &set);
+            // The variables that are part of the mistake, and no other.
+            for name in [
+                "COMPANION_POLICY_KIND",
+                "COMPANION_POLICY_URL",
+                "COMPANION_POLICY_TIMEOUT_MS",
+            ] {
+                let given = set.iter().any(|(given, _)| *given == name);
+                assert_eq!(error.contains(name), given, "{name}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_setting_the_checks_refuse_is_reported_with_the_file_that_was_read() {
+        let file = "[database]\npool_size = 0\n";
+        let error = refused(Some(file), &[URL]);
+        assert!(
+            error.starts_with("companion.toml: database.pool_size"),
+            "{error}"
+        );
+        // With no file there is none to name.
+        let error = refused(None, &[URL, ("COMPANION_DATABASE_POOL_SIZE", "0")]);
+        assert!(error.starts_with("database.pool_size"), "{error}");
+    }
+
+    #[test]
+    fn a_password_in_the_file_is_refused_where_a_variable_replaces_the_url() {
+        let file = "[database]\nurl = \"postgres://companion:FakeSecret123@db/companion\"\n";
+        let error = refused(Some(file), &[URL]);
+        assert!(error.contains("COMPANION_DATABASE_PASSWORD"), "{error}");
+        assert!(!error.contains("FakeSecret123"), "{error}");
+    }
+
+    #[test]
+    fn a_model_audience_given_to_the_admin_interface_too_is_named() {
+        let file = "[[admin.issuers]]\nissuer = \"https://issuer\"\n\
+                    jwks_url = \"https://issuer/keys\"\naudiences = [\"https://models\"]\n";
+        let error = refused(
+            Some(file),
+            &[
+                URL,
+                ("COMPANION_SIGN_IN_MODEL_RESOURCE", "https://models"),
+                ("COMPANION_ADMIN_RESOURCE", "https://admin"),
+            ],
+        );
+        for name in [
+            "COMPANION_SIGN_IN_MODEL_RESOURCE",
+            "COMPANION_ADMIN_RESOURCE",
+        ] {
+            assert!(error.contains(name), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_missing_setting_is_named_with_its_variable() {
+        for (set, expected) in [
+            (vec![], "COMPANION_DATABASE_URL"),
+            (
+                vec![URL, ("COMPANION_ADMIN_LISTEN", "127.0.0.1:9200")],
+                "COMPANION_ADMIN_RESOURCE",
+            ),
+            (
+                vec![
+                    URL,
+                    ("COMPANION_ADMIN_RESOURCE", "https://admin"),
+                    ("COMPANION_ADMIN_BROWSER_SIGN_IN_IDLE_MINUTES", "5"),
+                ],
+                "COMPANION_ADMIN_BROWSER_SIGN_IN_PUBLIC_URL",
+            ),
+            (
+                vec![URL, ("COMPANION_LIVE_VOICE_MODEL", "voice")],
+                "COMPANION_LIVE_VOICE_ENDPOINT",
+            ),
+            (
+                vec![URL, ("COMPANION_RECONCILIATION_INTERVAL_SECONDS", "15")],
+                "COMPANION_RECONCILIATION_GATEWAYS",
+            ),
+            (
+                vec![
+                    URL,
+                    ("COMPANION_SIGN_IN_MCP_RESOURCE", "https://gateway/mcp"),
+                ],
+                "COMPANION_SIGN_IN_MODEL_RESOURCE",
+            ),
+        ] {
+            let error = refused(None, &set);
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_value_is_named_by_its_variable_and_never_repeated() {
+        const SECRET: &str = "FakeSecret123";
+        for name in [
+            "COMPANION_LISTEN_HTTP",
+            "COMPANION_DATABASE_POOL_SIZE",
+            "COMPANION_ADMIN_MCP_AGENTS_ONLY",
+            "COMPANION_POLICY_KIND",
+            "COMPANION_MCP_TOOL_REVIEWS_MODE",
+            "COMPANION_LIVE_VOICE_MAX_SECONDS",
+            "COMPANION_ADMIN_LISTEN",
+        ] {
+            let error = refused(None, &[URL, (name, SECRET)]);
+            assert!(error.starts_with(name), "{error}");
+            assert!(!error.contains(SECRET), "{error}");
+        }
+        // Values that only the checks of the whole refuse.
+        for (name, value) in [
+            ("COMPANION_DATABASE_URL", "FakeSecret123"),
+            (
+                "COMPANION_DATABASE_URL",
+                "postgres://companion:FakeSecret123@db/companion",
+            ),
+            (
+                "COMPANION_POLICY_URL",
+                "http://user:FakeSecret123@cedar:8180",
+            ),
+            ("COMPANION_POLICY_TIMEOUT_MS", "98765"),
+            (
+                "COMPANION_SIGN_IN_MODEL_RESOURCE",
+                "https://u:FakeSecret123@models",
+            ),
+            ("COMPANION_BUDGETS_TIME_ZONE", "FakeSecret123"),
+            ("COMPANION_LOG_LEVEL", "FakeSecret123"),
+            ("COMPANION_DATABASE_AUDIT_WRITERS", "0"),
+            ("COMPANION_RETENTION_DETAIL_DAYS", "1"),
+        ] {
+            let mut set = vec![(name, value)];
+            if name != URL.0 {
+                set.push(URL);
+            }
+            let error = refused(None, &set);
+            assert!(error.contains(name), "{name}: {error}");
+            assert!(!error.contains(SECRET), "{error}");
+            assert!(!error.contains("98765"), "{error}");
+        }
+        // A mistake in the file is reported with its place, whatever the environment holds.
+        let file = "[database]\npool_size = \"FakeSecret123\"\n";
+        assert_eq!(
+            refused(Some(file), &[URL]),
+            "companion.toml: line 2, column 13: wrong type"
+        );
+    }
+
+    #[test]
+    fn every_variable_reaches_its_setting() {
+        for (path, form) in SETTINGS {
+            let value = match form {
+                Form::Number => "3",
+                Form::Switch => "true",
+                Form::List => "a, b",
+                Form::Text => match *path {
+                    "policy.kind" => "cedar",
+                    "mcp.tool_reviews.mode" => "require",
+                    path if path.starts_with("listen.") || path == "admin.listen" => "127.0.0.1:1",
+                    _ => "text",
+                },
+            };
+            // Reading checks each value against the settings, so a path they do not have fails.
+            let name = variable(path);
+            Variables::read(variables(&[(&name, value)]))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        let config = with(
+            None,
+            &[
+                URL,
+                (
+                    "COMPANION_RECONCILIATION_GATEWAYS",
+                    "http://a:15020/metrics, http://b:15020/metrics",
+                ),
+            ],
+        )
+        .expect("valid");
+        assert_eq!(
+            config.reconciliation.expect("set").gateways,
+            ["http://a:15020/metrics", "http://b:15020/metrics"]
+        );
+    }
+
+    #[test]
+    fn variables_that_are_not_settings_are_noted_and_secrets_are_not() {
+        let read = Variables::read(variables(&[
+            ("COMPANION_LOG_LEVLE", "debug"),
+            (DATABASE_PASSWORD_ENV, "x"),
+            (SIGN_IN_CLIENT_SECRET_ENV, "x"),
+            ("COMPANION_CONFIG", "companion.toml"),
+            ("PATH", "/bin"),
+        ]))
+        .expect("read");
+        assert_eq!(read.unknown, ["COMPANION_LOG_LEVLE"]);
+    }
+
+    #[test]
+    fn the_readiness_address_comes_from_the_environment_before_the_file() {
+        let address = |set: &[(&str, &str)]| Listen::http_address(None, variables(set));
+        assert_eq!(address(&[]).unwrap(), "127.0.0.1:9100".parse().unwrap());
+        assert_eq!(
+            address(&[("COMPANION_LISTEN_HTTP", "0.0.0.0:9999")]).unwrap(),
+            "0.0.0.0:9999".parse().unwrap()
+        );
+        let error = address(&[("COMPANION_LISTEN_HTTP", "nonsense")]).unwrap_err();
+        assert!(error.to_string().starts_with("COMPANION_LISTEN_HTTP"));
+    }
+
+    #[test]
+    fn a_message_names_the_variables_of_the_settings_it_names() {
+        assert_eq!(
+            name_variables("database.url is wrong."),
+            "database.url is wrong. (COMPANION_DATABASE_URL)"
+        );
+        for unchanged in [
+            "sign_in.issuers[0].mcp_audiences needs something",
+            "nothing.database.url and database.urls",
+            "set COMPANION_DATABASE_URL for database.url",
+        ] {
+            assert_eq!(name_variables(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn the_guides_table_lists_every_variable() {
+        let guide = include_str!("../README.md");
+        let secrets = [DATABASE_PASSWORD_ENV, SIGN_IN_CLIENT_SECRET_ENV];
+        for name in SETTINGS
+            .iter()
+            .map(|(path, _)| variable(path))
+            .chain(secrets.map(str::to_owned))
+        {
+            assert!(
+                guide
+                    .lines()
+                    .any(|line| line.starts_with('|') && line.contains(&format!("`{name}`"))),
+                "{name} is missing from the settings table"
+            );
+        }
     }
 }

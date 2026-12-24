@@ -129,6 +129,7 @@ impl Counter {
 pub struct ReconciliationSettings {
     /// The Prometheus metrics address of every agentgateway instance, such as
     /// `http://agentgateway:15020/metrics`.
+    #[serde(default)]
     pub gateways: Vec<String>,
     /// How often to read the counters and compare, in seconds.
     #[serde(default = "default_interval")]
@@ -216,9 +217,10 @@ impl ReconciliationSettings {
             || self.horizon_seconds > MAX_HORIZON_SECONDS
         {
             return Err(format!(
-                "reconciliation.horizon_seconds must be at least twice settle_seconds plus two \
-                 intervals, so a loss can raise the alert before it leaves the horizon, and at \
-                 most {MAX_HORIZON_SECONDS}"
+                "reconciliation.horizon_seconds must be at least twice \
+                 reconciliation.settle_seconds plus twice reconciliation.interval_seconds, so a \
+                 loss can raise the alert before it leaves the horizon, and at most \
+                 {MAX_HORIZON_SECONDS}"
             )
             .into());
         }
