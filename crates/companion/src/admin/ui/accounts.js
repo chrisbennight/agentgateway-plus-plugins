@@ -144,8 +144,10 @@
       }
       const [first,states] = await Promise.all([api(reportPath(page)), by==='user' ? keysListed(me) : null]);
       const named = (dimension,value) => dimension==='team' ? esc(teamLabel(value)) : esc(value??'Unknown');
-      // A finance viewer reads spending but has no page for a person or key to go to.
-      const individualName = id => full(me)||lead(me) ? person('user',id) : esc(id);
+      // A finance viewer reads everyone's spending but has no page for them, and a team lead who is
+      // also one could not open the page of someone outside their teams.
+      const linked = full(me) || (lead(me) && !me.roles.includes('finance_viewer'));
+      const individualName = id => linked ? person('user',id) : esc(id);
       const rowName = r => by==='user' && r.user!=null ? withState(individualName(r.user),r.user,states) : named(by,r[by]);
       params.from = first.from;
       params.to = first.to;

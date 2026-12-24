@@ -19,6 +19,7 @@ use crate::{Credential, Stack, post, post_with, provider, write_file};
 
 const TAB: &str = "\u{e004}";
 const ENTER: &str = "\u{e007}";
+const ESCAPE: &str = "\u{e00c}";
 const SPACE: &str = "\u{e00d}";
 
 /// Presses each character of `keys` in turn, in whatever has the focus.
@@ -699,6 +700,37 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
         !teams.to_string().to_lowercase().contains("personal"),
         "{teams}"
     );
+
+    // A secret that arrives after another dialog was opened leaves that dialog alone. The page's
+    // next change is answered only when the test says so.
+    page.script("location.hash = '#/people';", json!([])).await;
+    activate(&page, "#new-key").await;
+    page.dialog("New API key").await;
+    page.script(
+        "const send = window.fetch; window.fetch = (address, options) => { \
+           const answer = send(address, options); \
+           if (options.method !== 'POST') return answer; \
+           window.fetch = send; \
+           return new Promise(done => { window.answerNow = () => done(answer); }); };",
+        json!([]),
+    )
+    .await;
+    enter(&page, "#dialog input[name=name]", "slow-job").await;
+    activate(&page, "#dialog button[type=submit]").await;
+    until(&page, "the request", "return !!window.answerNow;").await;
+    press(&page, ESCAPE).await;
+    activate(&page, "#new-key").await;
+    page.dialog("New API key").await;
+    page.script("window.answerNow(); delete window.answerNow;", json!([]))
+        .await;
+    page.notice(
+        "Created key:slow-job. You opened another dialog before its secret arrived; \
+         replace the secret to get one.",
+    )
+    .await;
+    absent(&page, "#dialog input.secret").await;
+    page.dialog("New API key").await;
+    press(&page, ESCAPE).await;
     addresses.extend(requested(&page).await);
     page.close().await;
 
