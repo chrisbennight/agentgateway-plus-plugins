@@ -877,7 +877,7 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
         .key(json!({"name": "moved", "team": "red"}))
         .await;
     let reroled = deployment
-        .key(json!({"name": "reroled", "roles": ["researcher"]}))
+        .key(json!({"name": "reroled", "roles": ["researcher", "auditor"]}))
         .await;
 
     let chat = |at: usize, key: &str| {
@@ -964,11 +964,21 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
         .await;
     assert_eq!(ended(&mut moved_voice, Instant::now()).await, "key_changed");
 
+    // The same roles in another order change nothing; the session is checked about once a second.
     deployment
         .admin(
             Method::PATCH,
             "/keys/reroled",
-            json!({"version": 1, "roles": []}),
+            json!({"version": 1, "roles": ["auditor", "researcher"]}),
+        )
+        .await;
+    let told = tokio::time::timeout(Duration::from_millis(1500), reroled_voice.next()).await;
+    assert!(told.is_err(), "{told:?}");
+    deployment
+        .admin(
+            Method::PATCH,
+            "/keys/reroled",
+            json!({"version": 2, "roles": ["auditor"]}),
         )
         .await;
     assert_eq!(

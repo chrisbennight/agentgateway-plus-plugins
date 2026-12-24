@@ -25,6 +25,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -288,6 +289,8 @@ impl Session {
         let Some(user) = self.owners.user.as_deref() else {
             return Ok(None);
         };
+        // The order roles are saved in means nothing to the access rules.
+        let held = |roles: &[String]| roles.iter().cloned().collect::<BTreeSet<_>>();
         if let Some(key) = crate::keys::by_id(&r.pool, user).await? {
             let (now, refusal) = key_caller(key, Api::Model);
             if refusal.is_some() {
@@ -295,7 +298,7 @@ impl Session {
             }
             if now.team != self.owners.team
                 || now.org != self.owners.org
-                || Some(&now.roles) != self.approval.roles.as_ref()
+                || self.approval.roles.as_deref().map(held) != Some(held(&now.roles))
             {
                 return Ok(Some(key_changed()));
             }

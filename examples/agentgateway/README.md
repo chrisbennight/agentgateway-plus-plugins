@@ -155,7 +155,7 @@ request that passes sign-in is refused with 403, because the gateway check fails
 
 In 1.x a model request's API key was an entry in this gateway's file, and stood for its team. Now keys are made in the companion (see [API keys](../../crates/companion/README.md#api-keys)), each with its own id `key:<name>`. The entries in the gateway's file stop working, and both the companion and the gateway file change.
 
-**While the companion and the gateway file are of different versions, requests to model servers are refused**, also those of people who sign in. An older companion refuses every server check from the new file, and this companion refuses every server check from an older file. Plan an interruption, and make the [MCP changes](#mcp-listener) in it too:
+**While the companion and the gateway file are of different versions, requests to model servers are refused**, also those of people who sign in. An older companion refuses every server check from the new file, and this companion refuses every server check from an older file. Live voice has no server check in the gateway file, so a person who signs in may still open a session. Plan an interruption, and make the [MCP changes](#mcp-listener) in it too:
 
 1. In your Cedar schema, add `kind?: String,` to `entity User`, and upgrade the policy service to this release. The new one does not start without the line, and an older one does not tell the rules whether a caller is a key. Change policies that name `apikey:<team>`, which stood for a team's keys: name the key, `key:<name>`, or write `principal in Team::"<team>"` with `when { principal has kind && principal.kind == "key" }`. Without that condition the rule also covers the people in the team.
 2. Upgrade both companion instances.
