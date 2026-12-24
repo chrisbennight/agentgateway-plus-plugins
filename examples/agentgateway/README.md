@@ -118,7 +118,7 @@ pins what the deployment relies on, and an agentgateway upgrade checks it again 
   a group with token exchange. A key that the access rules permit a model there gets 400
   `token_required` when agentgateway tries the exchange; with the example Cedar rules, that is a key
   of the team `ml-platform` for the premium model and a key with the role `researcher` for the KServe
-  model. The example rules leave both models out of such a key's model list, with an `unless` line to
+  model. The example rules leave both models out of such a key's model list, with an `unless` clause to
   remove where a server takes no token.
 - **API keys and uploads.** agentgateway cannot tell whether a key is known before it calls the
   gateway check, so it sends the check the body of a transcription or image edit whose key starts
@@ -157,10 +157,10 @@ In 1.x a model request's API key was an entry in this gateway's file, and stood 
 
 **While the companion and the gateway file are of different versions, requests to model servers are refused**, also those of people who sign in. An older companion refuses every server check from the new file, and this companion refuses every server check from an older file. Live voice has no server check in the gateway file, so a person who signs in may still open a session. Plan an interruption, and make the [MCP changes](#mcp-listener) in it too:
 
-1. In your Cedar schema, add `kind?: String,` to `entity User`, and upgrade the policy service to this release. The new one does not start without the line, and an older one does not tell the rules whether a caller is a key. Change policies that name `apikey:<team>`, which stood for a team's keys: name the key, `key:<name>`, or write `principal in Team::"<team>"` with `when { principal has kind && principal.kind == "key" }`. Without that condition the rule also covers the people in the team.
+1. In your Cedar schema, add `kind?: String,` to `entity User`, and upgrade the policy service to this release. The new one does not start without the line, and an older one does not tell the rules whether a caller is a key. Change policies that name `apikey:<team>`, which stood for a team's keys: name the key, `key:<name>`, or write `principal in Team::"<team>"` with `when { principal has kind && principal.kind == "key" }`. Without that condition the rule also covers the people in the team. Where your rules let keys list a model whose server needs the caller's token, take `list` away from keys with the `unless` clause of [expensive.cedar](../cedar/policies/expensive.cedar).
 2. Upgrade both companion instances.
 3. Replace the gateway file, or make the changes below to your own.
-4. Create a key for each program that used one, with its team, and give it to the program. Programs keep sending it in `x-api-key`. A key's budgets and blocks are those of the user `key:<name>`.
+4. Create a key for each program that used one, with the team, organization and roles its entry in the gateway file had, and give it to the program. Programs keep sending it in `x-api-key`. A key's budgets and blocks are those of the user `key:<name>`.
 
 The changes to a gateway file with token sign-in, a gateway check and one server check per provider:
 
@@ -189,7 +189,7 @@ agw_plus.api_key.id: "extauthz.identity.kind == 'api_key' ? extauthz.identity.us
 agw_plus.api_key.team: "extauthz.identity.kind == 'api_key' ? extauthz.identity.team : null"
 ```
 
-**Optionally, for a server group with token exchange**, copy the `transformations` of the premium route in [config.yaml](config.yaml) again. A request made with a key is then refused with `token_required` and a reason, not with agentgateway's `invalid request`.
+**For a server group with token exchange**, also copy the `transformations` of the premium route in [config.yaml](config.yaml) again. A request made with a key is then refused with `token_required` and a reason, not with agentgateway's `invalid request`.
 
 ## MCP listener
 

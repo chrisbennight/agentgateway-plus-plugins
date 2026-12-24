@@ -426,7 +426,9 @@ enough that a lock held on the audit log refuses checks rather than letting them
 ### The audit log
 
 Every decision is one row of the `audit_log` table in the service's Postgres database, written
-before the decision is returned (see [The audit writer](#the-audit-writer)). A model request has a
+before the decision is returned (see [The audit writer](#the-audit-writer)). A refusal for a
+credential that signs nobody in, such as an unknown key, is only counted, and so are the MCP
+requests the [product specification](../../docs/spec/product.md) lists. A model request has a
 record for its gateway check and one for each server attempt (every retry and fallback), and
 all of them carry the request id the gateway check handed out. A model list adds, under the same
 id, one record per model it asked about, or one record saying why the list was refused (see

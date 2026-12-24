@@ -275,7 +275,7 @@ fn key_changed() -> Refusal {
     Refusal::new(
         409,
         "key_changed",
-        "This API key's team or roles changed. Reconnect to start a new session.",
+        "This API key's team, organization or roles changed. Reconnect to start a new session.",
         "the API key's team, organization or roles changed",
     )
 }
