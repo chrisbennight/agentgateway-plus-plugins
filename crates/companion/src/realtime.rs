@@ -305,6 +305,16 @@ impl Session {
         let Some(user) = self.owners.user.as_deref() else {
             return Ok(None);
         };
+        // A blocked user or team, whichever way the caller signed in. Read before the key: a
+        // block of a key that commits between the two reads is then still named as the key's.
+        let caller = Caller {
+            kind: CallerKind::Token,
+            user: Some(user.to_owned()),
+            team: self.owners.team.clone(),
+            org: self.owners.org.clone(),
+            roles: Vec::new(),
+        };
+        let standing = crate::callers::standing(&r.pool, &caller).await?;
         // The order roles are saved in means nothing to the access rules.
         let held = |roles: &[String]| roles.iter().cloned().collect::<BTreeSet<_>>();
         if let Some(key) = crate::keys::by_id(&r.pool, user).await? {
@@ -319,15 +329,7 @@ impl Session {
                 return Ok(Some(key_changed()));
             }
         }
-        // A blocked user or team, whichever way the caller signed in.
-        let caller = Caller {
-            kind: CallerKind::Token,
-            user: Some(user.to_owned()),
-            team: self.owners.team.clone(),
-            org: self.owners.org.clone(),
-            roles: Vec::new(),
-        };
-        Ok(crate::callers::standing(&r.pool, &caller).await?.refusal())
+        Ok(standing.refusal())
     }
 
     // An intervening charge or reset can invalidate the earlier approval. Append

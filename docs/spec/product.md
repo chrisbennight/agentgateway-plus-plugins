@@ -341,12 +341,13 @@ still in flight), version checks on edits, export and import.
 ### 3.6 Audit and refusals
 
 The audit log keeps its current guarantees: every decision recorded before the caller is
-answered, and records that cannot be edited or deleted for six months. These MCP requests write
-no record: one without a credential, with an unknown key or with two keys, so that strangers cannot
-fill the log; one whose key could not be looked up; and one that only connects and is accepted.
-Nor does a model request without a verified token whose credential signs nobody in, such as an
-unknown key or two keys. The companion's metrics count the refused ones. A token that is expired or not genuine is refused
-by the gateway itself, without a record or a count in the companion.
+answered, and records that cannot be edited or deleted for six months. A request without a verified
+token whose credential signs nobody in writes no record, so that strangers cannot fill the log: an
+unknown key, two keys, or a key that could not be looked up. It is the same for model and MCP
+requests. Two other kinds of MCP request write none either: one without a credential, and one that
+only connects and is accepted. The companion's metrics count the refused ones. A token that is
+expired or not genuine is refused by the gateway itself, without a record or a count in the
+companion.
 
 - **AUD-1** Search decisions by caller, team, model, MCP server or tool, outcome, refusal reason
   and time range, with paging. An MCP request refused for its credential is recorded without its

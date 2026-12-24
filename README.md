@@ -16,7 +16,7 @@ budget.
 [![Latest release](https://img.shields.io/github/v/release/chrisbennight/agentgateway-plus-plugins)](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/latest)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-2B5089)](LICENSE)
 
-[What it does](#what-it-does) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Known limits](#known-limits) · [Why this project](#why-this-project) · [Documentation](#documentation)
+[What it does](#what-it-does) · [Ways to sign in](#ways-to-sign-in) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Known limits](#known-limits) · [Why this project](#why-this-project) · [Documentation](#documentation)
 
 <img src="docs/images/checkpoint.png" width="640" alt="People, programs and AI agents send requests through one checkpoint that checks sign-in and policy, checks budgets for model requests, and records an audit entry, before reaching language models, KServe models and MCP tools.">
 
@@ -69,11 +69,33 @@ budget.
   [require approval first](crates/companion/README.md#review-mcp-tool-definitions), for all servers or
   for one.
 
+## Ways to sign in
+
+**With your identity provider (OAuth 2.0 or OpenID Connect): the main setup for production.** People
+sign in with their own accounts, the provider says which roles and teams they have, and an MCP server
+can get a token for each caller. API keys work beside it, for programs. The example stack runs this
+with Keycloak.
+
+**With API keys only: fully supported for small deployments.** You need no identity provider:
+people and programs both sign in with keys. Budgets, access rules, the audit log and the dashboard
+work as they do with OAuth, and you can add an identity provider later without losing anything. The
+[small deployment](deploy/small/README.md) is a guide for one computer. Without an identity
+provider you do not get:
+
+- **Accounts for people.** There are no passwords, no second factor and no single sign-on. A person
+  pastes a key, and whoever else has that key can do the same.
+- **Access that follows the person.** An administrator revokes the keys of someone who leaves; only
+  a key given an expiry stops by itself. Teams and roles are also set on each key.
+- **One identity per person.** Each key has its own budget and spending, so two keys of one person
+  are counted apart. A team budget covers both only if both are in the team.
+- **A token for each server.** A server that needs the caller's own token cannot be used with a key.
+  A server that takes a stored key cannot tell callers apart.
+- **OAuth sign-in for MCP clients.** A client must be able to send the key in a header.
+
 ## Quick start
 
-For a deployment of your own on one computer, with API keys and no identity provider, follow the
-[small deployment](deploy/small/README.md). The demo below shows the full stack, with sign-in at an
-identity provider.
+The demo below shows the full stack, with sign-in at an identity provider. For a deployment of your
+own on one computer with API keys only, follow the [small deployment](deploy/small/README.md).
 
 You need Git, Docker with Compose and internet access. Ports 3000, 8080 and 9200 on `127.0.0.1` must
 be free, and 3100 for the tools. No model account or GPU is needed.

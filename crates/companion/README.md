@@ -390,7 +390,7 @@ in this order ([`src/check/pipeline.rs`](src/check/pipeline.rs)):
 | Step | Interface | What runs |
 |---|---|---|
 | Request id | built in | The gateway check hands out a new random id in `x-agw-plus-request-id`; the server check refuses (403) a request without an id the gateway check could have handed out. |
-| Identity | `IdentityStage` | `SignInRule`: at the gateway check, a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a usable [API key](#api-keys), but not both; otherwise 401. A key that is blocked or may not use models gets 403. The user, team, organization, and roles of a token come from claims named in `sign_in.claims`, and those of a key from its record. A server check takes the caller the gateway check named and refuses (403) without one; it never looks a key up. A credential header that signs nobody in is counted but not recorded. (On MCP routes a check of its own names the caller: see [The MCP hook](#the-mcp-hook).) Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). |
+| Identity | `IdentityStage` | `SignInRule`: at the gateway check, a verified access token whose type its issuer is configured to accept and whose issuer is an http or https URL with a host and no query or fragment, or a usable [API key](#api-keys), but not both; otherwise 401. A key that is blocked or may not use models gets 403. The user, team, organization, and roles of a token come from claims named in `sign_in.claims`, and those of a key from its record. A server check takes the caller the gateway check named and refuses (403) without one; it never looks a key up. A credential header that signs nobody in, or a key that could not be looked up, is counted but not recorded. (On MCP routes a check of its own names the caller: see [The MCP hook](#the-mcp-hook).) Identity values longer than 512 bytes or containing NUL refuse only their own check. `CallerRecords` then, at the gateway check only, creates the caller's records when first seen and refuses a blocked user or team with 403 (see [Users, teams, and organizations](#users-teams-and-organizations)). |
 | Model routing | built in | The gateway check refuses a body marked as larger than the gateway holds (`frontendPolicies.http.maxBufferSize`) with 413 (`body_too_large`). It maps the model (from the body, or from the path under `/v2/`) to its group in the model registry and sets `x-agw-plus-model-group` and `x-agw-plus-model` (the model it routed on); a model the registry lacks, one pending approval, and a disabled one get 403 (`model_not_registered`, `model_pending_approval`, `model_disabled`) with the model recorded (see [Model groups](#model-groups)). Requests to `/v1/models`, `/models`, `/v2`, `/v2/health/live`, and `/v2/health/ready` are allowed, whatever model the body names, with the group header removed and a new request id (the model list finds the caller by it). Any other path is refused with 404 (`unsupported_path`) unless the policies have an action for it (see [The policy check](#the-policy-check)), whichever policy is configured, so APIs this deployment does not check and price (image variations, audio translations, files, MCP, and others) never reach a server group; a supported path naming no model gets 400. Protocol switches are refused except for [live voice](#live-voice). The server check requires the model the gateway check routed on (`x-agw-plus-model`); any other gets 400 (`model_mismatch`). |
 | Policy | `PolicyStage` | `CedarAuthzen`: asks the Cedar policy service over AuthZEN (see [The policy check](#the-policy-check)); a deny is 403. `AllowSignedIn` only when the settings name it. |
 | Budget | `BudgetStage` | `LedgerBudgets`: at the server check, every budget of the caller's user, team, and organization is read in one query, and their ids are recorded with the decision; a used-up one refuses with 429, a body naming the budget, its period, and its reset time in the configured time zone, and `retry-after` (see [Budgets](#budgets)). |
@@ -559,8 +559,9 @@ enough that a lock held on the audit log refuses checks rather than letting them
 
 Every decision is one row of the `audit_log` table in the service's Postgres database, written
 before the decision is returned (see [The audit writer](#the-audit-writer)). A refusal for a
-credential that signs nobody in, such as an unknown key, is only counted, and so are the MCP
-requests the [product specification](../../docs/spec/product.md) lists. A model request has a
+credential that signs nobody in, such as an unknown key or a key that could not be looked up, is
+only counted, and so are the MCP requests the
+[product specification](../../docs/spec/product.md) lists. A model request has a
 record for its gateway check and one for each server attempt (every retry and fallback), and
 all of them carry the request id the gateway check handed out. A model list adds, under the same
 id, one record per model it asked about, or one record saying why the list was refused (see
@@ -1313,6 +1314,15 @@ Compose stack does (`companion-1` and `companion-2`), and follow three rules:
 3. **A release whose migration changes or removes something says "stop all instances" in its
    release notes**, and is upgraded that way.
 
+**Upgrading from 1.x is not a rolling restart.** API keys move from the gateway files to the
+companion, so the companion, the gateway files, and the policy service with its schema and rules
+change together, and requests are refused while the companion and a gateway file are of different
+versions. Stop every companion instance, make all the changes, then start them. Stopping all of
+them also keeps an old instance that is importing budgets from holding up the database upgrade.
+Remove `mcp_api_keys` from the settings file, which the new release does not accept. Then follow
+[Upgrading the model gateway from 1.x](../../examples/agentgateway/README.md#upgrading-the-model-gateway-from-1x) and
+[the MCP listener's steps](../../examples/agentgateway/README.md#mcp-listener).
+
 During a roll both versions read the same settings file, so it must be one both accept. A file
 with a `[prices]` or `[realtime]` section is not accepted by this release: remove them, and use
 `[live_voice]` for live voice, before the roll. The one
@@ -1798,9 +1808,18 @@ all of them. The
 settings' `sign_in.admin_claims` are written there at the first start with an admin interface;
 after that the settings' list is ignored (the log says so at startup), and the role mappings are
 changed through `/api/v1/role-mappings`, recorded like every other change. Every instance applies
-a change within about a second. Removing the last admin mapping leaves no one able to change
-mappings through the API. If that happens, add one back with SQL and raise the revision in the
-same transaction, so the running instances read it:
+a change within about a second. Removing the last admin mapping leaves nobody signed in at an
+identity provider able to change mappings. An [API key with the admin role](#signing-in-with-an-api-key)
+still can, so add the mapping back with it. If no such key exists, `--create-admin-key` makes one.
+
+```sh
+curl -s http://127.0.0.1:9200/api/v1/role-mappings -H "x-api-key: $ADMIN_KEY" \
+  -H "content-type: application/json" \
+  -d '{"issuer": "https://issuer.example.com", "claim": "roles", "value": "gateway-admin", "role": "admin"}'
+```
+
+Without access to the admin port, add it with SQL instead and raise the revision in the same
+transaction, so the running instances read it:
 
 ```sql
 BEGIN;

@@ -814,6 +814,13 @@ async fn each_key_is_held_to_its_own_budget_and_its_teams() {
     allowed(as_person(&sam).await);
     assert_eq!(deployment.owners(&id).await, [(None, None), (None, None)]);
 
+    // A person's team comes from their token. In a team they are held to its budget too, and
+    // moving keeps their own budget and what they have spent of it.
+    let sam_in_team = deployment.person("sam", Some("tiny"));
+    used_up(as_person(&sam_in_team).await, "team");
+    let pat_moved = deployment.person("pat", Some("blue"));
+    used_up(as_person(&pat_moved).await, "user");
+
     // A move. The key's own budget allows three requests in all.
     let mover = deployment
         .key(json!({"name": "mover", "team": "red", "budgets": daily("3.00")}))
@@ -859,7 +866,8 @@ async fn ended(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>, since: I
 
 /// A revoked, expired or blocked key, and a key of a blocked team, is refused by both instances
 /// from the next request, and recorded by its id. Its open voice session is ended too, as is one
-/// of a key moved to another team or given other roles.
+/// of a key moved to another team or given other roles. A limit given to a key holds at both
+/// instances at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_key_is_refused_by_both_instances_at_once() {
     let deployment = Deployment::start(Setup {
@@ -873,6 +881,7 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
         .key(json!({"name": "teamed", "team": "green"}))
         .await;
     let expiring = deployment.key(json!({"name": "expiring"})).await;
+    let limited = deployment.key(json!({"name": "limited"})).await;
     let moved = deployment
         .key(json!({"name": "moved", "team": "red"}))
         .await;
@@ -907,7 +916,7 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
             since.elapsed()
         );
     };
-    for key in [&revoked, &blocked, &teamed, &expiring] {
+    for key in [&revoked, &blocked, &teamed, &expiring, &limited] {
         works(key).await;
     }
     let open = async |key: &str| {
@@ -922,6 +931,16 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
     let mut expiring_voice = open(&expiring).await;
     let mut moved_voice = open(&moved).await;
     let mut reroled_voice = open(&reroled).await;
+
+    deployment
+        .admin(
+            Method::POST,
+            "/budgets",
+            json!({"owner": "user", "id": "key:limited", "period": "day", "limit": "0"}),
+        )
+        .await;
+    let since = Instant::now();
+    refused(&limited, StatusCode::TOO_MANY_REQUESTS, since).await;
 
     deployment
         .admin(Method::POST, "/keys/revoked/revoke", json!({"version": 1}))
@@ -1025,7 +1044,9 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
         assert_eq!(deployment.count(records, id).await, 1, "{id}");
     }
     let database = deployment.whole_database().await;
-    for key in [&revoked, &blocked, &teamed, &expiring, &moved, &reroled] {
+    for key in [
+        &revoked, &blocked, &teamed, &expiring, &limited, &moved, &reroled,
+    ] {
         assert_absent(&database, key, "the database, its audit log included");
     }
 }

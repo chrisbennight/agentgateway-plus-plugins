@@ -184,8 +184,8 @@
           "schema": {
             "type": "string"
           },
-          "description": "The id, percent-encoded: `issuer#subject` for a user, the name for a team or organization.",
-          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` for a user, the name for a team or organization."
+          "description": "The id, percent-encoded: `issuer#subject` or `key:<name>` for a user, the name for a team or organization.",
+          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` or `key:<name>` for a user, the name for a team or organization."
         }
       ],
       "get": {
@@ -241,8 +241,8 @@
           "schema": {
             "type": "string"
           },
-          "description": "The id, percent-encoded: `issuer#subject` for a user, the name for a team or organization.",
-          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` for a user, the name for a team or organization."
+          "description": "The id, percent-encoded: `issuer#subject` or `key:<name>` for a user, the name for a team or organization.",
+          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` or `key:<name>` for a user, the name for a team or organization."
         }
       ],
       "post": {
@@ -340,8 +340,8 @@
           "schema": {
             "type": "string"
           },
-          "description": "The id, percent-encoded: `issuer#subject` for a user, the name for a team or organization.",
-          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` for a user, the name for a team or organization."
+          "description": "The id, percent-encoded: `issuer#subject` or `key:<name>` for a user, the name for a team or organization.",
+          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` or `key:<name>` for a user, the name for a team or organization."
         }
       ],
       "post": {
@@ -1005,8 +1005,8 @@
           "schema": {
             "type": "string"
           },
-          "description": "The id, percent-encoded: `issuer#subject` for a user, the name for a team or organization.",
-          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` for a user, the name for a team or organization."
+          "description": "The id, percent-encoded: `issuer#subject` or `key:<name>` for a user, the name for a team or organization.",
+          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` or `key:<name>` for a user, the name for a team or organization."
         }
       ],
       "get": {
@@ -1062,8 +1062,8 @@
           "schema": {
             "type": "string"
           },
-          "description": "The id, percent-encoded: `issuer#subject` for a user, the name for a team or organization.",
-          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` for a user, the name for a team or organization."
+          "description": "The id, percent-encoded: `issuer#subject` or `key:<name>` for a user, the name for a team or organization.",
+          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` or `key:<name>` for a user, the name for a team or organization."
         }
       ],
       "post": {
@@ -1161,8 +1161,8 @@
           "schema": {
             "type": "string"
           },
-          "description": "The id, percent-encoded: `issuer#subject` for a user, the name for a team or organization.",
-          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` for a user, the name for a team or organization."
+          "description": "The id, percent-encoded: `issuer#subject` or `key:<name>` for a user, the name for a team or organization.",
+          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` or `key:<name>` for a user, the name for a team or organization."
         }
       ],
       "post": {
@@ -1345,8 +1345,8 @@
           "schema": {
             "type": "string"
           },
-          "description": "The id, percent-encoded: `issuer#subject` for a user, the name for a team or organization.",
-          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` for a user, the name for a team or organization."
+          "description": "The id, percent-encoded: `issuer#subject` or `key:<name>` for a user, the name for a team or organization.",
+          "x-tool-description": "The id as it is, not percent-encoded (the tool encodes it): `issuer#subject` or `key:<name>` for a user, the name for a team or organization."
         }
       ],
       "get": {
@@ -2036,7 +2036,7 @@
             "name": "user",
             "in": "query",
             "required": false,
-            "description": "The user, `issuer#subject`.",
+            "description": "The user, `issuer#subject` or `key:<name>`.",
             "schema": {
               "type": "string"
             }
@@ -2178,7 +2178,7 @@
             "name": "user",
             "in": "query",
             "required": false,
-            "description": "The user, `issuer#subject`.",
+            "description": "The user, `issuer#subject` or `key:<name>`.",
             "schema": {
               "type": "string"
             }
@@ -5689,7 +5689,7 @@
             "name": "user",
             "in": "query",
             "required": false,
-            "description": "Only this user, `issuer#subject`.",
+            "description": "Only this user, `issuer#subject` or `key:<name>`.",
             "schema": {
               "type": "string"
             }
@@ -5867,7 +5867,7 @@
             "name": "user",
             "in": "query",
             "required": false,
-            "description": "Only this user, `issuer#subject`.",
+            "description": "Only this user, `issuer#subject` or `key:<name>`.",
             "schema": {
               "type": "string"
             }
@@ -6017,7 +6017,7 @@
             "name": "user",
             "in": "query",
             "required": false,
-            "description": "Only this user, `issuer#subject`.",
+            "description": "Only this user, `issuer#subject` or `key:<name>`.",
             "schema": {
               "type": "string"
             }
@@ -7203,7 +7203,7 @@
           },
           "id": {
             "type": "string",
-            "description": "The owner: `issuer#subject` for a user, the name for a team or organization. Not given for a default budget."
+            "description": "The owner: `issuer#subject` or `key:<name>` for a user, the name for a team or organization. Not given for a default budget."
           },
           "period": {
             "enum": [
@@ -8043,7 +8043,7 @@
           },
           "proposed_by": {
             "type": "string",
-            "description": "`issuer#subject` of whoever proposed it, or `settings` for a model imported from the settings file."
+            "description": "`issuer#subject` or `key:<name>` of whoever proposed it, or `settings` for a model imported from the settings file."
           },
           "version": {
             "type": "integer"
@@ -8422,7 +8422,7 @@
           },
           "set_by": {
             "type": "string",
-            "description": "Who or what set it: `issuer#subject` of a person or agent, or a source's name."
+            "description": "Who or what set it: `issuer#subject` of a person or agent, `key:<name>` of an API key, or a source's name."
           },
           "set_by_kind": {
             "enum": [
@@ -8454,7 +8454,7 @@
               "string",
               "null"
             ],
-            "description": "Who approved it (`issuer#subject`), when it was saved by approving a proposal; then `set_by` is the proposer."
+            "description": "Who approved it (`issuer#subject` or `key:<name>`), when it was saved by approving a proposal; then `set_by` is the proposer."
           },
           "proposal_id": {
             "type": [
@@ -8796,7 +8796,7 @@
           },
           "proposed_by": {
             "type": "string",
-            "description": "Who or what proposed it: `issuer#subject` of a person or agent, or a price list's name."
+            "description": "Who or what proposed it: `issuer#subject` of a person or agent, `key:<name>` of an API key, or a price list's name."
           },
           "proposed_by_kind": {
             "enum": [
@@ -8833,7 +8833,7 @@
               "string",
               "null"
             ],
-            "description": "Who approved or rejected it."
+            "description": "Who approved or rejected it: `issuer#subject`, or `key:<name>` for an API key."
           },
           "decided_by_kind": {
             "enum": [
@@ -8972,7 +8972,7 @@
           },
           "proposed_by": {
             "type": "string",
-            "description": "Who or what proposed it: `issuer#subject` of a person or agent, or a price list's name."
+            "description": "Who or what proposed it: `issuer#subject` of a person or agent, `key:<name>` of an API key, or a price list's name."
           },
           "proposed_by_kind": {
             "enum": [
@@ -9009,7 +9009,7 @@
               "string",
               "null"
             ],
-            "description": "Who approved or rejected it."
+            "description": "Who approved or rejected it: `issuer#subject`, or `key:<name>` for an API key."
           },
           "decided_by_kind": {
             "enum": [
