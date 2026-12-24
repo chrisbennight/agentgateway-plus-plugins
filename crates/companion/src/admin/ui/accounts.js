@@ -233,8 +233,8 @@
       });
   }
 
-  // An id with `key:` that is not a key managed here names one of the gateway's own settings.
-  const kind = m => m.key ? 'API key' : m.id.startsWith('key:') ? 'Key in gateway settings' : 'Person';
+  // An id with `key:` that is not an API key is one an earlier release recorded.
+  const kind = m => m.key ? 'API key' : m.id.startsWith('key:') ? 'Key of an earlier release' : 'Person';
   function memberTable(members) {
     return table('Team members',['Member','Type','Team','Key state','Own budget'],members.map(m=>[
       person('user',m.id),kind(m),person('team',m.team),m.key ? keyState(m.key) : '—',
@@ -326,7 +326,7 @@
     const value = team===undefined ? 'Not known until their next request' : teamCell(team);
     if (keys.name(id)) return section('API key',facts([['Team',value]]));
     if (id.startsWith('key:')) return section('Team and role',facts([['Team',value]]) +
-      '<p>This key is listed in the gateway’s own settings, which set its team and roles.</p>');
+      '<p>An earlier release recorded this key from the gateway’s configuration. It no longer works.</p>');
     return section('Team and role',facts([['Team',value]]) +
       '<p>Their team and role come from the identity provider. Change them there; they cannot be changed here.</p>');
   }
@@ -368,7 +368,7 @@
     const actions = (ownKey ? button('Move','move')+button('Change access','access')+button('Replace secret','replace') : '') +
       (changeable ? `<button id="block" class="btn ${block?'danger':''}">${action}</button>` : '') +
       (ownKey ? button('Revoke','revoke','danger') : '');
-    const type = keyName ? 'API key' : id.startsWith('key:') ? 'Key in gateway settings' : 'Person';
+    const type = keyName ? 'API key' : id.startsWith('key:') ? 'Key of an earlier release' : 'Person';
     const own = lead(me) ? '' : budgetPanel(keyName?'Budgets of this key':'Budgets of this person',budgets,ownKey,
       ownKey ? '<button class="btn sm" id="add-budget">New budget</button>' : '');
     const shared = team ? budgetPanel('Budgets of the team '+teamLabel(team),teamBudgets,false,person('team',team)) : '';

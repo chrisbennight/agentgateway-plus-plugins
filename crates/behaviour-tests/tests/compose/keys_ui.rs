@@ -15,7 +15,7 @@ use crate::provider::IdentityProvider;
 use crate::sign_in::{
     PUBLIC, attach_dashboard, browser, keycloak_sign_in, requested, sign_in_with_key, signed_in,
 };
-use crate::{Stack, post, provider, write_file};
+use crate::{Credential, Stack, post, post_with, provider, write_file};
 
 const TAB: &str = "\u{e004}";
 const ENTER: &str = "\u{e007}";
@@ -206,25 +206,59 @@ async fn secret_gone(page: &Browser, secret: &str) {
     assert!(!keeps(page, secret).await, "the page keeps the secret");
 }
 
-/// Stores a charged model request of `user`, as the gateway's checks and reports would.
-fn stored_request(stack: &Stack, number: u32, user: &str, team: &str, cost_nanos: u64) {
-    let team = if team.is_empty() {
-        "NULL".to_owned()
-    } else {
-        format!("'{team}'")
-    };
+/// What the page's own session downloads from `address`.
+async fn downloaded(page: &Browser, address: &str) -> String {
+    let text = page
+        .post(
+            "/execute/async",
+            json!({"script":
+                "const [address, done] = arguments; \
+                 fetch(address).then(answer => answer.text()).then(done);",
+                "args": [address]}),
+        )
+        .await;
+    text.as_str().expect("a file").to_owned()
+}
+
+/// Stores a charged model request of a person without a team, as the gateway's checks and reports
+/// would.
+fn stored_request_without_team(stack: &Stack, user: &str, cost_nanos: u64) {
     stack.sql(&format!(
-        "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, model,
-                                model_group, allowed, status, reason)
-         VALUES (now(), lpad('{number}', 32, 'f'), 'gateway', '{user}', {team}, 'general-chat',
-                 'general-chat', true, 200, 'stored by a test');
+        "INSERT INTO audit_log (recorded_at, request_id, point, user_id, model, model_group,
+                                allowed, status, reason)
+         VALUES (now(), lpad('1', 32, 'f'), 'gateway', '{user}', 'general-chat', 'general-chat',
+                 true, 200, 'stored by a test');
          INSERT INTO charges (request_id, cost_nanos, started_at)
-         VALUES (lpad('{number}', 32, 'f'), {cost_nanos}, now())"
+         VALUES (lpad('1', 32, 'f'), {cost_nanos}, now())"
     ));
 }
 
 async fn rolled_up(stack: &Stack) {
     sql_until(stack, "SELECT count(*) FROM rollup_queue", "0").await;
+}
+
+fn hello() -> Value {
+    json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]})
+}
+
+/// Makes a model request through the gateway with a key's secret, and waits until the key has
+/// `charges` charged requests and they are in the spending totals.
+async fn charged_request(stack: &Stack, gateway: &str, id: &str, secret: &str, charges: u32) {
+    let (status, answer) = post_with(
+        gateway,
+        "/v1/chat/completions",
+        &[Credential::Key(secret)],
+        hello(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    sql_until(
+        stack,
+        &format!("SELECT count(*) FROM charges WHERE user_id = '{id}'"),
+        &charges.to_string(),
+    )
+    .await;
+    rolled_up(stack).await;
 }
 
 async fn theme(page: &Browser, theme: &str) {
@@ -265,13 +299,12 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     // no team; no demo person who may use a model is without one, so pat's request is stored.
     let alice_token = provider.user_token("alice").await;
     let alice = provider.user_id(&alice_token);
-    let chat = json!({"model": "general-chat", "messages": [{"role": "user", "content": "Hi"}]});
-    let (status, answer) = post(&gateway, "/v1/chat/completions", &alice_token, chat).await;
+    let (status, answer) = post(&gateway, "/v1/chat/completions", &alice_token, hello()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     sql_until(&stack, "SELECT count(*) FROM charges", "1").await;
     let pat = format!("{}#pat", alice.rsplit_once('#').expect("an issuer").0);
     stack.sql(&format!("INSERT INTO users (id) VALUES ('{pat}')"));
-    stored_request(&stack, 1, &pat, "", 1_250_000_000);
+    stored_request_without_team(&stack, &pat, 1_250_000_000);
 
     let page = browser(&driver).await;
     page.go(&format!("{PUBLIC}/dashboard")).await;
@@ -319,13 +352,13 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     assert_eq!(me(&admin, &first).await, StatusCode::OK);
 
     // Its own budget and spending, with its team's budget beside them.
-    stored_request(&stack, 2, "key:ci-job", "ml-platform", 2_500_000_000);
-    rolled_up(&stack).await;
+    charged_request(&stack, &gateway, "key:ci-job", &first, 1).await;
     page.screen("keys-people-created", "people", "People and teams")
         .await;
     page.screen("keys-key", "people/key/ci-job", "key:ci-job")
         .await;
-    page.contains("$2.50").await;
+    page.contains("$0.00000585 this month").await;
+    page.contains("$0.00000585 of $5.00").await;
     page.contains("Budgets of this key").await;
     page.contains("Budgets of the team ml-platform").await;
     page.contains("Models, MCP tools").await;
@@ -413,6 +446,20 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     assert_eq!(me(&admin, &first).await, StatusCode::UNAUTHORIZED);
     assert_eq!(me(&admin, &second).await, StatusCode::OK);
 
+    // What the key spends without a team is its own, and no team's.
+    charged_request(&stack, &gateway, "key:ci-job", &second, 2).await;
+    // Opening the page again reads the figures again.
+    page.screen("keys-people-moved", "people", "People and teams")
+        .await;
+    page.screen(
+        "keys-key-personal-spending",
+        "people/key/ci-job",
+        "key:ci-job",
+    )
+    .await;
+    page.contains("$0.0000117 this month").await;
+    page.contains("$0.0000117 of $7.00").await;
+
     // Leaving the page takes the secret with it.
     activate(&page, "[data-key=replace]").await;
     page.dialog("Replace the secret of key:ci-job").await;
@@ -454,7 +501,6 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     for body in [
         json!({"name": "held-job"}),
         json!({"name": "old-job", "team": "research"}),
-        json!({"name": "bot", "team": "ml-platform"}),
     ] {
         api(
             &admin,
@@ -466,6 +512,16 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
         )
         .await;
     }
+    let bot = api(
+        &admin,
+        &erin,
+        "POST",
+        "/keys",
+        Some(json!({"name": "bot", "team": "ml-platform"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let bot = bot["secret"].as_str().expect("a secret").to_owned();
     let held = api(
         &admin,
         &erin,
@@ -485,8 +541,7 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     )
     .await;
     stack.sql("UPDATE users SET expires_at = now() - interval '1 minute' WHERE id = 'key:old-job'");
-    stored_request(&stack, 3, "key:bot", "ml-platform", 500_000_000);
-    rolled_up(&stack).await;
+    charged_request(&stack, &gateway, "key:bot", &bot, 1).await;
     page.screen("keys-people", "people", "People and teams")
         .await;
     for (id, team, state) in [
@@ -571,24 +626,38 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     page.contains("Revoked").await;
     page.screen("keys-spending-team", "spending?by=team", "Spending")
         .await;
-    page.contains("Personal").await;
-    let export = page
-        .post(
-            "/execute/async",
-            json!({"script":
-                "const done = arguments[0]; \
-                 fetch(document.querySelector('main a[download]').getAttribute('href')) \
-                 .then(answer => answer.text()).then(done);",
-                "args": []}),
+    // pat's $1.25 and the request the key made without a team.
+    let personal = page
+        .script(
+            "const row = [...document.querySelectorAll('main tbody tr')] \
+             .find(row => row.cells[1].textContent === 'Personal'); \
+             return row?.cells[3].textContent ?? null;",
+            json!([]),
         )
         .await;
-    let export = export.as_str().expect("the export");
+    assert_eq!(personal, "$1.25000585");
+    let shown = page
+        .script(
+            "return document.querySelector('main a[download]').getAttribute('href')",
+            json!([]),
+        )
+        .await;
+    let export = downloaded(&page, shown.as_str().expect("an address")).await;
     assert!(
         export
             .lines()
             .any(|line| line.split(',').any(|field| field == "Personal")),
         "{export}"
     );
+    let by_key = downloaded(
+        &page,
+        "/api/v1/spending/export?by=user,team&user=key%3Aci-job",
+    )
+    .await;
+    for team in ["Personal", "ml-platform"] {
+        let row = format!("key:ci-job,{team},0.00000585,");
+        assert!(by_key.lines().any(|line| line.contains(&row)), "{by_key}");
+    }
     let teams = api(
         &admin,
         &erin,
@@ -654,7 +723,7 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     page.close().await;
 
     let logs = stack.companion_logs();
-    for secret in [&first, &second, &third, &lead] {
+    for secret in [&first, &second, &third, &bot, &lead] {
         assert!(!logs.contains(secret.as_str()), "a secret in the log");
         assert!(
             !addresses

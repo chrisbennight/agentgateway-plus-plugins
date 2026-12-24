@@ -3,8 +3,8 @@
   "use strict";
   const {api, all, $, esc, status, dialog, secretDialog, go, refresh, notify, teamLabel, permissionSets} = window.dashboard;
   const encode = encodeURIComponent;
-  // A key made here is `key:<name>`. An id with a `#` names a key of the gateway's own
-  // configuration, which is not managed here.
+  // A key is `key:<name>`. An id with a `#` is the record an earlier release kept of a key listed
+  // in the gateway's configuration. Such a key no longer works and has nothing to manage.
   const name = id => /^key:[^#]+$/.test(id) ? id.slice(4) : null;
   const periods = {'':'Default budgets', hour:'Hour', day:'Day', week:'Week', month:'Month', custom:'Custom'};
   const roles = {viewer:'Viewer: reads everything, changes nothing', finance_viewer:'Finance viewer: reads spending and prices',
