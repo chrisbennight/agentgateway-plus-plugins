@@ -106,14 +106,14 @@ be free, and 3100 for the tools. No model account or GPU is needed.
 ### 1. Get the release
 
 ```sh
-git clone --branch v1.2.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
+git clone --branch v2.0.0 --depth 1 https://github.com/chrisbennight/agentgateway-plus-plugins.git
 cd agentgateway-plus-plugins
 cp .env.example .env
-export AGW_PLUS_COMPANION_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@sha256:718e547cf10f9453b3185cab8b6226eaf64306cf29b0480612ddf56acb9adab0
-export AGW_PLUS_CEDAR_PDP_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp@sha256:0a3b21e1a5f6eb40e9379753705210e2d478618945e1ee2067d652ecbc0a9520
+export AGW_PLUS_COMPANION_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/companion@sha256:adda236948141cc045f99c164c790ca4343e59c8ed8c0121e00ca5198c6288f6
+export AGW_PLUS_CEDAR_PDP_IMAGE=ghcr.io/chrisbennight/agentgateway-plus-plugins/cedar-pdp@sha256:b1032033c24c04d6e3e3bc1b7980e3d2b521be6d5086338958c5f123a3159f19
 ```
 
-The image digests come from the [v1.2.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v1.2.0);
+The image digests come from the [v2.0.0 release](https://github.com/chrisbennight/agentgateway-plus-plugins/releases/tag/v2.0.0);
 [verify their signatures](RELEASING.md#verify-a-release) first if you like. To build the two services
 from source instead, leave out the two `export` lines here, and
 `--file compose.yaml --file deploy/compose/published-images.yaml` below.
@@ -251,7 +251,7 @@ Models and tools have a gateway each, with the same companion service. More in t
 
 ## Status
 
-- **v1.2.0**, released December 2026. The two service images are signed, with build provenance and a
+- **v2.0.0**, released December 2026. The two service images are signed, with build provenance and a
   software bill of materials, and tested against [agentgateway v1.8.1](deploy/agentgateway.image).
 - **New, with one maintainer.** agentgateway ships a minor release every few weeks, sometimes with
   breaking changes. Follow the [upgrade checks](docs/upgrading-agentgateway.md) before you change its
