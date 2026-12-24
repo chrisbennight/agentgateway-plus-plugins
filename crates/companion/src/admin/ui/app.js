@@ -28,6 +28,13 @@
   // A team that is really called that is written apart, as the spending export writes it.
   const teamLabel = team => team == null ? 'Personal' :
     /^personal( \(team\))*$/i.test(team) ? team + ' (team)' : team;
+  // Every field where someone types a team name checks it here, so nobody names a team what
+  // having none is called. A team of that name from an identity provider still works.
+  function checkTeamName(name) {
+    if (name.trim().toLowerCase() === 'personal') {
+      throw new Error('“Personal” means no team, so it cannot be typed as a team name.');
+    }
+  }
   // What stops a key. A revoked key is only that: nothing else about it matters again.
   function keyStops(key) {
     if (key.revoked_at) return [['critical','Revoked']];
@@ -125,8 +132,11 @@
     arrival = message;
     location.hash = hash;
   }
+  // A form over the page. None opens over another dialog, so a form that is slow to arrive takes
+  // neither a secret nor what someone has typed since: it is then built aside, where its caller can
+  // still set it up, and the page says it was not opened.
   function dialog(title, fields, action, save, tone = 'primary') {
-    const modal = $('#dialog');
+    const modal = $('dialog[open]') ? document.createElement('dialog') : $('#dialog');
     modal.innerHTML = `<form><h2 id="dialog-title">${esc(title)}</h2>${fields}
       <p role="alert"></p><div class="actions"><button type="button" class="btn">Cancel</button>
       <button type="submit" class="btn ${tone}">${esc(action)}</button></div></form>`;
@@ -140,10 +150,11 @@
       try {
         const page = location.hash;
         const answer = await save(new FormData(form));
-        // Null: what `save` showed, such as a new secret, stays.
-        if (answer === null || !form.isConnected) return;
-        const message = answer || 'Saved.';
+        if (!form.isConnected) return;
         modal.close();
+        // Null: `save` has shown what comes next, such as a new secret.
+        if (answer === null) return;
+        const message = answer || 'Saved.';
         if (location.hash !== page) { arrival = message; return; }
         refresh();
         notify(message);
@@ -151,16 +162,24 @@
         $('[role=alert]',form).textContent = error.message;
       } finally { button.disabled = false; }
     };
-    modal.showModal();
+    if (modal.isConnected) modal.showModal();
+    else notify(title + ' was not opened over another dialog.');
     return modal;
   }
 
-  // A key's secret, shown this once. It is held only by this field, which closing the dialog
-  // empties and removes: it goes into no address, browser storage or log. `closed` runs when the
-  // person closes the dialog, and not when they leave the page behind it.
+  // A key's secret, shown this once, in a dialog of its own. No form and no late answer opens
+  // over it, replaces it or closes it: only the person does, or leaving the dashboard. A secret
+  // that arrives meanwhile waits its turn. It is held only by the field, which closing empties
+  // and removes: it goes into no address, browser storage or log.
+  const secrets = [];
   function secretDialog(title, secret, closed) {
-    const modal = $('#dialog');
-    modal.innerHTML = `<div class="stack"><h2 id="dialog-title">${esc(title)}</h2>
+    secrets.push({title, secret, closed});
+    if (secrets.length === 1) showSecret();
+  }
+  function showSecret() {
+    const {title, secret} = secrets[0];
+    const modal = $('#secret-dialog');
+    modal.innerHTML = `<div class="stack"><h2 id="secret-title">${esc(title)}</h2>
       <p>Copy the secret now and keep it safe. It is shown once and cannot be shown again.</p>
       <label class="field">Secret<input class="input secret" readonly autocomplete="off" spellcheck="false"></label>
       <p role="status"></p>
@@ -168,11 +187,11 @@
       <button type="button" class="btn primary" data-done>Done</button></div></div>`;
     const field = $('input', modal);
     field.value = secret;
-    const page = location.hash;
     modal.addEventListener('close', () => {
       field.value = '';
       modal.replaceChildren();
-      if (location.hash === page) closed();
+      secrets.shift()?.closed();
+      if (secrets.length) showSecret();
     }, {once: true});
     $('[data-copy]', modal).onclick = async () => {
       const note = $('[role=status]', modal);
@@ -185,7 +204,7 @@
       }
     };
     $('[data-done]', modal).onclick = () => modal.close();
-    if (!modal.open) modal.showModal();
+    modal.showModal();
     field.focus();
     field.select();
   }
@@ -246,7 +265,7 @@
   window.dashboard = Object.freeze({
     register: screen => screens.set(screen.path, screen),
     api, all, $, esc, money, count, icon, status, meterFluid, hbars, pageHeader, table, dialog, notify, refresh,
-    go, secretDialog, teamLabel, keyState, keyWords, permissionSets,
+    go, secretDialog, teamLabel, checkTeamName, keyState, keyWords, permissionSets,
   });
   if (!$('#csrf').value) { location.replace('/dashboard'); return; }
   $('#skip').onclick = event => { event.preventDefault(); $('#main').focus(); };
@@ -259,9 +278,12 @@
   matchMedia('(prefers-color-scheme:dark)').addEventListener('change', theme);
   theme();
   addEventListener('hashchange', () => { refresh(); notify(arrival); arrival = ''; });
-  // A page kept for the back button must not keep a dialog, which may hold a secret.
+  // A page kept for the back button must keep no secret and no dialog.
   addEventListener('pagehide', () => {
-    for (const field of $('#dialog').querySelectorAll('input')) field.value = '';
+    secrets.length = 0;
+    for (const field of document.querySelectorAll('dialog input')) field.value = '';
+    $('#secret-dialog').replaceChildren();
+    $('#secret-dialog').close();
     $('#dialog').close();
     $('#dialog').replaceChildren();
   });

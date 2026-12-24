@@ -296,7 +296,8 @@ still in flight), version checks on edits, export and import.
   used and reset time; sort and filter by owner kind, percentage used and period.
 - **BUD-2** Warn at configurable thresholds (for example 80% and 100%) in the dashboard and as
   metrics an alerting system can read.
-- **BUD-3** Team leads see their teams' budgets and their members' budgets, read-only.
+- **BUD-3** Team leads see their teams' budgets, and which members are near a limit, read-only.
+  A member's own budget also covers spending outside the lead's team, so its amounts are not shown.
 
 ### 3.5 Spending and reporting
 
@@ -444,9 +445,10 @@ spending, the audit log and the change history name them the same way.
 - **KEY-1** An identity's id is permanent, is never used again and does not contain its team:
   `issuer#subject` for a person and `key:<name>` for a key. An identity is in at most one team
   and may be in none. "Personal" is only what an identity without a team is called, on screen and
-  in the CSV exports of spending. It is never stored and no team of that name is made for it. A
-  team that is really called "Personal" is written with " (team)" after its name there, so the
-  two stay apart.
+  in the CSV exports of spending. It is never stored and no team of that name is made for it, and
+  the dashboard refuses it, in any case, where someone types a team's name. A team that is really
+  called "Personal", as an identity provider may name one, is written with " (team)" after its
+  name there, so the two stay apart.
 - **KEY-2** An admin creates a key with a name and, optionally, a team, an organization, roles
   for access policies and an expiry, and says what it may reach: models (yes unless turned off)
   and tools (no unless turned on). A team can be created before anyone uses it.
@@ -468,7 +470,8 @@ spending, the audit log and the change history name them the same way.
   history, in logs, in errors or in what is kept to answer a repeated request.
 - **KEY-8** The dashboard manages keys and teams. An admin creates them, and on a key's page
   moves it, limits it, changes its access, replaces its secret, blocks and revokes it. A new
-  secret is shown once and is gone when the page is left. A key's page and the lists of keys, team
+  secret is shown once, in a dialog that nothing else opens over, replaces or closes: it stays
+  until the person closes it or leaves the dashboard. A key's page and the lists of keys, team
   members, budgets and spending by individual say whether a key is active, blocked, expired or
   revoked, to those who may read it. A person's team and role come from
   the identity provider and cannot be changed in the dashboard.

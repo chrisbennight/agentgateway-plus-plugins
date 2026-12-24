@@ -1687,9 +1687,10 @@ from this address. Sign out ends the session at both instances.
   budgets beside them. A key's page also changes it (see [API keys](#api-keys)) and says what a
   full admin key can do. A person's page says their team and role come from the identity
   provider; the team shown is that of their latest request. A new secret is shown once, in a
-  dialog that is emptied when it closes or the page is left.
+  dialog of its own that stays until you close it or leave the dashboard.
 - Keys are shown as active, blocked, expired or revoked. Someone without a team is shown as
-  "Personal"; a team really called that is written "Personal (team)".
+  "Personal"; a team really called that is written "Personal (team)". The dashboard does not take
+  "Personal" as a team name you type.
 - Team leads see their teams, the people observed in retained activity and the keys in those
   teams. A warning shows when a member's own budget reaches 80% without disclosing the limit or
   individual spending outside those teams.

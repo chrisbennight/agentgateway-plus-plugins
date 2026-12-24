@@ -1,7 +1,7 @@
 // Operations pages share the dashboard's authenticated API and navigation.
 (() => {
   'use strict';
-  const {register, api, $, esc, status, pageHeader, table, dialog, notify, refresh, count, teamLabel, permissionSets} = window.dashboard;
+  const {register, api, $, esc, status, pageHeader, table, dialog, notify, refresh, count, teamLabel, checkTeamName, permissionSets} = window.dashboard;
   const roles = ['admin','viewer'];
   const admin = me => me.roles.includes('admin');
   const text = value => esc(value ?? '—');
@@ -329,6 +329,7 @@
         const body = Object.fromEntries(form);
         if (body.teams) body.teams = body.teams.split('\n').filter(Boolean);
         else delete body.teams;
+        body.teams?.forEach(checkTeamName);
         if (!body.team_claim) delete body.team_claim;
         await api('/role-mappings',{method:'POST',body});
         return 'Role mapping added.';
@@ -341,7 +342,7 @@
       const html = pageHeader('Access','Roles come from identity provider claims.',
         admin(me)?button('Add role mapping','add','','primary'):'') +
         table('Role mappings',['Issuer','Claim','Value','Role','Teams',...actions],mappings.items.map((m,i)=>[
-          text(m.issuer),text(m.claim),text(m.value),text(m.role),m.team_claim?'Claim '+text(m.team_claim):m.teams?.map(esc).join('<br>')||'—',
+          text(m.issuer),text(m.claim),text(m.value),text(m.role),m.team_claim?'Claim '+text(m.team_claim):m.teams?.map(t=>esc(teamLabel(t))).join('<br>')||'—',
           ...(admin(me)?[button('Remove','remove',i)]:[])
         ])) +
         table('Agent permissions',['Agent','Issuer','Subject','Permission sets',...actions],agents.items.map((a,i)=>[

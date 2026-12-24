@@ -28,12 +28,17 @@
   function settingsFields(key) {
     const kind = key.dashboard_role ? 'role' : key.permission_sets?.length ? 'sets' : '';
     const sets = [...new Set([...permissionSets, ...(key.permission_sets || [])])];
+    // A role with a line break, or of only spaces, cannot be a line of the roles field. Editing
+    // the field would rewrite it and change what access policies match, so it is then read-only.
+    const unlisted = (key.roles || []).some(role => /[\r\n]/.test(role) || !role.trim());
     return `<fieldset class="choices"><legend>What it may reach</legend>
         ${box('model_access', 'on', 'Models', key.model_access ?? true)}
         ${box('tool_access', 'on', 'MCP tools', key.tool_access)}</fieldset>
       <label class="field">Expires (UTC, optional)<input class="input" type="datetime-local" name="expires_at" value="${esc(key.expires_at?.slice(0, 16) || '')}"></label>
-      <label class="field">Roles for access policies (optional, one per line)<textarea class="input" name="roles" aria-describedby="roles-hint">${esc((key.roles || []).join('\n'))}</textarea></label>
-      <p class="hint" id="roles-hint">Names your access policies can match, exactly as written. They give no dashboard or admin access.</p>
+      <label class="field">Roles for access policies (optional, one per line)<textarea class="input" name="roles" aria-describedby="roles-hint" ${unlisted ? 'readonly' : ''}>${esc((key.roles || []).join('\n'))}</textarea></label>
+      <p class="hint" id="roles-hint">${unlisted
+        ? 'A role of this key holds a line break or only spaces, which this field cannot keep. Change its roles through the API.'
+        : 'Names your access policies can match, exactly as written. They give no dashboard or admin access.'}</p>
       <fieldset class="choices"><legend>Admin access</legend>
         <label class="field">Kind of access<select class="input" name="admin_kind">${options({'':'None', role:'Dashboard role', sets:'Limited admin permissions'}, kind)}</select></label>
         <div class="choices-part" data-kind="role">
@@ -82,14 +87,14 @@
   // A date and time field holds no zone; this one is read as UTC.
   const utc = value => value.length === 16 ? value + ':00Z' : value + 'Z';
 
-  // Shows the secret of an answer, unless the person has left the page that asked for it, or has
-  // closed that form and opened another dialog, which may hold another secret. Returns null, which
-  // leaves the dialog as it is.
-  function issued(answer, asked, title, done, made) {
-    const lost = why => notify(`${made} ${why} before its secret arrived; replace the secret to get one.`);
-    if (location.hash !== asked.page) lost('You left the page');
-    else if (!asked.form.isConnected && $('#dialog').open) lost('You opened another dialog');
-    else secretDialog(title, answer.secret, done);
+  // Shows the secret of an answer, wherever the person is by then: it cannot be asked for again.
+  // Closing it moves the page on only if they are still on the page that asked, with no form open
+  // that moving would close. Returns null, which closes the form that asked.
+  function issued(answer, page, title, made, next) {
+    secretDialog(title, answer.secret, () => {
+      if (location.hash === page && !$('#dialog').open) next();
+      notify(made);
+    });
     return null;
   }
 
@@ -109,7 +114,7 @@
         <p class="hint">A budget set here replaces the default budgets. More can be added on the key’s page.</p></fieldset>
       ${settingsFields({})}`,
       'Create key', async data => {
-        const asked = {page: location.hash, form: $('form', modal)};
+        const page = location.hash;
         const body = {name: data.get('name'), team: data.get('team') || null, ...read(data)};
         if (data.get('expires_at')) body.expires_at = utc(data.get('expires_at'));
         if (data.get('period')) {
@@ -118,8 +123,9 @@
           body.budgets = [budget];
         }
         const key = await api('/keys', {method: 'POST', body});
-        return issued(key, asked, 'Secret of ' + key.id,
-          () => go('#/people/key/' + encode(key.name), 'Created ' + key.id + '.'), `Created ${key.id}.`);
+        const made = `Created ${key.id}.`;
+        return issued(key, page, 'Secret of ' + key.id, made,
+          () => go('#/people/key/' + encode(key.name), made));
       });
     bindAccess(modal);
     const period = $('[name=period]', modal);
@@ -152,9 +158,9 @@
       const body = {};
       for (const field of ['model_access', 'tool_access', 'dashboard_role'])
         if (next[field] !== key[field]) body[field] = next[field];
-      // Compared with what the field was filled with, so that roles nobody touched are not sent.
-      if (!same([...next.roles].sort(), lines(key.roles.join('\n')).sort()))
-        body.roles = next.roles.length ? next.roles : null;
+      // Sent only when the field was changed. The field holds line endings its own way, so what it
+      // holds now is compared with what it held, not with the key's roles.
+      if (roles.value !== roles.defaultValue) body.roles = next.roles.length ? next.roles : null;
       if (!same([...next.permission_sets].sort(), [...key.permission_sets].sort()))
         body.permission_sets = next.permission_sets.length ? next.permission_sets : null;
       const expires = data.get('expires_at');
@@ -164,6 +170,7 @@
       return `Changed ${key.id}.`;
     });
     bindAccess(modal);
+    const roles = $('[name=roles]', modal);
   }
 
   function replace(key) {
@@ -172,13 +179,12 @@
       <label class="field">The old secret stops<select class="input" name="when">${options({now:'At once', later:'At a chosen time'}, 'now')}</select></label>
       <div class="choices-part" data-later><label class="field">Stops at (UTC)<input class="input" type="datetime-local" name="ends_at" required></label></div>`,
       'Replace secret', async data => {
-        const asked = {page: location.hash, form: $('form', modal)};
+        const page = location.hash;
         const body = {version: key.version};
         if (data.get('when') === 'later') body.old_secret_ends_at = utc(data.get('ends_at'));
         const answer = await api(`/keys/${encode(key.name)}/secret`, {method: 'POST', body});
-        return issued(answer, asked, 'New secret of ' + key.id,
-          () => { refresh(); notify('Replaced the secret of ' + key.id + '.'); },
-          `Replaced the secret of ${key.id}.`);
+        return issued(answer, page, 'New secret of ' + key.id,
+          `Replaced the secret of ${key.id}.`, refresh);
       });
     const when = $('[name=when]', modal);
     when.onchange = () => show($('[data-later]', modal), when.value === 'later');
