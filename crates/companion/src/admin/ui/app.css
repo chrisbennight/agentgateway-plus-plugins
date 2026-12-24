@@ -598,6 +598,16 @@ dialog .actions { display: flex; flex-wrap: wrap; gap: var(--sp-8); justify-cont
 .certificate .figure { overflow-wrap: anywhere; }
 .hbar-list .name { white-space: normal; overflow-wrap: anywhere; }
 
+/* Grouped choices in a form, and parts of a form that show only when chosen. */
+.choices { border: 1px solid var(--border); border-radius: var(--radius-panel); padding: var(--sp-16); margin: 0; display: grid; gap: var(--sp-12); min-width: 0; }
+.choices legend { font-weight: 600; padding: 0 var(--sp-4); }
+.choices-part, .stack { display: grid; gap: var(--sp-12); min-width: 0; }
+.hint { color: var(--text-2); font-size: var(--fs-12); }
+.input.secret { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: var(--fs-14); }
+.states { display: flex; flex-wrap: wrap; gap: var(--sp-12); margin-bottom: var(--sp-16); }
+.meter-row .vals .btn { margin-left: var(--sp-4); }
+.panel > dl.facts + p { margin-top: var(--sp-12); }
+
 .catalog-evidence { overflow-wrap: anywhere; white-space: pre-wrap; }
 [data-rate] { border: 1px solid var(--control-border); border-radius: var(--radius-panel); min-width: 0; }
 [data-rate] .field { margin-bottom: var(--sp-8); }

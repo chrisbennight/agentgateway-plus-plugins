@@ -170,11 +170,11 @@ learn them; use only these.
 | State | Lamp shape | Words |
 |---|---|---|
 | Good | Filled circle with a tick | Approved, Allowed, Healthy, Active, Applied, Match, Complete, In effect, Granted |
-| Warning | Filled triangle with "!" | Near limit, No rate, Incomplete, Lost reports, Dropped, Partly unpriced |
-| Critical | Filled stop octagon with a cross | Used up, Refused, Blocked, Failing, Not allowed |
+| Warning | Filled triangle with "!" | Near limit, No rate, Incomplete, Lost reports, Dropped, Partly unpriced, Full admin |
+| Critical | Filled stop octagon with a cross | Used up, Refused, Blocked, Revoked, Failing, Not allowed |
 | Scheduled | Filled calendar with a clock | Scheduled, Starts *date* |
 | Pending | Filled hourglass | Pending approval, Pending review, Past date |
-| Neutral | Filled circle with a dash | Disabled, Not granted |
+| Neutral | Filled circle with a dash | Disabled, Not granted, Expired |
 
 Rules:
 

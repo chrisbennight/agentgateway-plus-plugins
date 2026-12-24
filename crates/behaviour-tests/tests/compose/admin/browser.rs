@@ -211,6 +211,12 @@ impl Browser {
         let bytes = Base64::decode_vec(image.as_str().expect("image")).expect("base64 screenshot");
         std::fs::write(output.join(format!("{name}.png")), bytes)
             .expect("save dashboard screenshot");
+        self.assert_accessible(name).await;
+    }
+
+    /// The accessibility check alone, for a page that must not be pictured.
+    pub(crate) async fn assert_accessible(&self, name: &str) {
+        let root = crate::repository();
         // The browser test pins axe-core in its lockfile. Send that script unchanged.
         if self
             .script("return typeof axe === 'undefined'", json!([]))

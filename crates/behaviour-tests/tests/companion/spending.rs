@@ -731,6 +731,102 @@ async fn a_charge_shows_in_the_spending_report_within_ten_seconds() {
     );
 }
 
+/// Spending is reported by individual, whether a person or an API key, and by team. In the export
+/// an individual without a team is "Personal", never merged with a team that is called that. The
+/// decisions are stored as the gateway's checks would store them.
+#[tokio::test(flavor = "multi_thread")]
+async fn spending_names_each_individual_and_the_export_labels_no_team_personal() {
+    let database = Database::migrated().await;
+    price(&database).await;
+    let issuer = TokenIssuer::start().await.expect("issuer");
+    let person = "https://issuer.example#pat";
+    for (index, user, team) in [
+        (1, "key:solo", "NULL"),
+        (2, "key:ci", "'Personal'"),
+        (3, person, "NULL"),
+    ] {
+        database
+            .execute(&format!(
+                "INSERT INTO audit_log (recorded_at, request_id, point, user_id, team_id, model,
+                                        model_group, allowed, status, reason)
+                 VALUES (now() - interval '1 minute', '{request}', 'gateway', '{user}', {team},
+                         'model-a', 'group-a', true, 200, 'test');
+                 INSERT INTO audit_log (recorded_at, request_id, point, server_label, team_id,
+                                        allowed, status, reason)
+                 VALUES (now() - interval '1 minute', '{request}', 'server', 'a-primary', {team},
+                         true, 200, 'test')",
+                request = id(index)
+            ))
+            .await;
+    }
+    let reports: Vec<Report> = (1..=3).map(report).collect();
+    charge(
+        &database.pool,
+        &PriceCatalog::default(),
+        &reports,
+        &Zone::utc(),
+    )
+    .await
+    .expect("charged");
+    roll_up_all(&database, 1).await;
+    let instance =
+        Instance::start(config_with(&database.url, &scoped_settings(&issuer)), &[]).await;
+    let admin = token(&issuer, "ada", json!({"roles": ["gateway-admin"]}));
+    let window = format!("from={}", rfc3339(now() - 2 * 86_400));
+    let column = |report: &Value, name: &str| {
+        let mut values: Vec<Value> = report["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item[name].clone())
+            .collect();
+        values.sort_by_key(Value::to_string);
+        values
+    };
+
+    let (status, report) = get(&instance, &admin, &format!("/spending?by=user&{window}")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(
+        column(&report, "user"),
+        [json!(person), json!("key:ci"), json!("key:solo")]
+    );
+    // The API says there is no team; the label is only for people reading.
+    let (status, report) = get(&instance, &admin, &format!("/spending?by=team&{window}")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(column(&report, "team"), [json!("Personal"), Value::Null]);
+
+    for path in ["/spending/export?by=team", "/spending/export?by=user,team"] {
+        let (status, csv) = get_text(&instance, &admin, &format!("{path}&{window}")).await;
+        assert_eq!(status, StatusCode::OK, "{csv}");
+        let mut lines = csv.lines();
+        let team = lines
+            .next()
+            .expect("a header")
+            .split(',')
+            .position(|name| name == "team")
+            .expect("a team column");
+        let mut rows: Vec<(&str, &str)> = lines
+            .map(|line| {
+                let fields: Vec<&str> = line.split(',').collect();
+                (if team == 2 { fields[1] } else { "" }, fields[team])
+            })
+            .collect();
+        rows.sort_unstable();
+        if team == 2 {
+            assert_eq!(
+                rows,
+                [
+                    (person, "Personal"),
+                    ("key:ci", "Personal (team)"),
+                    ("key:solo", "Personal")
+                ]
+            );
+        } else {
+            assert_eq!(rows, [("", "Personal"), ("", "Personal (team)")]);
+        }
+    }
+}
+
 /// The admin interface's settings with the scoped roles: a team lead of the named team `t1`, a
 /// team lead of the teams in the person's `team` claim, a finance viewer and a developer.
 fn scoped_settings(issuer: &TokenIssuer) -> String {

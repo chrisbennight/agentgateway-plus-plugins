@@ -300,7 +300,7 @@ still in flight), version checks on edits, export and import.
 
 ### 3.5 Spending and reporting
 
-- **SPD-1** Spending by user, team, organization, model, route and model group, over any time
+- **SPD-1** Spending by individual (a person or an API key), team, organization, model, route and model group, over any time
   range kept, grouped by hour (within the detail window), day, week or month, in the dashboard,
   the admin API and the MCP interface.
 - **SPD-2** Totals match the ledger exactly, and each figure within the detail window can be
@@ -442,7 +442,10 @@ spending, the audit log and the change history name them the same way.
 
 - **KEY-1** An identity's id is permanent, is never used again and does not contain its team:
   `issuer#subject` for a person and `key:<name>` for a key. An identity is in at most one team
-  and may be in none. "Personal" is only what an identity without a team is called on screen.
+  and may be in none. "Personal" is only what an identity without a team is called, on screen and
+  in the CSV exports of spending. It is never stored and no team of that name is made for it. A
+  team that is really called "Personal" is written with " (team)" after its name there, so the
+  two stay apart.
 - **KEY-2** An admin creates a key with a name and, optionally, a team, an organization, roles
   for access policies and an expiry, and says what it may reach: models (yes unless turned off)
   and tools (no unless turned on). A team can be created before anyone uses it.
@@ -462,6 +465,11 @@ spending, the audit log and the change history name them the same way.
   else: it can approve its own proposals and create further admin keys.
 - **KEY-7** Every change to a key or team is recorded with who made it. No secret appears in the
   history, in logs, in errors or in what is kept to answer a repeated request.
+- **KEY-8** The dashboard manages keys and teams. An admin creates them, and on a key's page
+  moves it, limits it, changes its access, replaces its secret, blocks and revokes it. A new
+  secret is shown once and is gone when the page is left. Wherever keys are listed, the dashboard
+  says whether each is active, blocked, expired or revoked. A person's team and role come from
+  the identity provider and cannot be changed in the dashboard.
 
 A key that may use models works for model requests, and one that may use tools for MCP requests.
 
@@ -475,7 +483,7 @@ Screens and the tasks each serves.
 | **Overview** | This period's spending, top teams and models, and items needing attention: unpriced usage, completeness warnings, pending price proposals, failing sources, models pending approval, pending tool reviews, budgets over a threshold, lost-report alerts. | PA-2, PA-5, TL-1 |
 | **Spending** | Spending by user, team, organization, model, route and group over time, with drill-down and CSV export. | PA-2, TL-1, FV-1 |
 | **Budgets** | Every budget with use and reset time; create, change and remove; defaults for new owners; export and import. | PA-3, TL-2 |
-| **People and teams** | Users, teams and organizations; each with budgets, spending, recent requests and block control. | PA-12, TL-2, TL-3 |
+| **People and teams** | People, API keys, teams and organizations; each with budgets, spending, recent requests and block control. A person's or key's page shows its team's budgets beside its own. New teams and keys, and every change to a key, start here. | PA-12, TL-2, TL-3, KEY-8 |
 | **Models** | Registry, routes and groups, approval status, completeness warnings, models requested but not registered. | PA-4, PA-13 |
 | **Prices** | Prices per route in effect now, scheduled changes, and per route its rates, tiers, history and source; a date picker shows prices on a past date. | PA-4, PA-7, FV-2, FV-3, DV-1 |
 | **Price proposals** | Pending proposals with rate-by-rate differences, source and evidence; approve, schedule or reject, also one's own proposals; bulk approval. | PA-6, AG-2 |
