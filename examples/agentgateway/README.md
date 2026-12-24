@@ -118,9 +118,8 @@ pins what the deployment relies on, and an agentgateway upgrade checks it again 
   a group with token exchange. A key that the access rules permit a model there gets 400
   `token_required` when agentgateway tries the exchange; with the example Cedar rules, that is a key
   of the team `ml-platform` for the premium model and a key with the role `researcher` for the KServe
-  model. The model list follows the access rules, so it names those models for such a key. To hide a
-  model from keys and refuse it with 403 instead, add
-  `when { principal has kind && principal.kind == "person" }` to its rules.
+  model. The example rules leave both models out of such a key's model list, with an `unless` line to
+  remove where a server takes no token.
 - **API keys and uploads.** agentgateway cannot tell whether a key is known before it calls the
   gateway check, so it sends the check the body of a transcription or image edit whose key starts
   like a real one, up to 16 MiB. The companion looks the key up before it parses the body and
@@ -158,7 +157,7 @@ In 1.x a model request's API key was an entry in this gateway's file, and stood 
 
 **While the companion and the gateway file are of different versions, requests to model servers are refused**, also those of people who sign in. An older companion refuses every server check from the new file, and this companion refuses every server check from an older file. Plan an interruption, and make the [MCP changes](#mcp-listener) in it too:
 
-1. In your Cedar schema, add `kind?: String,` to `entity User`, and reload the policy service. The new policy service does not start without it. Change policies that name `apikey:<team>`, which stood for a team's keys: name the key, `key:<name>`, or write `principal in Team::"<team>"` with `when { principal has kind && principal.kind == "key" }`. Without that condition the rule also covers the people in the team.
+1. In your Cedar schema, add `kind?: String,` to `entity User`, and upgrade the policy service to this release. The new one does not start without the line, and an older one does not tell the rules whether a caller is a key. Change policies that name `apikey:<team>`, which stood for a team's keys: name the key, `key:<name>`, or write `principal in Team::"<team>"` with `when { principal has kind && principal.kind == "key" }`. Without that condition the rule also covers the people in the team.
 2. Upgrade both companion instances.
 3. Replace the gateway file, or make the changes below to your own.
 4. Create a key for each program that used one, with its team, and give it to the program. Programs keep sending it in `x-api-key`. A key's budgets and blocks are those of the user `key:<name>`.

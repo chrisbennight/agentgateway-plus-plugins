@@ -649,18 +649,27 @@ async fn a_key_works_for_every_model_api_and_reaches_nothing_past_the_first_chec
     );
 
     // What each may use, by the example policies.
+    // Its role would let this key run the KServe model, and `platform`'s team the premium one,
+    // but their servers need a token, so neither list names them.
     let general: Vec<String> = GENERAL.map(str::to_owned).to_vec();
-    let mut researcher = general.clone();
-    researcher.push("fraud-detector".to_owned());
-    researcher.sort();
-    assert_eq!(deployment.models(&key).await, researcher);
+    assert_eq!(deployment.models(&key).await, general);
     let platform = deployment
         .key(json!({"name": "platform", "team": "ml-platform"}))
         .await;
-    let mut premium = general;
-    premium.push("frontier-large".to_owned());
-    premium.sort();
-    assert_eq!(deployment.models(&platform).await, premium);
+    assert_eq!(deployment.models(&platform).await, general);
+    // A person of the same team, who has a token, is shown it.
+    let person = deployment.person("max", Some("ml-platform"));
+    let request = deployment
+        .gateway()
+        .client()
+        .get(deployment.url("/v1/models"));
+    let (status, body) = send(request.bearer_auth(&person)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names = body["data"].as_array().expect("a list");
+    assert!(
+        names.iter().any(|model| model["id"] == "frontier-large"),
+        "{body}"
+    );
 
     // The premium server needs the caller's own token.
     let request = deployment.post("/v1/chat/completions", chat_body("frontier-large"));
@@ -850,7 +859,7 @@ async fn ended(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>, since: I
 
 /// A revoked, expired or blocked key, and a key of a blocked team, is refused by both instances
 /// from the next request, and recorded by its id. Its open voice session is ended too, as is one
-/// of a key moved to another team.
+/// of a key moved to another team or given other roles.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_key_is_refused_by_both_instances_at_once() {
     let deployment = Deployment::start(Setup {
@@ -866,6 +875,9 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
     let expiring = deployment.key(json!({"name": "expiring"})).await;
     let moved = deployment
         .key(json!({"name": "moved", "team": "red"}))
+        .await;
+    let reroled = deployment
+        .key(json!({"name": "reroled", "roles": ["researcher"]}))
         .await;
 
     let chat = |at: usize, key: &str| {
@@ -909,6 +921,7 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
     let mut teamed_voice = open(&teamed).await;
     let mut expiring_voice = open(&expiring).await;
     let mut moved_voice = open(&moved).await;
+    let mut reroled_voice = open(&reroled).await;
 
     deployment
         .admin(Method::POST, "/keys/revoked/revoke", json!({"version": 1}))
@@ -949,9 +962,18 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
             json!({"version": 1, "team": "blue"}),
         )
         .await;
+    assert_eq!(ended(&mut moved_voice, Instant::now()).await, "key_changed");
+
+    deployment
+        .admin(
+            Method::PATCH,
+            "/keys/reroled",
+            json!({"version": 1, "roles": []}),
+        )
+        .await;
     assert_eq!(
-        ended(&mut moved_voice, Instant::now()).await,
-        "budget_changed"
+        ended(&mut reroled_voice, Instant::now()).await,
+        "key_changed"
     );
 
     deployment
@@ -989,9 +1011,11 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
         let why = "SELECT count(*) FROM audit_log WHERE reason = $1";
         assert_eq!(deployment.count(why, reason).await, 3, "{reason}");
     }
-    assert_eq!(deployment.count(records, "key:moved").await, 1);
+    for id in ["key:moved", "key:reroled"] {
+        assert_eq!(deployment.count(records, id).await, 1, "{id}");
+    }
     let database = deployment.whole_database().await;
-    for key in [&revoked, &blocked, &teamed, &expiring, &moved] {
+    for key in [&revoked, &blocked, &teamed, &expiring, &moved, &reroled] {
         assert_absent(&database, key, "the database, its audit log included");
     }
 }

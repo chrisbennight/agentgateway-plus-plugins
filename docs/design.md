@@ -76,7 +76,7 @@ listed in that README against the pinned image.
 | Token type check | agentgateway reads the verified token's type from its header with a CEL expression and sends it, with the token's claims, to the companion service's route check. The route check keeps a list of accepted token types per issuer and refuses any other type with 401. The default list is `at+jwt` and `application/at+jwt` (access tokens, RFC 9068), so by default a token of another type, or with no type, is refused (tested with both accepted types, `JWT`, and no type). An issuer that sets no type can be configured to accept tokens without one. An `authorization` rule cannot do this at the listener: it runs after `extAuthz` there (checked by hand), and it would also have to let API-key requests through. |
 | Users, teams, and organizations | The companion service creates them from token claims when first seen, each once even when first requests arrive together, with the default budgets for new ones. A blocked user or team is refused with 403 from its next request. API keys are users too, each in one team or in none ([Identities and API keys](#identities-and-api-keys)). |
 | API keys | The companion service makes, stores and checks every API key, for model and MCP requests alike ([Identities and API keys](#identities-and-api-keys)). agentgateway passes a key to the first check unverified and takes the caller from its answer ([Passing an API key's identity through the gateway](#passing-an-api-keys-identity-through-the-gateway)). agentgateway's own API keys are not used. |
-| Sign-in | Access tokens are checked by agentgateway at the listener, before the gateway check: `jwtAuth` in `optional` mode reading `Authorization: Bearer`. API keys, sent in `x-api-key`, are checked by the companion service in the gateway check. agentgateway refuses an invalid token with 401; the gateway check refuses with 401 a request with neither a verified access token nor a key that may use models, or with both (see [How a request flows](#how-a-request-flows)). |
+| Sign-in | Access tokens are checked by agentgateway at the listener, before the gateway check: `jwtAuth` in `optional` mode reading `Authorization: Bearer`. API keys, sent in `x-api-key`, are checked by the companion service in the gateway check. agentgateway refuses an invalid token with 401; the gateway check refuses with 401 a request with neither a verified access token nor a key that signs its caller in, or with both, and with 403 a key that is blocked or may not use models (see [How a request flows](#how-a-request-flows)). |
 | Cedar model access | The companion service queries the Cedar policy service on every route check and every server attempt. |
 | Audit log | The companion service records every decision before responding. |
 | Dollar budgets | The companion service checks every budget that applies before each server attempt and charges each request afterward from the usage counts in agentgateway's report (see [Budgets](#budgets)). |
@@ -162,8 +162,9 @@ again. See the [Keycloak setup](../examples/keycloak/README.md#separate-api-audi
    database (see [Identities and API keys](#identities-and-api-keys)), and refuses with 401 a
    request with neither a verified token nor a key, one with both (a caller signs in one way per
    request, so whose identity and budget count is never ambiguous), a token whose type its issuer
-   is not configured to accept, or a key that is unknown, revoked, expired or not allowed to use
-   models (tested), so no request reaches a policy check, a budget, or a model without sign-in. A
+   is not configured to accept, or a key that is unknown, revoked or expired. A key that is blocked
+   or may not use models gets 403 (tested). So no request reaches a policy check, a budget, or a
+   model without sign-in. A
    credential header that signs nobody in is counted in the metrics but not recorded, so someone
    guessing keys cannot fill the audit log. The companion asks the Cedar policy service one
    AuthZEN question (the user or key; an action read from the path; the model and its group) and

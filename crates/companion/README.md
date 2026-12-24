@@ -209,7 +209,9 @@ upstream connection, before each response request, after each completion and onc
 all sessions. A response can carry spending over the limit. Its completion is returned and the
 session closes with an audit record. A session also closes when its user or team is blocked, or its
 API key is revoked, blocked, expired or no longer allowed to use models. A changed budget
-assignment or period, or a key moved to another team or organization, requires reconnecting.
+assignment or period requires reconnecting, and so does a key moved to another team or
+organization or given other roles. A change to the policy files or to the model's group applies
+from the next session.
 Replacing a key's secret does not close a session opened with the earlier secret; revoke the key to
 end it. The session ends after `max_seconds` even if it still has budget. A refusal includes an
 error event with the reason and, if the budget was spent, when it resets.
