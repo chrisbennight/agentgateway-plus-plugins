@@ -9,19 +9,22 @@
 //! subject is the exchanged token's, unless the test has told the issuer to refuse every exchange.
 //!
 //! It describes itself with authorization server metadata (RFC 8414) at [`METADATA_PATH`],
-//! naming only what it really serves: its key set, its token endpoint, and the token exchange
-//! grant. It has no authorization endpoint, so it cannot sign a person in. It accepts any client
-//! registration at [`REGISTRATION_PATH`].
+//! naming only what it really serves: its key set, its token and authorization endpoints, and the
+//! grants below. It accepts any client registration at [`REGISTRATION_PATH`].
+//!
+//! It signs a person in without asking anything: [`AUTHORIZATION_PATH`] answers at once with a
+//! code, and [`TOKEN_PATH`] gives a token of [`SIGNED_IN_USER`] for it.
 //!
 //! The signing keys are generated fresh in memory for each issuer and never written anywhere.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -38,6 +41,12 @@ pub const JWKS_PATH: &str = "/.well-known/jwks.json";
 
 /// The path of the token endpoint, which answers token exchange requests.
 pub const TOKEN_PATH: &str = "/token";
+
+/// The path to which a client sends a person to sign in.
+pub const AUTHORIZATION_PATH: &str = "/authorize";
+
+/// The `sub` and `team` claims of the token a sign-in ends with.
+pub const SIGNED_IN_USER: (&str, &str) = ("dave", "support");
 
 /// The path at which the issuer publishes its authorization server metadata (RFC 8414), which an
 /// MCP client reads after finding the issuer in a resource's protected resource metadata.
@@ -156,7 +165,8 @@ impl TokenIssuer {
             _task: AbortOnDrop(tokio::spawn(async move {
                 let app = Router::new()
                     .route(JWKS_PATH, get(serve_key_set))
-                    .route(TOKEN_PATH, post(exchange_token))
+                    .route(TOKEN_PATH, post(issue_token))
+                    .route(AUTHORIZATION_PATH, get(sign_in))
                     .route(METADATA_PATH, get(serve_metadata))
                     .route(REGISTRATION_PATH, post(register_client))
                     .with_state(state);
@@ -359,10 +369,38 @@ async fn serve_metadata(State(endpoint): State<EndpointState>) -> Response {
         "issuer": issuer,
         "jwks_uri": format!("{issuer}{JWKS_PATH}"),
         "token_endpoint": format!("{issuer}{TOKEN_PATH}"),
-        "grant_types_supported": [TOKEN_EXCHANGE_GRANT],
-        "response_types_supported": [],
+        "authorization_endpoint": format!("{issuer}{AUTHORIZATION_PATH}"),
+        "grant_types_supported": [TOKEN_EXCHANGE_GRANT, "authorization_code"],
+        "response_types_supported": ["code"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
     }))
     .into_response()
+}
+
+/// The code every sign-in gives.
+const SIGN_IN_CODE: &str = "signed-in";
+
+/// Signs a person in at once: sends them back to the client with a code.
+async fn sign_in(uri: Uri) -> Response {
+    let query = form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
+    match query.into_owned().find(|(name, _)| name == "redirect_uri") {
+        Some((_, back)) => Redirect::to(&format!("{back}?code={SIGN_IN_CODE}")).into_response(),
+        None => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+/// The token for a code from [`sign_in`], for the resource the client names (RFC 8707).
+fn redeem_code(endpoint: &EndpointState, form: &HashMap<String, String>) -> Option<Response> {
+    if form.get("code")? != SIGN_IN_CODE {
+        return None;
+    }
+    let (user, team) = SIGNED_IN_USER;
+    let mut claims = standard_claims(&endpoint.issuer, form.get("resource")?, user);
+    claims["team"] = json!(team);
+    let token = mint_with(&endpoint.keys, Some(ACCESS_TOKEN_TYPE), &claims).ok()?;
+    let answer = json!({"access_token": token, "token_type": "Bearer"});
+    Some(Json(answer).into_response())
 }
 
 /// Accepts any client registration.
@@ -392,6 +430,18 @@ async fn serve_key_set(State(endpoint): State<EndpointState>) -> Response {
         Json(keys),
     )
         .into_response()
+}
+
+/// Answers with a token for a sign-in's code, or for another token.
+async fn issue_token(state: State<EndpointState>, body: Bytes) -> Response {
+    let form: HashMap<String, String> = form_urlencoded::parse(&body).into_owned().collect();
+    if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
+        return redeem_code(&state, &form).unwrap_or_else(|| {
+            let error = json!({"error": "invalid_grant"});
+            (StatusCode::BAD_REQUEST, Json(error)).into_response()
+        });
+    }
+    exchange_token(state, body).await
 }
 
 /// Answers an RFC 8693 token exchange: records the request and, if it is a well-formed token

@@ -2290,17 +2290,20 @@ async fn decisions(
 }
 
 async fn tool_access(State(state): State<AdminState>, RawQuery(raw): RawQuery) -> Response {
-    let parameters = answer!(query(raw, &["user", "team", "server", "tool"]));
-    let caller = answer!(caller_of(&parameters));
-    let (Some(server), Some(tool)) = (parameters.get("server"), parameters.get("tool")) else {
+    let parameters = answer!(query(raw, &["user", "server", "tool"]));
+    let parameter = |name: &str| parameters.get(name);
+    let (Some(user), Some(server), Some(tool)) =
+        (parameter("user"), parameter("server"), parameter("tool"))
+    else {
         return error(
             StatusCode::BAD_REQUEST,
             "invalid",
-            "name the server, and the tool without the server's name before it",
+            "name the user, the server, and the tool without the server's name before it",
         );
     };
+    let user = answer!(store::checked_id(user).map_err(failed));
     let (pool, settings) = (&state.pool, &state.tool_reviews);
-    match tool_access::explain(pool, &state.policy, settings, &caller, server, tool).await {
+    match tool_access::explain(pool, &state.policy, settings, user, server, tool).await {
         Ok(answer) => ok(answer),
         Err(error) => failed(error),
     }

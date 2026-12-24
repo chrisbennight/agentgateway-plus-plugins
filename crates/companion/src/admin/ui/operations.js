@@ -102,21 +102,21 @@
 
   register({path:'tool-access',title:'Tool access',icon:'search',group:'Operations',roles,
     async render({query}) {
-      const asked = ['server','tool'].every(name=>query.get(name)) && ['user','team'].some(name=>query.get(name));
-      let answer = '<p>Name a person or an API key (key:team#name), or a team for its keys without a name, and one tool. Leave the server’s name out of the tool’s name.</p>';
+      const asked = ['user','server','tool'].every(name=>query.get(name));
+      let answer = '<p>Name a person or an API key (key:name), and one tool. Leave the server’s name out of the tool’s name.</p>';
       if (asked) {
         const r = await api('/tool-access?'+query);
         const c = r.caller;
         answer = `<section class="panel"><p>${r.visible ? status('good','Not hidden') : status('critical','Hidden')} ${text(r.explanation)}</p></section>` +
           table('What each check says',['Check','Answer'],[
-            ['Caller',`Team ${text(c.team)}, organization ${text(c.organization)}, roles ${text(c.roles.join(', ')||null)}, as in the latest MCP request at ${time(c.seen_at)}`],
+            ['Caller',`Team ${text(c.team)}, organization ${text(c.organization)}, roles ${text(c.roles.join(', ')||null)}, ${c.seen_at ? 'as in the latest MCP request at '+time(c.seen_at) : 'as the key\'s record says now'}`],
             ['Blocked',text(r.blocked||'No')],
             ['Policy',(r.policy.allowed?'Allows it':'Does not allow it')+' · '+text(r.policy.reason)+' · Version '+text(r.policy.version)],
             ['Tool review',text(r.review||'Does not hide it')]
           ]);
       }
       const html = pageHeader('Tool access','Why a caller sees or does not see a tool.') +
-        filters('tool-access',query,[['user','User ID'],['team','Team (API keys)'],['server','Server'],['tool','Tool']]) + answer;
+        filters('tool-access',query,[['user','User ID'],['server','Server'],['tool','Tool']]) + answer;
       return {html,bind(root){bindSearch(root,'tool-access');}};
     }
   });

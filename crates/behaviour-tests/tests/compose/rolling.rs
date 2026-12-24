@@ -23,7 +23,7 @@ use crate::mcp_client::McpClient;
 use crate::slow_writes::Watch;
 use crate::{
     API_KEY_TEAM, COMPANIONS, Credential, EXAMPLE_API_KEY, Stack, client, made_up_api_key,
-    provider, write_config,
+    provider, provider::IdentityProvider, write_config,
 };
 
 /// Clients sending requests at the same time.
@@ -34,8 +34,11 @@ const CLIENTS: usize = 4;
 /// whose connection failed have passed (see "Restarting and upgrading").
 const BACK_IN_ROTATION: Duration = Duration::from_secs(10);
 
-/// The MCP demo's published API key (examples/mcp/README.md).
-const MCP_DEMO_KEY: &str = "agw-plus-demo-tools-key";
+/// The MCP demo's gateway, and an API key that may use tools there.
+struct Tools {
+    gateway: String,
+    key: String,
+}
 
 /// A tool of the demo's memory server that only reads.
 const TOOL: &str = "demo-memory_read_graph";
@@ -59,7 +62,7 @@ struct Outcome {
 impl Traffic {
     /// Model requests through `gateway`, and tool lists and calls through `tools`, the MCP
     /// gateway, if there is one.
-    fn start(gateway: &str, key: &str, tools: Option<&str>) -> Self {
+    fn start(gateway: &str, key: &str, tools: Option<Tools>) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let mut clients: Vec<_> = (0..CLIENTS)
             .map(|client_index| {
@@ -110,7 +113,7 @@ impl Traffic {
             })
             .collect();
         if let Some(tools) = tools {
-            clients.push(tokio::spawn(use_tools(tools.to_owned(), running.clone())));
+            clients.push(tokio::spawn(use_tools(tools, running.clone())));
         }
         Self { running, clients }
     }
@@ -130,11 +133,10 @@ impl Traffic {
     }
 }
 
-/// Lists the tools of the MCP gateway at `gateway` and calls one, over and over, until `running`
-/// is false.
-async fn use_tools(gateway: String, running: Arc<AtomicBool>) -> Outcome {
+/// Lists the tools of the MCP gateway and calls one, over and over, until `running` is false.
+async fn use_tools(Tools { gateway, key }: Tools, running: Arc<AtomicBool>) -> Outcome {
     let mut tools = McpClient::at(client(), format!("http://{gateway}/mcp"), None);
-    tools.api_key = Some(MCP_DEMO_KEY.to_owned());
+    tools.api_key = Some(key);
     let mut outcome = Outcome::default();
     while running.load(Ordering::Relaxed) {
         let list = tools.list_tools().await;
@@ -192,9 +194,9 @@ fn step(what: &str) {
     eprintln!("{} {what}", now());
 }
 
-/// Starts the MCP demo's gateway and its memory server beside the stack, and returns the
-/// gateway's address. None with the Navikt provider, whose stack has no MCP demo.
-fn start_tools(stack: &Stack) -> Option<String> {
+/// Starts the MCP demo's gateway and its memory server beside the stack, and has an admin create
+/// an API key that may use tools. None with the Navikt provider, whose stack has no MCP demo.
+async fn start_tools(stack: &Stack) -> Option<Tools> {
     if provider::use_navikt() {
         return None;
     }
@@ -206,7 +208,26 @@ fn start_tools(stack: &Stack) -> Option<String> {
         "agentgateway-mcp",
         "memory-mcp",
     ]);
-    Some(stack.published("agentgateway-mcp", "3000"))
+    let admin = IdentityProvider::discover(stack)
+        .await
+        .admin_token("erin")
+        .await;
+    let created = client()
+        .post(format!(
+            "http://{}/api/v1/keys",
+            stack.published("agentgateway", "9200")
+        ))
+        .bearer_auth(admin)
+        .json(&json!({"name": "rolling-tools", "team": API_KEY_TEAM, "tool_access": true}))
+        .send()
+        .await
+        .expect("the admin API");
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value = created.json().await.expect("JSON");
+    Some(Tools {
+        gateway: stack.published("agentgateway-mcp", "3000"),
+        key: created["secret"].as_str().expect("the secret").to_owned(),
+    })
 }
 
 /// Starts the stack with a made-up API key in the team `support`, which has no budget, and
@@ -364,8 +385,9 @@ async fn a_rolling_restart_refuses_no_request() {
     let mut stack = Stack::new("restart");
     let (gateway, key) = start(&mut stack);
     let _watch = Watch::start(&stack);
-    let tools = start_tools(&stack);
-    let traffic = Traffic::start(&gateway, &key, tools.as_deref());
+    let tools = start_tools(&stack).await;
+    let with_tools = tools.is_some();
+    let traffic = Traffic::start(&gateway, &key, tools);
     tokio::time::sleep(Duration::from_secs(5)).await;
     for instance in COMPANIONS {
         step(&format!("restarting {instance}"));
@@ -382,7 +404,7 @@ async fn a_rolling_restart_refuses_no_request() {
     }
     let outcome = traffic.stop().await;
     assert_nothing_refused_and_everything_counted_once(&stack, &outcome).await;
-    if tools.is_some() {
+    if with_tools {
         assert_tools_were_used_and_checked_once(&stack, &outcome);
     }
 }

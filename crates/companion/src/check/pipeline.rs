@@ -54,12 +54,12 @@ impl Refusal {
 
     /// No verified access token or API key, or one that cannot be used.
     pub fn sign_in(reason: &str) -> Self {
-        let mut refusal = Self::new(
-            401,
-            "unauthenticated",
-            "Sign in with an access token or an API key.",
-            reason,
-        );
+        Self::credential("Sign in with an access token or an API key.", reason)
+    }
+
+    /// A credential that cannot be used; `message` tells the caller why.
+    pub fn credential(message: &str, reason: &str) -> Self {
+        let mut refusal = Self::new(401, "unauthenticated", message, reason);
         refusal
             .headers
             .push(("www-authenticate".to_owned(), "Bearer".to_owned()));

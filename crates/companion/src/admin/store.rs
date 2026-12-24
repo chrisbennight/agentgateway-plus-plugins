@@ -1167,7 +1167,7 @@ pub async fn search_decisions(
     }
     let category = "CASE
         WHEN a.reason LIKE 'budget % is used up' THEN 'budget'
-        WHEN a.reason IN ('the user is blocked','the team is blocked') THEN 'blocked'
+        WHEN a.reason IN ('the user is blocked','the team is blocked','the API key is blocked') THEN 'blocked'
         WHEN a.reason = 'the model is pending approval' THEN 'model not approved'
         WHEN a.reason LIKE 'the tool is awaiting review%' OR a.reason='the current tool definition is not approved' THEN 'unreviewed tool'
         WHEN a.reason = 'the tool is rejected in review' THEN 'rejected tool'

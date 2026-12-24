@@ -54,12 +54,18 @@ async fn pages_from_one_server_are_decided_like_the_first() {
 /// server, hides nothing: the names are taken as the server's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_prefix_setting_hides_no_tool() {
-    let key = random_hex();
+    let key = new_key();
     let mut setup = with_support_key(&key);
     setup
         .gateway
         .push(("      prefixMode: always\n", String::new()));
-    let slice = Slice::configured(Transport::Stateless, setup).await;
+    let transports = (Transport::Stateless, Transport::Stateless);
+    let only_tickets = |config: &str| {
+        let (before, rest) = config.split_once("      - name: docs\n").expect("docs");
+        let (_, tickets) = rest.split_once("      - name: tickets\n").expect("tickets");
+        format!("{before}      - name: tickets\n{tickets}")
+    };
+    let slice = Slice::start_set_up(transports, setup, only_tickets).await;
     let mut bot = slice.with_key(&key, None);
     assert_eq!(bot.list_tools().await.tool_names(), ["close", "read"]);
     let read = bot.call_tool("read", json!({"id": "T-1"})).await;

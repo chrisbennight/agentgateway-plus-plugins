@@ -219,12 +219,44 @@ async fn official_clients_go_on_after_calling_a_stopped_server() {
     .await;
 }
 
+/// A person signs in with a client that knows only the MCP address. The gateway passes its first
+/// request on to the route check, whose refusal leads the client to the sign-in.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node.js and `npm ci --ignore-scripts` in crates/behaviour-tests/mcp-clients"]
+async fn the_official_client_signs_in_from_the_mcp_address_alone() {
+    let slice = Slice::start(Transport::Dual).await;
+    let output = Command::new("node")
+        .args(["sign-in.mjs", &slice.gateway.url(""), RESOURCE])
+        .args([
+            slice.issuer.issuer(),
+            format!("http://127.0.0.1:{}", slice.issuer.port()),
+        ])
+        .current_dir(programs())
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run the client");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let seen: Value = serde_json::from_str(printed.lines().last().expect("a line")).expect("JSON");
+    assert_eq!(
+        seen,
+        json!({"tools": ["docs_search", "tickets_close", "tickets_read"],
+               "read": slice.tickets.result_text("read")})
+    );
+}
+
 /// The official clients accept the gateway's own answer to discovery, so they connect and use the
 /// other server while one answers 404.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Node.js and `npm ci --ignore-scripts` in crates/behaviour-tests/mcp-clients"]
 async fn official_clients_connect_while_a_server_answers_404() {
-    let slice = failures::newest_only_slice(&random_hex()).await;
+    let slice = failures::newest_only_slice(&new_key()).await;
     slice
         .docs
         .fail(Some(Failure::Refuses(StatusCode::NOT_FOUND)));

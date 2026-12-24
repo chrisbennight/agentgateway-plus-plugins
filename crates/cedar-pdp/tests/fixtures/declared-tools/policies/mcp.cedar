@@ -18,7 +18,7 @@ permit (
 // a single key: the one named "ticket-digest" of the reports team may read tickets.
 @id("mcp-tickets-read-ticket-digest")
 permit (
-  principal == User::"key:reports#ticket-digest",
+  principal == User::"key:ticket-digest",
   action == Action::"tickets/read",
   resource == McpServer::"tickets"
 );

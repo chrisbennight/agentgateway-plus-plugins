@@ -143,17 +143,17 @@ orders, and the Terraform registry.
 docker compose --file compose.yaml --file deploy/compose/published-images.yaml --profile mcp up --wait
 ```
 
-With Python 3.10 or later, this program lists the tools and calls one or more on each server, with
-the demo's API key:
+With Python 3.10 or later, this program lists the tools and calls one or more on each server. It
+opens Keycloak in your browser: sign in as `dave` with the password `dave-demo-password`.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install mcp==2.4.0
-.venv/bin/python examples/mcp/connect.py --key agw-plus-demo-tools-key
+.venv/bin/python examples/mcp/connect.py
 ```
 
 The [MCP demo guide](examples/mcp/README.md) shows how to connect Claude Code, Codex and other
-clients to `http://127.0.0.1:3100/mcp`, sign in as a person and add a server of your own, and what a
+clients to `http://127.0.0.1:3100/mcp`, use an API key and add a server of your own, and what a
 refused agent reads.
 
 ### Look around and stop

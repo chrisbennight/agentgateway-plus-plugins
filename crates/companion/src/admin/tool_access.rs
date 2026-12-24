@@ -4,22 +4,23 @@
 //! a tool list and a call ask, with the same functions and in the same order: whether the caller
 //! is blocked, what the policy says, and whether review withholds the tool. Nothing is recorded.
 
-use deadpool_postgres::Pool;
+use deadpool_postgres::{Client, Pool};
 use serde_json::{Value, json};
 
-use super::store::{Caller, StoreError};
-use crate::check::identity::{self, CallerKind};
+use super::store::StoreError;
+use crate::check::identity::{Api, Caller, CallerKind, key_caller};
 use crate::check::policy::ConfiguredPolicy;
 use crate::config::ToolReviewSettings;
+use crate::keys;
 use crate::mcp::reviews::{self, Withheld};
 use crate::mcp::{MAX_NAME_BYTES, storable_name};
 
-/// Whether `caller` sees `tool` of `server` in a tool list now, and what each check says.
+/// Whether the caller with the id `user` sees `tool` of `server` in a tool list now, and what each check says.
 pub async fn explain(
     pool: &Pool,
     policy: &ConfiguredPolicy,
     settings: &ToolReviewSettings,
-    caller: &Caller,
+    user: &str,
     server: &str,
     tool: &str,
 ) -> Result<Value, StoreError> {
@@ -29,62 +30,31 @@ pub async fn explain(
              bytes and no zero character."
         )));
     }
-    let (column, id) = match caller {
-        Caller::User(id) => ("user_id", id),
-        // A team stands for its API keys without a name: people and named keys are asked about by
-        // their own ids.
-        Caller::Team(id) => (
-            "caller_kind = 'api_key' AND user_id IS NULL AND team_id",
-            id,
-        ),
+    let key = keys::by_id(pool, user).await?;
+    let client = pool.get().await?;
+    let (identity, seen_at, refusal) = match key {
+        Some(key) => {
+            let (caller, refusal) = key_caller(key, Api::Mcp);
+            (caller, None, refusal)
+        }
+        None => {
+            let (caller, seen_at) = last_request(&client, user).await?;
+            (caller, Some(seen_at), None)
+        }
     };
-    // Only records of requests count: that of an answer to a slow list can come after a newer
-    // request, and every list has a request.
-    let (identity, seen_at, listed) = {
-        let client = pool.get().await?;
-        let last = client
-            .query_opt(
-                &format!(
-                    "SELECT caller_kind, user_id, team_id, org_id, roles::text,
-                            to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
-                     FROM audit_log
-                     WHERE {column} = $1 AND point = 'mcp'
-                       AND caller_kind IS NOT NULL
-                     ORDER BY id DESC LIMIT 1"
-                ),
-                &[id],
-            )
-            .await?
-            .ok_or(StoreError::NotFound(
-                "No MCP request of this caller is recorded, so its team and roles are not known.",
-            ))?;
-        let roles: Option<String> = last.try_get(4)?;
-        let identity = identity::Caller {
-            kind: match last.try_get(0)? {
-                "api_key" => CallerKind::ApiKey,
-                _ => CallerKind::Token,
-            },
-            user: last.try_get(1)?,
-            team: last.try_get(2)?,
-            org: last.try_get(3)?,
-            roles: roles
-                .map(|roles| serde_json::from_str(&roles))
-                .transpose()?
-                .unwrap_or_default(),
-        };
-        let listed: bool = client
-            .query_one(
-                "SELECT EXISTS (SELECT FROM mcp_tool_reviews WHERE server = $1 AND tool = $2)",
-                &[&server, &tool],
-            )
-            .await?
-            .try_get(0)?;
-        (identity, last.try_get::<_, String>(5)?, listed)
-    };
-
-    let blocked = crate::callers::standing(pool, &identity)
+    let listed: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT FROM mcp_tool_reviews WHERE server = $1 AND tool = $2)",
+            &[&server, &tool],
+        )
         .await?
-        .refusal()
+        .try_get(0)?;
+    drop(client);
+
+    let standing = crate::callers::standing(pool, &identity).await?;
+    // The key itself is checked before its team is, so its own refusal is the one the caller gets.
+    let blocked = refusal
+        .or_else(|| standing.refusal())
         .map(|refusal| refusal.reason);
     let listings = policy
         .list_tools(&identity, &[(server.to_owned(), tool.to_owned())])
@@ -107,8 +77,9 @@ pub async fn explain(
             "The policy allows it, but the tool waits for approval in review.".to_owned()
         }
         (None, true, None) => {
-            "Nothing hides the tool. The caller sees it if the server offers it on the address \
-             that the caller uses. The client may have to ask for the tool list again."
+            "Neither the policy nor review hides the tool. The caller sees it if the server offers \
+             it and the gateway's file offers the server to this caller: a server's `condition` \
+             can leave out callers with a key. The client may have to ask for the tool list again."
                 .to_owned()
         }
     };
@@ -138,4 +109,37 @@ pub async fn explain(
         "review": withheld.map(Withheld::reason),
         "recorded": listed,
     }))
+}
+
+/// The person `user` as in their latest recorded MCP request, and the time of that request. What
+/// a token says of a caller is known only from their requests. A recorded key without a record of
+/// its own is one that an earlier release read from the gateway's file. It no longer works.
+async fn last_request(client: &Client, user: &str) -> Result<(Caller, String), StoreError> {
+    // Only records of requests count: that of an answer to a slow list can come after a newer
+    // request, and every list has a request.
+    let last = client
+        .query_opt(
+            "SELECT user_id, team_id, org_id, roles::text,
+                    to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+             FROM audit_log
+             WHERE user_id = $1 AND point = 'mcp' AND caller_kind = 'token'
+             ORDER BY id DESC LIMIT 1",
+            &[&user],
+        )
+        .await?
+        .ok_or(StoreError::NotFound(
+            "No MCP request of this caller is recorded, so its team and roles are not known.",
+        ))?;
+    let roles: Option<String> = last.try_get(3)?;
+    let caller = Caller {
+        kind: CallerKind::Token,
+        user: last.try_get(0)?,
+        team: last.try_get(1)?,
+        org: last.try_get(2)?,
+        roles: roles
+            .map(|roles| serde_json::from_str(&roles))
+            .transpose()?
+            .unwrap_or_default(),
+    };
+    Ok((caller, last.try_get(4)?))
 }

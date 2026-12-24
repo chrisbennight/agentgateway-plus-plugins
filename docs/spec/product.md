@@ -340,10 +340,15 @@ still in flight), version checks on edits, export and import.
 ### 3.6 Audit and refusals
 
 The audit log keeps its current guarantees: every decision recorded before the caller is
-answered, and records that cannot be edited or deleted for six months.
+answered, and records that cannot be edited or deleted for six months. These MCP requests write
+no record: one without a credential, with an unknown key or with two keys, so that strangers cannot
+fill the log; one whose key could not be looked up; and one that only connects and is accepted.
+The companion's metrics count the refused ones. A token that is expired or not genuine is refused
+by the gateway itself, without a record or a count in the companion.
 
 - **AUD-1** Search decisions by caller, team, model, MCP server or tool, outcome, refusal reason
-  and time range, with paging.
+  and time range, with paging. An MCP request refused for its credential is recorded without its
+  server and tool, so a search by server or tool does not find it.
 - **AUD-2** Open one request and see every decision for it in order, with policy version and
   budgets read, and, within the detail window, its charge and price version.
 - **AUD-3** A refusals view groups refusals by reason (policy, budget, model not approved,
@@ -456,8 +461,8 @@ spending, the audit log and the change history name them the same way.
 - **KEY-7** Every change to a key or team is recorded with who made it. No secret appears in the
   history, in logs, in errors or in what is kept to answer a repeated request.
 
-The gateway does not yet accept the keys managed here on model or tool requests: it accepts the
-keys listed in its own configuration.
+A key that may use tools works for MCP requests. Model requests do not yet accept the keys managed
+here: they accept the keys listed in the gateway's own configuration.
 
 ## 4. The dashboard
 
@@ -521,7 +526,9 @@ with the design artwork). The design review must fix two known weaknesses before
 ### Uptime
 
 - **NFR-6** Two companion instances serve checks, the admin API, the MCP interface and the
-  dashboard. Restarting or upgrading one at a time refuses no requests (as today).
+  dashboard. Restarting or upgrading one at a time refuses no requests (as today). The only
+  exception is the upgrade from 1.x to the next major version: MCP requests, also those of people
+  who sign in, are refused until both the companion and the gateway file are changed.
 - **NFR-7** Data changes (prices, models, groups, budgets, roles, permissions) need no restart and
   apply on every instance within about a second.
 - **NFR-8** A failing price source, roll-up job or charging problem never affects request checks.

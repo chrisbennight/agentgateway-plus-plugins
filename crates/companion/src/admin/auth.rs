@@ -59,8 +59,8 @@ use crate::check::identity::{Access, Api, Caller, CallerKind, MAX_IDENTITY_BYTES
 use crate::config::{AdminIssuer, AdminRole, Config};
 use crate::keys::{Found, KEY_PREFIX};
 
-/// The header an API key is sent in. `Authorization: Bearer` works too.
-pub const KEY_HEADER: &str = "x-api-key";
+/// The header an API key is sent in, as for models and tools. `Authorization: Bearer` works too.
+pub(crate) use crate::check::identity::KEY_HEADER;
 
 /// Clock difference allowed when checking `exp` and `nbf`.
 pub const LEEWAY_SECONDS: u64 = 30;

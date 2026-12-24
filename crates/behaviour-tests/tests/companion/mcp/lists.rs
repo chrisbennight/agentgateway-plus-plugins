@@ -173,16 +173,9 @@ async fn a_server_whose_list_is_too_large_is_left_out() {
 /// tools in the audit log.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
-    let (named, unnamed) = ("throwaway-named-key", "throwaway-team-key");
+    let named = new_key();
     let setup = Setup {
-        sign_in: "mcp_api_keys = true",
-        gateway: vec![(
-            NO_KEYS,
-            keys(&[
-                (named, json!({"team": "reports", "name": "ticket-digest"})),
-                (unnamed, json!({"team": "reports"})),
-            ]),
-        )],
+        keys: vec![(named.clone(), "ticket-digest", "reports")],
         ..Setup::default()
     };
     let slice = Slice::configured(Transport::Stateless, setup).await;
@@ -201,16 +194,11 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
         let mut client = McpClient::stateless(&slice.gateway, Some(&token));
         client.list_tools().await.result();
         let user = slice.audit().await.pop().and_then(|row| row.user);
-        users.push(Caller::User(user.expect("a user")));
+        users.push(user.expect("a user"));
     }
     let [dave, alice] = [&users[0], &users[1]];
-    for key in [unnamed, named] {
-        let mut client = slice.with_key(key, None);
-        client.list_tools().await.result();
-    }
-    let digest = Caller::User("key:reports#ticket-digest".to_owned());
-    let reports = Caller::Team("reports".to_owned());
-    let ask = async |caller: &Caller, server: &str, tool: &str, mode: ReviewMode| {
+    let digest = "key:ticket-digest";
+    let ask = async |caller: &str, server: &str, tool: &str, mode: ReviewMode| {
         let settings = ToolReviewSettings {
             mode: Some(mode),
             ..Default::default()
@@ -242,11 +230,40 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
     explained(alice, "tickets", "read", record, policy_says).await;
     explained(dave, "tickets", "delete", record, policy_says).await;
     explained(dave, "nowhere", "read", record, policy_says).await;
-    // A key with a name is a caller of its own, and the team stands for the others.
-    let seen = ask(&digest, "tickets", "read", record).await;
+    // A key is a caller of its own. What its record says counts, before it is ever used and after
+    // it moves.
+    let seen = ask(digest, "tickets", "read", record).await;
     assert_eq!(seen["visible"], true, "{seen}");
-    explained(&digest, "tickets", "close", record, policy_says).await;
-    explained(&reports, "tickets", "read", record, policy_says).await;
+    assert_eq!(seen["caller"]["seen_at"], Value::Null);
+    explained(digest, "tickets", "close", record, policy_says).await;
+    let mut client = slice.with_key(&named, None);
+    client.list_tools().await.result();
+    slice
+        .database
+        .execute("INSERT INTO teams (id) VALUES ('moved')")
+        .await;
+    slice
+        .database
+        .execute("UPDATE users SET team_id = 'moved' WHERE id = 'key:ticket-digest'")
+        .await;
+    let seen = ask(digest, "tickets", "read", record).await;
+    assert_eq!(seen["caller"]["team"], "moved", "{seen}");
+    for (change, why) in [
+        ("tool_access = false", "the API key may not use tools"),
+        ("blocked = true", "the API key is blocked"),
+        ("expires_at = now()", "the API key has expired"),
+        ("revoked_at = now()", "the API key is revoked"),
+    ] {
+        let change = format!("UPDATE users SET {change} WHERE id = 'key:ticket-digest'");
+        slice.database.execute(&change).await;
+        explained(digest, "tickets", "read", record, why).await;
+    }
+    // Unblocking the team would not help a revoked key, so the key's own refusal is named.
+    slice
+        .database
+        .execute("UPDATE teams SET blocked = true WHERE id = 'moved'")
+        .await;
+    explained(digest, "tickets", "read", record, "the API key is revoked").await;
     let waits = "waits for approval";
     explained(dave, "tickets", "read", ReviewMode::Require, waits).await;
     slice
@@ -278,13 +295,31 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
         let answer = explain(pool, &policy, &tool_reviews, dave, "docs", &unusable).await;
         assert!(matches!(answer, Err(StoreError::Invalid(_))));
     }
-    let nobody = Caller::User("https://issuer.example#nobody".to_owned());
-    let unknown = explain(pool, &policy, &tool_reviews, &nobody, "docs", "search").await;
+    let nobody = "https://issuer.example#nobody";
+    let unknown = explain(pool, &policy, &tool_reviews, nobody, "docs", "search").await;
     assert!(matches!(unknown, Err(StoreError::NotFound(_))));
+    // A key of an earlier release, which is known only from old records, no longer works.
+    slice
+        .database
+        .execute(
+            "INSERT INTO audit_log (recorded_at, point, caller_kind, user_id, team_id, allowed, status, reason)
+             VALUES (now(), 'mcp', 'api_key', 'key:support#old', 'support', true, 200, 'allowed')",
+        )
+        .await;
+    let old = explain(
+        pool,
+        &policy,
+        &tool_reviews,
+        "key:support#old",
+        "tickets",
+        "read",
+    )
+    .await;
+    assert!(matches!(old, Err(StoreError::NotFound(_))));
     // Asking records nothing.
-    assert_eq!(slice.audit().await.len(), 8);
+    assert_eq!(slice.audit().await.len(), 7);
 
-    let history = decisions_of_caller(pool, dave, None, i64::MAX, 10)
+    let history = decisions_of_caller(pool, &Caller::User(dave.clone()), None, i64::MAX, 10)
         .await
         .expect("history");
     assert_eq!(history[0]["point"], "mcp_list");
@@ -300,7 +335,7 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
     };
     let lists = search(&[("server", "tickets")]).await;
     let lists = lists["items"].as_array().expect("decisions").iter();
-    assert_eq!(lists.filter(|row| row["point"] == "mcp_list").count(), 4);
+    assert_eq!(lists.filter(|row| row["point"] == "mcp_list").count(), 3);
     let none = search(&[("server", "ticket")]).await;
     assert_eq!(none["items"], json!([]));
     // A hidden tool is no refusal.
@@ -313,10 +348,9 @@ async fn an_admin_finds_out_why_a_caller_does_not_see_a_tool() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_tool_list_refused_for_a_busy_audit_log_is_logged_and_counted() {
     use companion::audit::{AuditLog, writer_pool};
+    use companion::check::input::json_to_struct;
     use companion::mcp::wire::{ExtMcp, McpResponse, Outcome};
-    use companion::mcp::{CLAIMS_ENTRY, McpHook, Records, TOKEN_TYPE_ENTRY};
-    use envoy_types::pb::google::protobuf::value::Kind;
-    use envoy_types::pb::google::protobuf::{Struct, Value as ProtoValue};
+    use companion::mcp::{IDENTITY_ENTRY, McpHook, Records};
 
     let database = Database::migrated().await;
     let policy = PolicyService::start().await;
@@ -336,7 +370,6 @@ async fn a_tool_list_refused_for_a_busy_audit_log_is_logged_and_counted() {
     assert!(busy.iter().all(Result::is_ok), "connections");
     let metrics = Arc::new(companion::metrics::Metrics::default());
     let hook = McpHook {
-        sign_in: companion::check::identity::SignInRule::from_config(&settings),
         standing: Records {
             pool: database.pool.clone(),
             reviews: ToolReviewSettings::default(),
@@ -347,26 +380,9 @@ async fn a_tool_list_refused_for_a_busy_audit_log_is_logged_and_counted() {
         metrics: metrics.clone(),
         max_tools_per_list: settings.mcp.max_tools_per_list,
     };
-    let text = |text: &str| {
-        let mut value = ProtoValue::default();
-        value.kind = Some(Kind::StringValue(text.to_owned()));
-        value
-    };
-    let mut claims = Struct::default();
-    for (claim, value) in [
-        ("iss", "https://issuer.example"),
-        ("sub", "alice"),
-        ("aud", "https://mcp.example/mcp"),
-    ] {
-        claims.fields.insert(claim.to_owned(), text(value));
-    }
-    let mut caller = ProtoValue::default();
-    caller.kind = Some(Kind::StructValue(claims));
-    let mut metadata = Struct::default();
-    metadata.fields.insert(CLAIMS_ENTRY.to_owned(), caller);
-    metadata
-        .fields
-        .insert(TOKEN_TYPE_ENTRY.to_owned(), text("at+jwt"));
+    let caller = json!({"kind": "token", "user": "https://issuer.example#alice", "roles": []});
+    let metadata = json!({IDENTITY_ENTRY: caller});
+    let metadata = json_to_struct(metadata.as_object().expect("an object"));
 
     let captured = crate::upgrade::Captured::default();
     let writer = captured.clone();
