@@ -925,7 +925,10 @@ async fn a_stopped_key_is_refused_by_both_instances_at_once() {
         ("key:revoked", "the API key is revoked"),
         ("key:blocked", "the user is blocked"),
         ("key:teamed", "the team is blocked"),
-        ("key:expiring", "the API key has expired"),
+        (
+            "key:expiring",
+            "the API key has expired or its secret was replaced",
+        ),
     ] {
         assert_eq!(deployment.count(records, id).await, 2, "{id}");
         let why = "SELECT count(*) FROM audit_log WHERE reason = $1";
