@@ -144,6 +144,17 @@ impl Variables {
         self.set.is_empty()
     }
 
+    /// The names of the variables given for the settings whose path starts with `section`.
+    pub(crate) fn given(&self, section: &str) -> String {
+        let names: Vec<String> = self
+            .set
+            .iter()
+            .filter(|(path, _)| path.starts_with(section))
+            .map(|(path, _)| variable(path))
+            .collect();
+        names.join(", ")
+    }
+
     /// Writes the variables over `file`, the settings file's table, and returns the settings
     /// both give. A variable wins over the file.
     pub(crate) fn overlay(&self, file: &mut Table) -> Vec<&'static str> {

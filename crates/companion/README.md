@@ -93,18 +93,34 @@ setting is read at every start.
 | `policy.timeout_ms` | `COMPANION_POLICY_TIMEOUT_MS` | 150 | No |
 | `policy.tool_call_timeout_ms` | `COMPANION_POLICY_TOOL_CALL_TIMEOUT_MS` | 1500 | No |
 | `policy.tool_list_timeout_ms` | `COMPANION_POLICY_TOOL_LIST_TIMEOUT_MS` | 5000 | No |
-| `sign_in.model_resource` | `COMPANION_SIGN_IN_MODEL_RESOURCE` | None; required with admin issuers or MCP | No |
+| `sign_in.model_resource` | `COMPANION_SIGN_IN_MODEL_RESOURCE` | None; required with admin issuers, MCP, or an issuer's `audiences` | No |
 | `sign_in.mcp_resource` | `COMPANION_SIGN_IN_MCP_RESOURCE` | None | No |
 | `sign_in.claims.user` | `COMPANION_SIGN_IN_CLAIMS_USER` | `sub` | No |
 | `sign_in.claims.team` | `COMPANION_SIGN_IN_CLAIMS_TEAM` | `team` | No |
 | `sign_in.claims.organization` | `COMPANION_SIGN_IN_CLAIMS_ORGANIZATION` | `organization` | No |
 | `sign_in.claims.roles` | `COMPANION_SIGN_IN_CLAIMS_ROLES` | `roles` | No |
 | `sign_in.issuers` | File only | None | No |
+| `sign_in.issuers[].issuer` | File only | Required in each entry | No |
+| `sign_in.issuers[].audiences` | File only | None | No |
+| `sign_in.issuers[].mcp_audiences` | File only | None | No |
+| `sign_in.issuers[].mcp_required_claims` | File only | None | No |
+| `sign_in.issuers[].token_types` | File only | `at+jwt`, `application/at+jwt` | No |
+| `sign_in.issuers[].accept_untyped` | File only | `false` | No |
 | `sign_in.admin_claims` | File only | None | Yes, the first start with an admin interface |
+| `sign_in.admin_claims[].issuer` | File only | Required in each entry | Yes, the first start with an admin interface |
+| `sign_in.admin_claims[].claim` | File only | Required in each entry | Yes, the first start with an admin interface |
+| `sign_in.admin_claims[].value` | File only | Required in each entry | Yes, the first start with an admin interface |
+| `sign_in.admin_claims[].role` | File only | Required in each entry | Yes, the first start with an admin interface |
+| `sign_in.admin_claims[].teams` | File only | None; a team lead needs this or `team_claim` | Yes, the first start with an admin interface |
+| `sign_in.admin_claims[].team_claim` | File only | None; a team lead needs this or `teams` | Yes, the first start with an admin interface |
 | `admin.resource` | `COMPANION_ADMIN_RESOURCE` | None; without it there is no admin interface | No |
 | `admin.listen` | `COMPANION_ADMIN_LISTEN` | `127.0.0.1:9200` | No |
 | `admin.mcp_agents_only` | `COMPANION_ADMIN_MCP_AGENTS_ONLY` | `false` | No |
 | `admin.issuers` | File only | None | No |
+| `admin.issuers[].issuer` | File only | Required in each entry | No |
+| `admin.issuers[].jwks_url` | File only | Required in each entry | No |
+| `admin.issuers[].audiences` | File only | None beside `admin.resource` | No |
+| `admin.issuers[].allow_insecure_http_for_demo` | File only | `false` | No |
 | `admin.browser_sign_in.public_url` | `COMPANION_ADMIN_BROWSER_SIGN_IN_PUBLIC_URL` | The origin of `admin.resource`; required with any other `browser_sign_in` setting | No |
 | `admin.browser_sign_in.issuer` | `COMPANION_ADMIN_BROWSER_SIGN_IN_ISSUER` | None: keys only | No |
 | `admin.browser_sign_in.client_id` | `COMPANION_ADMIN_BROWSER_SIGN_IN_CLIENT_ID` | None | No |
@@ -117,6 +133,9 @@ setting is read at every start.
 | `budgets.time_zone` | `COMPANION_BUDGETS_TIME_ZONE` | `UTC` | No |
 | `budgets.defaults` | File only | None | Yes |
 | `budgets.initial` | File only | None | Yes |
+| `owner`, `period` and `limit` of each budget in either list | File only | Required in each entry | Yes |
+| `id` of each budget | File only | Required in `budgets.initial`; not given in `budgets.defaults` | Yes |
+| `length` and `start` of each budget | File only | None; for the `custom` period only | Yes |
 | `mcp.max_tools_per_list` | `COMPANION_MCP_MAX_TOOLS_PER_LIST` | 10000 | No |
 | `mcp.max_message_bytes` | `COMPANION_MCP_MAX_MESSAGE_BYTES` | 17825792 | No |
 | `mcp.tool_reviews.mode` | `COMPANION_MCP_TOOL_REVIEWS_MODE` | `record` | No; a mode an admin chooses wins |
@@ -131,6 +150,9 @@ setting is read at every start.
 | `reconciliation.tolerance_reports` | `COMPANION_RECONCILIATION_TOLERANCE_REPORTS` | 0 | No |
 | `reconciliation.tolerance_tokens` | `COMPANION_RECONCILIATION_TOLERANCE_TOKENS` | 0 | No |
 | `price_sources.<name>` | File only | None | No |
+| `price_sources.<name>.kind` | File only | Required in each entry | No |
+| `price_sources.<name>.url` | File only | `https://openrouter.ai/api/v1/models` | No |
+| `price_sources.<name>.interval_seconds` | File only | 3600 | No |
 | `retention.detail_days` | `COMPANION_RETENTION_DETAIL_DAYS` | 7 | No |
 | `retention.daily_months` | `COMPANION_RETENTION_DAILY_MONTHS` | 14 | No |
 | `retention.weekly_months` | `COMPANION_RETENTION_WEEKLY_MONTHS` | 27 | No |

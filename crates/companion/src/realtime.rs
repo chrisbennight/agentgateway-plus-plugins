@@ -51,8 +51,10 @@ fn default_max_seconds() -> std::num::NonZeroU32 {
 impl Settings {
     pub fn checked(&self) -> Result<reqwest::Url, Error> {
         // The parser's message can quote the URL, so it is not passed on.
-        let mut url = reqwest::Url::parse(&self.endpoint)
-            .map_err(|_| "live_voice.endpoint must be a ws:// URL; it is missing or not a URL")?;
+        let mut url = reqwest::Url::parse(&self.endpoint).map_err(|error| {
+            // The parser's reasons do not quote the address.
+            format!("live_voice.endpoint must be a ws:// URL; it is missing or not one: {error}")
+        })?;
         if url.scheme() != "ws"
             || !url.username().is_empty()
             || url.password().is_some()
