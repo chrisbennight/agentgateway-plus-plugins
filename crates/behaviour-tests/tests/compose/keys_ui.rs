@@ -610,7 +610,8 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     roles.sort_unstable();
     assert_eq!(roles, ["auditor", "researcher "]);
 
-    // A role the field cannot hold as it is, with a carriage return, is not sent either.
+    // A role the field cannot keep, with a carriage return, leaves the field read-only, and a
+    // change of something else does not send it.
     api(
         &admin,
         &erin,
@@ -627,6 +628,14 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
         .await;
     activate(&page, "[data-key=access]").await;
     page.dialog("Change access of key:held-job").await;
+    page.dialog("Change its roles through the API.").await;
+    let read_only = page
+        .script(
+            "return document.querySelector('#dialog textarea[name=roles]').readOnly",
+            json!([]),
+        )
+        .await;
+    assert_eq!(read_only, true);
     enter(&page, "#dialog input[name=tool_access]", SPACE).await;
     send_dialog(&page, "Changed key:held-job.").await;
     let key = api(&admin, &erin, "GET", "/keys/held-job", None, StatusCode::OK).await;
@@ -775,6 +784,38 @@ async fn an_admin_manages_people_api_keys_and_teams_in_the_dashboard() {
     page.dialog("New secret of key:slow-job").await;
     activate(&page, "#dialog [data-done]").await;
     secret_gone(&page, &late).await;
+
+    // A team that is slow to be created does not take the page, and the dialog on it, with it.
+    page.script("location.hash = '#/people';", json!([])).await;
+    activate(&page, "#new-team").await;
+    page.dialog("New team").await;
+    hold(&page, "POST", "/teams").await;
+    enter(&page, "#dialog input[name=id]", "slow-team").await;
+    activate(&page, "#dialog button[type=submit]").await;
+    until(&page, "the team", "return !!window.answerNow;").await;
+    press(&page, ESCAPE).await;
+    activate(&page, "#new-key").await;
+    page.dialog("New API key").await;
+    page.script("window.answerNow(); delete window.answerNow;", json!([]))
+        .await;
+    page.notice("Created the team slow-team.").await;
+    page.dialog("New API key").await;
+    press(&page, ESCAPE).await;
+
+    // A default budget is for owners yet to come: its form names none, least of all Personal.
+    api(
+        &admin,
+        &erin,
+        "POST",
+        "/default-budgets",
+        Some(json!({"owner": "team", "period": "week", "limit": "100"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    page.screen("keys-budgets", "budgets", "Budgets").await;
+    activate(&page, "[aria-label='Default budgets'] [data-edit]").await;
+    page.dialog("Every new team").await;
+    press(&page, ESCAPE).await;
     addresses.extend(requested(&page).await);
     page.close().await;
 

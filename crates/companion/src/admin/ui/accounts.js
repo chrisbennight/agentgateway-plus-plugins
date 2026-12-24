@@ -228,8 +228,10 @@
     const action = remove ? 'Remove' : 'Edit';
     const what = defaults ? 'default budget' : 'budget';
     const path = (defaults ? '/default-budgets/' : '/budgets/') + b.id;
-    const owner = b.owner==='team' ? teamLabel(b.owner_id) : b.owner_id;
-    dialog(action+' '+what,`<p>${title(b.owner)} ${esc(owner)} · ${esc(period(b))} · ${amount(b.limit)}</p>` +
+    // A default budget is for owners yet to come, so it names none.
+    const whom = defaults ? 'Every new '+b.owner
+      : title(b.owner)+' '+(b.owner==='team' ? teamLabel(b.owner_id) : b.owner_id);
+    dialog(action+' '+what,`<p>${esc(whom)} · ${esc(period(b))} · ${amount(b.limit)}</p>` +
       (remove ? '<p>This limit will no longer apply.</p>' :
         field('limit','Limit in dollars',`value="${esc(b.limit)}" inputmode="decimal"`)),
       remove?'Remove':'Save',async data=>{
@@ -328,12 +330,14 @@
 
   // The team and where it comes from, for an individual whose record this page cannot change.
   // `team` is undefined when nothing the viewer can read says it.
-  function teamAndRole(id,team) {
+  // A team lead sees only requests made in their own teams, so what they show of a person's team
+  // may be out of date.
+  function teamAndRole(id,team,scoped) {
     const value = team===undefined ? 'Not known until their next request' : teamCell(team);
     if (keys.name(id)) return section('API key',facts([['Team',value]]));
     if (id.startsWith('key:')) return section('Team and role',facts([['Team',value]]) +
       '<p>An earlier release recorded this key from the gateway’s configuration. It no longer works.</p>');
-    return section('Team and role',facts([['Team',value]]) +
+    return section('Team and role',facts([[scoped ? 'Team in their latest request you can see' : 'Team',value]]) +
       '<p>Their team and role come from the identity provider. Change them there; they cannot be changed here.</p>');
   }
 
@@ -384,7 +388,7 @@
       actions) +
       `<p class="states">${state ? keyState(state) : record?.blocked ? status('critical','Blocked') : ''}</p>` +
       (key?.dashboard_role==='admin' ? keys.fullAdmin : '') +
-      (key ? keyFacts(key) : teamAndRole(id,team)) +
+      (key ? keyFacts(key) : teamAndRole(id,team,lead(me))) +
       (own && shared ? `<div class="grid cols-2">${own}${shared}</div>` : own+shared) +
       requests(recent.items);
     return {html,bind(root) {
@@ -440,13 +444,18 @@
   }
 
   function newTeam() {
-    dialog('New team',field('id','Team name') +
+    const modal = dialog('New team',field('id','Team name') +
       '<p class="hint">It gets the default budgets of a team. People join it through the identity provider; keys are moved into it here.</p>',
       'Create team', async data=>{
+        const form = $('form',modal);
         const id = data.get('id');
         await api('/teams',{method:'POST',body:{id}});
-        location.hash = '/people/team/'+encode(id);
-        return 'Created the team '+teamLabel(id)+'.';
+        const message = 'Created the team '+teamLabel(id)+'.';
+        // Going to the team's page closes any dialog, perhaps one showing a secret, so not when
+        // this form has given way to another.
+        if (form.isConnected) location.hash = '/people/team/'+encode(id);
+        else notify(message);
+        return message;
       });
   }
 

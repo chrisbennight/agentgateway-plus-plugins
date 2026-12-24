@@ -34,12 +34,17 @@
   function settingsFields(key) {
     const kind = key.dashboard_role ? 'role' : key.permission_sets?.length ? 'sets' : '';
     const sets = [...new Set([...permissionSets, ...(key.permission_sets || [])])];
+    // A role with a line break, or of only spaces, cannot be a line of the roles field. Editing
+    // the field would rewrite it and change what access policies match, so it is then read-only.
+    const unlisted = (key.roles || []).some(role => /[\r\n]/.test(role) || !role.trim());
     return `<fieldset class="choices"><legend>What it may reach</legend>
         ${box('model_access', 'on', 'Models', key.model_access ?? true)}
         ${box('tool_access', 'on', 'MCP tools', key.tool_access)}</fieldset>
       <label class="field">Expires (UTC, optional)<input class="input" type="datetime-local" name="expires_at" value="${esc(key.expires_at?.slice(0, 16) || '')}"></label>
-      <label class="field">Roles for access policies (optional, one per line)<textarea class="input" name="roles" aria-describedby="roles-hint">${esc((key.roles || []).join('\n'))}</textarea></label>
-      <p class="hint" id="roles-hint">Names your access policies can match, exactly as written. They give no dashboard or admin access.</p>
+      <label class="field">Roles for access policies (optional, one per line)<textarea class="input" name="roles" aria-describedby="roles-hint" ${unlisted ? 'readonly' : ''}>${esc((key.roles || []).join('\n'))}</textarea></label>
+      <p class="hint" id="roles-hint">${unlisted
+        ? 'A role of this key holds a line break or only spaces, which this field cannot keep. Change its roles through the API.'
+        : 'Names your access policies can match, exactly as written. They give no dashboard or admin access.'}</p>
       <fieldset class="choices"><legend>Admin access</legend>
         <label class="field">Kind of access<select class="input" name="admin_kind">${options({'':'None', role:'Dashboard role', sets:'Limited admin permissions'}, kind)}</select></label>
         <div class="choices-part" data-kind="role">
