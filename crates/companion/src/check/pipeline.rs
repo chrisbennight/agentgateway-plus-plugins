@@ -398,6 +398,11 @@ where
         let (answer, failed_stage) = match decided.await {
             Ok(answer) => (answer, None),
             Err(StageFailure { stage, error }) => {
+                // The wrapper only says when it failed; the log describes what failed.
+                let error = match error.downcast::<AfterSignIn>() {
+                    Ok(after) => after.0,
+                    Err(error) => error,
+                };
                 tracing::warn!(
                     stage = stage.name(),
                     error = %crate::db::describe_any(&error),

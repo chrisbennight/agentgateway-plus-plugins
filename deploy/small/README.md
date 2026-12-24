@@ -405,11 +405,12 @@ again.** Check your keys afterwards.
 2. Check out the new release. Carry your own additions to `gateway.yaml` over to the new file,
    and keep `.env`, `certs/` and your rules. The data stays in Docker volumes of the project
    `agw-plus-small`, wherever the folder is.
-3. Set the two new images in `.env`, and start:
+3. Set the two new images in `.env`, and start. Every container is made again, so that each reads
+   the new files:
 
    <!-- test: upgrade -->
    ```sh
-   docker compose up --wait
+   docker compose up --wait --force-recreate
    ```
 
 Requests are refused while the companion restarts.
@@ -445,7 +446,9 @@ keep working beside sign-in by an identity provider. You change settings only:
    tools) and the token details of the checks, as
    [`examples/agentgateway`](../../examples/agentgateway/README.md) has them.
 3. Add access rules for people, who have none yet: the shipped rule covers keys only.
-4. Run `docker compose up --wait`.
+4. Run `docker compose up --wait --force-recreate`.
+5. Sign in with your admin key and add the role mappings for people on the **Access** page. The
+   `admin_claims` of a settings file are read only at a deployment's first start.
 
 ## Stop or remove it
 
