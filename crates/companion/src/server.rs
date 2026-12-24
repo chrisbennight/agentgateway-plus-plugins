@@ -205,7 +205,7 @@ pub async fn start_with_indexes(
                 zone: budgets.zone.clone(),
                 retention: config.retention,
                 readiness: readiness.clone(),
-                sign_in: crate::admin::session::SignIn::from_config(&config)?.map(Arc::new),
+                sign_in: Arc::new(crate::admin::session::SignIn::from_config(&config)?),
                 resource: config
                     .admin
                     .as_ref()

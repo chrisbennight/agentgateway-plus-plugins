@@ -158,6 +158,8 @@ pub enum Interface {
     Mcp,
     /// A scheduled job, such as a trusted price source's run.
     SourceJob,
+    /// A command run where the service is installed (see [`crate::admin::keys::create_admin_key`]).
+    Command,
 }
 
 impl Interface {
@@ -168,6 +170,7 @@ impl Interface {
             Self::Dashboard => "dashboard",
             Self::Mcp => "mcp",
             Self::SourceJob => "source_job",
+            Self::Command => "command",
         }
     }
 }

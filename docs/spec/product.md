@@ -77,7 +77,8 @@ after sign-in.
 ### Platform admin
 
 - **PA-1** Sign in to the dashboard with one click when already signed in to the identity
-  provider, and with the identity provider's normal page otherwise. No token is pasted.
+  provider, and with the identity provider's normal page otherwise; no token is pasted. Without
+  an identity provider, sign in by pasting an API key that has a dashboard role.
 - **PA-2** See this month's spending by team and by model in under three clicks.
 - **PA-3** See every budget in the deployment, sorted by how close it is to its limit, in one
   click; open any budget and change its limit.
@@ -151,7 +152,8 @@ second" means every companion instance applies the change within two seconds, wi
 - **SGN-1** The dashboard signs people in with the deployment's identity provider using OpenID
   Connect's authorization code flow with PKCE (a protection against stolen sign-in codes). The
   companion completes the sign-in on the server and gives the browser only a session cookie that
-  scripts cannot read. Access and refresh tokens never reach the browser.
+  scripts cannot read. Access and refresh tokens never reach the browser. API keys are the only
+  other sign-in (SGN-8).
 - **SGN-2** A person already signed in to the identity provider reaches the dashboard without
   typing anything (single sign-on). Signing out ends the dashboard session everywhere and offers
   the identity provider's sign-out.
@@ -164,10 +166,18 @@ second" means every companion instance applies the change within two seconds, wi
   at first start, and viewed and changed in the dashboard; changes apply within about a second
   and are recorded.
 - **SGN-5** Programs and agents use bearer tokens from the identity provider, with an audience
-  reserved for the admin API and MCP interface.
+  reserved for the admin API and MCP interface, or an API key with admin access (KEY-6). A
+  request with both is refused.
 - **SGN-6** Every page, API call and MCP tool call checks permissions on the server. Hiding a
   control is never the only protection.
 - **SGN-7** The current token-pasting page is removed when the dashboard ships.
+- **SGN-8** A deployment can be administered without an identity provider. A key with a dashboard
+  role, pasted into the sign-in page, starts the same kind of session as SGN-1, and the browser
+  keeps only the session cookie. A key without one gets the same answer as an unknown key, and a
+  sign-in from another site is refused. The sessions of a key end within about a second when the
+  key is revoked, blocked or expires, the secret used stops working, or its dashboard role is
+  changed or removed. A command makes a new admin key each time it runs, prints its secret once
+  and records it; there is no default key and no unprotected setup page.
 
 ### 3.2 Models and model groups
 
@@ -393,8 +403,8 @@ do, with the same permissions, refusals and history.
   queries, audit search, unpriced usage, tool reviews and change history. Each tool maps to an
   admin API operation, so both interfaces always behave the same.
 - **AGT-2** Agents sign in with OAuth client credentials from the identity provider, following
-  the MCP authorization rules. Each agent identity has permission sets granted by a platform
-  admin in the dashboard.
+  the MCP authorization rules, or with an API key holding limited admin permissions (KEY-6).
+  Each agent identity has permission sets granted by a platform admin.
 - **AGT-3** An agent sees only the tools its permissions allow (AG-4), and every call is checked
   on the server and recorded in the history under the agent's identity.
 - **AGT-4** **Default permission sets.** The product is opinionated about what agents may do:
@@ -436,13 +446,16 @@ spending, the audit log and the change history name them the same way.
 - **KEY-5** A key's budgets can be set in the request that creates it, by someone who may also
   manage budgets. Without any, it gets the default budgets of a new user.
 - **KEY-6** A key can hold a dashboard role or limited admin permissions. Only a full admin can
-  create or change such a key.
+  create or change such a key. It signs in with its dashboard role, or works on the admin API and
+  MCP interface with its permissions, which mean what an agent's do; a key with neither is refused
+  there. The roles a key carries for access policies grant no admin access. A key with the
+  `team_lead` role reads its own team only, and no team if it has none. A full admin needs nobody
+  else: it can approve its own proposals and create further admin keys.
 - **KEY-7** Every change to a key or team is recorded with who made it. No secret appears in the
   history, in logs, in errors or in what is kept to answer a repeated request.
 
 The gateway does not yet accept the keys managed here on model or tool requests: it accepts the
-keys listed in its own configuration. A dashboard role or admin permissions given to a key do not
-yet sign it in to the admin interface.
+keys listed in its own configuration.
 
 ## 4. The dashboard
 
@@ -450,7 +463,7 @@ Screens and the tasks each serves.
 
 | Screen | Purpose | Tasks |
 |---|---|---|
-| **Sign-in** | Redirect to the identity provider; no form of its own. | PA-1 |
+| **Sign-in** | With an identity provider, straight to it. Without one, and after signing out, a page with a field for an API key, and the provider's button if there is one. | PA-1 |
 | **Overview** | This period's spending, top teams and models, and items needing attention: unpriced usage, completeness warnings, pending price proposals, failing sources, models pending approval, pending tool reviews, budgets over a threshold, lost-report alerts. | PA-2, PA-5, TL-1 |
 | **Spending** | Spending by user, team, organization, model, route and group over time, with drill-down and CSV export. | PA-2, TL-1, FV-1 |
 | **Budgets** | Every budget with use and reset time; create, change and remove; defaults for new owners; export and import. | PA-3, TL-2 |
@@ -515,7 +528,8 @@ with the design artwork). The design review must fix two known weaknesses before
 
 - **NFR-9** No secrets or tokens in the browser, page, URL, logs or exports. The dashboard uses an
   HTTP-only, secure, same-site session cookie, protection against cross-site request forgery, and
-  a strict content security policy (no outside scripts or styles).
+  a strict content security policy (no outside scripts or styles). A key pasted to sign in is
+  sent once, in the sign-in form, and kept nowhere.
 - **NFR-10** Least privilege: viewer, finance and team lead roles have no change permission;
   agents get only the permission sets granted (AGT-4).
 - **NFR-11** Content from outside sources (price lists, pricing pages, tool definitions, model

@@ -16,7 +16,7 @@ use crate::mcp_client::McpClient;
 use crate::upgrade::Captured;
 
 /// The claim value the test's role mapping marks as an agent's.
-const AGENT_ROLE: &str = "gateway-agent";
+pub(crate) const AGENT_ROLE: &str = "gateway-agent";
 
 /// Sends a request that must answer `expected`.
 async fn api(
@@ -302,16 +302,17 @@ async fn a_key_is_created_once_and_its_secret_is_shown_once() {
     assert_eq!(recorded[0]["after"]["team"], "blue");
     assert_eq!(recorded[0]["after"]["budgets"][0]["limit"], "5.00");
 
-    // A key presented where an access token is expected is refused, and the refusal is logged
+    // A key without admin access is refused by the admin API, and the refusal is logged
     // without it.
     let (status, refused) = pair.send(0, &secret, "GET", "/me", None, None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_absent(&refused.to_string(), &secret, "the refusal");
 
     assert_absent(&whole_database(&pair).await, &secret, "the database");
     let logged = captured.text();
     assert!(
         logged.contains("admin interface listening")
-            && logged.contains("refused a request without a valid token"),
+            && logged.contains("refused a key without admin access"),
         "the logs were captured:\n{logged}"
     );
     assert_absent(&logged, &secret, "the logs");
@@ -1075,7 +1076,7 @@ async fn null_empties_a_keys_roles_and_permission_sets() {
 }
 
 /// An agent's token, its permission sets set to `sets` by `admin`.
-async fn agent_with(pair: &Pair, admin: &str, subject: &str, sets: Value) -> String {
+pub(crate) async fn agent_with(pair: &Pair, admin: &str, subject: &str, sets: Value) -> String {
     let mut claims = pair.issuer.standard_claims(subject);
     claims["roles"] = json!([AGENT_ROLE]);
     let agent = pair

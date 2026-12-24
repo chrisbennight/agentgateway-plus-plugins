@@ -80,7 +80,7 @@ pub async fn sign_in(
 
 /// The permissions the permission sets `names` grant. Only the agent permission sets grant
 /// anything: any other name, whether written by a newer release or by hand, grants nothing.
-fn granted(names: &[String]) -> Vec<Permission> {
+pub(super) fn granted(names: &[String]) -> Vec<Permission> {
     names
         .iter()
         .filter_map(|name| Permission::named(name))

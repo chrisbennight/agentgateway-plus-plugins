@@ -10,11 +10,18 @@
 //!   with the admin role, may create such a key or change one in any way, so that managing keys
 //!   never gives anyone more access than they have. For the same reason a new key's own budgets
 //!   need the permission to manage budgets.
+//! - The command [`create_admin_key`] makes a key with the admin role without anyone signed in,
+//!   for whoever can run the service against its database.
+//! - A change that takes dashboard access from a key, also for a while, ends the browser sessions
+//!   the key started (see [`super::session`]), so no later change brings them back.
 //!
 //! Every change runs in one transaction, is recorded in `admin_changes` with the target `user`,
 //! and is made only at the version the admin read. It locks the key's record first, so two
 //! changes to one key take turns and the second is decided on what the first left. It also raises
 //! the `keys` data revision (see [`crate::revisions`]).
+
+use std::collections::BTreeSet;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
@@ -27,11 +34,12 @@ use tokio_postgres::Transaction;
 
 use super::auth::Admin;
 use super::operations::Permission;
-use super::store::{self, Actor, MAX_PAGE, StoreError};
+use super::session;
+use super::store::{self, Actor, Interface, MAX_PAGE, StoreError};
 use super::{AdminState, Answer, Once, agents, body, change, failed, now, number, ok, query};
 use crate::budgets::{ADD_BUDGET_UNLESS_SAME_PERIODS, budget_parameters};
 use crate::check::identity::{MAX_IDENTITY_BYTES, MAX_ROLES};
-use crate::config::{AdminRole, BudgetEntry};
+use crate::config::{AdminRole, BudgetEntry, Config};
 use crate::keys::{KEY_PREFIX, hash, hint, key_id, valid_name};
 use crate::ledger::OwnerKind;
 use crate::period::Zone;
@@ -387,8 +395,10 @@ pub(super) async fn before_blocking(
     Ok(true)
 }
 
-/// Raises the keys' data revision after a key was blocked or unblocked.
-pub(super) async fn after_blocking(transaction: &Transaction<'_>) -> Result<()> {
+/// Ends the key's sessions and raises the keys' data revision after the key `id` was blocked or
+/// unblocked.
+pub(super) async fn after_blocking(transaction: &Transaction<'_>, id: &str) -> Result<()> {
+    session::end_for_key(transaction, id, true).await?;
     bump(transaction, Area::Keys).await?;
     Ok(())
 }
@@ -582,6 +592,63 @@ pub async fn create(
     Ok(Issued { shown, secret })
 }
 
+/// Who the change history names as the maker of a key the command made.
+const COMMAND_ACTOR: &str = "command-line";
+
+/// Creates a key with the admin role, as `companion --create-admin-key` does: the first way into
+/// a deployment without an identity provider, and back into one whose keys are lost. It works
+/// against the configured database whether or not the service is running, first bringing the
+/// schema and the settings' budgets up to date as a starting instance does. The key has no model
+/// or tool access. Without a `name` it gets a new one, so each run makes another key. Returns the
+/// key's id and its secret, which is kept nowhere.
+pub async fn create_admin_key(
+    config: &Config,
+    name: Option<String>,
+) -> std::result::Result<(String, String), crate::Error> {
+    let budgets = crate::budgets::Budgets::from_settings(&config.budgets)?;
+    let pool = crate::db::pool(config.database_connection()?, 1)?;
+    let wait = Duration::from_secs(config.database.startup_wait_seconds);
+    crate::db::wait_until_reachable(&pool, wait).await?;
+    let mut client = pool.get().await?;
+    crate::migrations::apply(&mut client, crate::migrations::MIGRATIONS).await?;
+    crate::budgets::apply(&mut client, &budgets).await?;
+
+    let name = match name {
+        Some(name) => name,
+        None => format!("admin-{}", &session::random()?[..8]),
+    };
+    let id = key_id(&name);
+    let new = NewKey {
+        name,
+        team: None,
+        organization: None,
+        roles: Vec::new(),
+        expires_at: None,
+        model_access: false,
+        tool_access: false,
+        dashboard_role: Some(AdminRole::Admin.name().to_owned()),
+        permission_sets: Vec::new(),
+        budgets: Vec::new(),
+    };
+    let actor = Actor {
+        interface: Interface::Command,
+        ..Actor::person(COMMAND_ACTOR)
+    };
+    let admin = Admin::person(actor.id.clone(), vec![AdminRole::Admin], BTreeSet::new());
+    let transaction = client.transaction().await?;
+    let issued = create(&transaction, &budgets.zone, &actor, new, &admin)
+        .await
+        .map_err(|error| match error {
+            StoreError::NotFound(message)
+            | StoreError::Forbidden(message)
+            | StoreError::Conflict(message, _) => message.into(),
+            StoreError::Invalid(message) | StoreError::TooLarge(message) => message.into(),
+            StoreError::Policy(error) | StoreError::Database(error) => error,
+        })?;
+    transaction.commit().await?;
+    Ok((id, issued.secret))
+}
+
 /// Why a key cannot be created with the id `id`, which has a record already.
 async fn taken(transaction: &Transaction<'_>, id: &str) -> Result<StoreError> {
     let row = transaction
@@ -648,6 +715,10 @@ pub async fn change_key(
         return Ok((key.shown, false));
     }
     create_named(transaction, zone, actor, &settings).await?;
+    // Before the new settings are written: a key that had expired must not get its sessions back
+    // with a later expiry.
+    let role_changed = settings.dashboard_role != key.settings.dashboard_role;
+    session::end_for_key(transaction, &key.id, role_changed).await?;
     write_settings(transaction, &key.id, name, &settings).await?;
     let after = finish(transaction, actor, "key.change", &key).await?;
     Ok((after, true))

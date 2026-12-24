@@ -16,6 +16,14 @@ With `--profile mcp`, the stack also runs [three MCP servers for agents](../exam
 at `http://127.0.0.1:3100/mcp`. Set `AGW_PLUS_MCP_PORT` for another port. Its guide names the
 settings to change with it.
 
+An [API key with a dashboard role](../crates/companion/README.md#signing-in-with-an-api-key) also
+signs in: open `http://127.0.0.1:9200/auth/sign-in` and paste it. This makes a first admin key,
+also when Keycloak is down:
+
+```sh
+docker compose exec companion-1 /usr/local/bin/companion --create-admin-key
+```
+
 Sign in to the admin interface in a browser at
 [http://127.0.0.1:9200/dashboard](http://127.0.0.1:9200/dashboard): it sends you to Keycloak and
 back, as Erin (edit) or Frank (view). The example Keycloak's address is `http://keycloak:8080`,
