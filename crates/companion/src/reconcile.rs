@@ -217,9 +217,10 @@ impl ReconciliationSettings {
             || self.horizon_seconds > MAX_HORIZON_SECONDS
         {
             return Err(format!(
-                "reconciliation.horizon_seconds must be at least twice settle_seconds plus two \
-                 intervals, so a loss can raise the alert before it leaves the horizon, and at \
-                 most {MAX_HORIZON_SECONDS}"
+                "reconciliation.horizon_seconds must be at least twice \
+                 reconciliation.settle_seconds plus twice reconciliation.interval_seconds, so a \
+                 loss can raise the alert before it leaves the horizon, and at most \
+                 {MAX_HORIZON_SECONDS}"
             )
             .into());
         }

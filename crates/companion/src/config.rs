@@ -1027,6 +1027,11 @@ impl Config {
                 })
             })
             .transpose()?;
+        let password_in_file = alone.as_ref().is_some_and(|config| {
+            config
+                .database_url()
+                .is_ok_and(|url| url.get_password().is_some())
+        });
         let mut overridden = Vec::new();
         let mut config = match alone {
             Some(config) if variables.is_empty() => config,
@@ -1041,16 +1046,31 @@ impl Config {
                 toml::Value::Table(table)
                     .try_into()
                     .map_err(|error: toml::de::Error| {
-                        // Each source was accepted on its own, so this is a combination of them.
-                        let reason = if error.message().starts_with(ONLY_CEDAR_SETTINGS) {
-                            ONLY_CEDAR_SETTINGS
+                        // Each source was accepted on its own, so this is a combination of
+                        // them: name the variables that are part of it.
+                        let (reason, section) = if error.message().starts_with(ONLY_CEDAR_SETTINGS)
+                        {
+                            (ONLY_CEDAR_SETTINGS, "policy.")
                         } else {
-                            "the settings file and the environment variables do not go together"
+                            (
+                                "the settings file and the environment variables do not go \
+                                     together",
+                                "",
+                            )
                         };
-                        name_variables(reason)
+                        format!("{reason} (variables given: {})", variables.given(section))
                     })?
             }
         };
+        // A password in the file is refused even where a variable replaces its URL.
+        if password_in_file && overridden.contains(&"database.url") {
+            return Err(format!(
+                "the settings file's database.url must not contain a password, even where \
+                 {} replaces it; set {DATABASE_PASSWORD_ENV} instead",
+                variable("database.url")
+            )
+            .into());
+        }
         config.sources = Sources {
             file: file
                 .map(|(path, _)| path.to_owned())
@@ -1182,7 +1202,12 @@ impl Config {
                             && other.audiences.iter().any(|a| issuer.audiences.contains(a))
                     })
                 {
-                    return Err("model and admin audiences overlap for the same issuer".into());
+                    return Err(
+                        "model and admin audiences overlap for the same issuer: keep \
+                                sign_in.model_resource and admin.resource, and the audiences of \
+                                sign_in.issuers and admin.issuers, apart"
+                            .into(),
+                    );
                 }
             }
         }
@@ -2524,8 +2549,43 @@ mod tests {
             ),
         ] {
             let error = refused(file, &set);
-            assert!(error.contains("COMPANION_POLICY_KIND"), "{error}");
-            assert!(error.contains("COMPANION_POLICY_URL"), "{error}");
+            // The variables that are part of the mistake, and no other.
+            for name in [
+                "COMPANION_POLICY_KIND",
+                "COMPANION_POLICY_URL",
+                "COMPANION_POLICY_TIMEOUT_MS",
+            ] {
+                let given = set.iter().any(|(given, _)| *given == name);
+                assert_eq!(error.contains(name), given, "{name}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_in_the_file_is_refused_where_a_variable_replaces_the_url() {
+        let file = "[database]\nurl = \"postgres://companion:FakeSecret123@db/companion\"\n";
+        let error = refused(Some(file), &[URL]);
+        assert!(error.contains("COMPANION_DATABASE_PASSWORD"), "{error}");
+        assert!(!error.contains("FakeSecret123"), "{error}");
+    }
+
+    #[test]
+    fn a_model_audience_given_to_the_admin_interface_too_is_named() {
+        let file = "[[admin.issuers]]\nissuer = \"https://issuer\"\n\
+                    jwks_url = \"https://issuer/keys\"\naudiences = [\"https://models\"]\n";
+        let error = refused(
+            Some(file),
+            &[
+                URL,
+                ("COMPANION_SIGN_IN_MODEL_RESOURCE", "https://models"),
+                ("COMPANION_ADMIN_RESOURCE", "https://admin"),
+            ],
+        );
+        for name in [
+            "COMPANION_SIGN_IN_MODEL_RESOURCE",
+            "COMPANION_ADMIN_RESOURCE",
+        ] {
+            assert!(error.contains(name), "{name}: {error}");
         }
     }
 
