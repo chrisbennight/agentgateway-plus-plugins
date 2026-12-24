@@ -199,7 +199,10 @@ impl<I: IdentityStage> IdentityStage for CallerRecords<I> {
         }
         let standing = record_caller(&self.pool, &caller)
             .await
-            .map_err(AfterSignIn)?;
+            .map_err(|error| AfterSignIn {
+                caller: caller.clone(),
+                error,
+            })?;
         Ok(match standing.refusal() {
             None => Identified::Caller(caller),
             Some(refusal) => Identified::Blocked { caller, refusal },

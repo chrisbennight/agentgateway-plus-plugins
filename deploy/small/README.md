@@ -39,9 +39,11 @@ others.
 
 <!-- test: copy-settings -->
 ```sh
-cd deploy/small
-cp .env.example .env
+cd deploy/small &&
+  { [ -e .env ] || cp .env.example .env; }
 ```
+
+An `.env` you already have is kept.
 
 Open `.env` and fill it in:
 
@@ -327,12 +329,15 @@ Do this before other computers connect: keys travel in every request.
 
    <!-- test: make-certificate -->
    ```sh
-   openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
-     -keyout certs/key.pem -out certs/cert.pem \
-     -subj '/CN=gateway.example.com' \
-     -addext 'subjectAltName=DNS:gateway.example.com'
-   chmod 600 certs/key.pem
+   [ ! -e certs/cert.pem ] && [ ! -e certs/key.pem ] &&
+     openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+       -keyout certs/key.pem -out certs/cert.pem \
+       -subj '/CN=gateway.example.com' \
+       -addext 'subjectAltName=DNS:gateway.example.com' &&
+     chmod 600 certs/key.pem
    ```
+
+   It does nothing when `certs/` already holds either file.
 
 2. In `gateway.yaml`, add this line under each of the gateways `admin`, `tools` and `default`,
    indented like their `port` lines:
@@ -371,28 +376,50 @@ printf 'Authorization: Bearer %s\n' "$KEY" |
 ## Back up and restore
 
 Everything you set in the dashboard, and the spending and audit records, are in PostgreSQL. This
-writes them to one file:
+writes them to one file, and replaces an earlier one only when all of it was written:
 
 <!-- test: backup -->
 ```sh
 docker compose exec -T postgres \
-  pg_dump --username companion --dbname companion --format custom > backup.dump
+  pg_dump --username companion --dbname companion --format custom > backup.dump.new &&
+  mv backup.dump.new backup.dump
 ```
 
 Keep it somewhere else, with your `.env`, `gateway.yaml`, `cedar/` and `certs/`. No key's secret
 is in the database file, only what is needed to recognise one, but your audit records are, so
 keep it private.
 
-To restore it, replace the database while nothing uses it:
+To restore it, load the backup into a second database, and swap the two only when all of it
+loaded. Paste the whole block, with its parentheses: it stops at the first command that fails.
+Until the backup has loaded, the database in use and the services are not touched. If a later
+command fails, start the services again with `docker compose up --wait`.
 
 <!-- test: restore -->
 ```sh
-docker compose stop agentgateway otel-collector companion-1 companion-2
-docker compose exec -T postgres dropdb --force --username companion companion
-docker compose exec -T postgres createdb --username companion companion
-docker compose exec -T postgres \
-  pg_restore --username companion --dbname companion --exit-on-error < backup.dump
-docker compose up --wait
+(
+  set -e
+  docker compose exec -T postgres createdb --username companion companion_before_restore
+  docker compose exec -T postgres dropdb --username companion companion_before_restore
+  docker compose exec -T postgres dropdb --if-exists --username companion companion_restore
+  docker compose exec -T postgres createdb --username companion companion_restore
+  docker compose exec -T postgres \
+    pg_restore --username companion --dbname companion_restore --exit-on-error < backup.dump
+  docker compose stop agentgateway otel-collector companion-1 companion-2
+  docker compose exec -T postgres psql --username companion --dbname postgres \
+    --set ON_ERROR_STOP=1 --single-transaction \
+    --command 'ALTER DATABASE companion RENAME TO companion_before_restore' \
+    --command 'ALTER DATABASE companion_restore RENAME TO companion'
+  docker compose up --wait
+)
+```
+
+The database you replaced is kept as `companion_before_restore`. When you have checked the
+restored one, drop the old one. This cannot be undone, and another restore stops at its first
+command until you have done it.
+
+<!-- test: drop-old-database -->
+```sh
+docker compose exec -T postgres dropdb --username companion companion_before_restore
 ```
 
 A restore brings back the state of that moment: **a key revoked or blocked since the backup works
@@ -442,6 +469,11 @@ keep working beside sign-in by an identity provider. You change settings only:
    [`examples/companion/companion.toml`](../../examples/companion/companion.toml) does, mounted
    at `/etc/companion/companion.toml` by a `compose.override.yaml` beside `compose.yaml`. See
    [sign-in](../../crates/companion/README.md#browser-sign-in) for the settings.
+   Once `admin.browser_sign_in` names your provider, the companion does not start without the
+   client's secret. Put it in `.env` as `DASHBOARD_CLIENT_SECRET=`, and in the same
+   `compose.override.yaml` give both `companion-1` and `companion-2`
+   `environment: {COMPANION_SIGN_IN_CLIENT_SECRET: "${DASHBOARD_CLIENT_SECRET:?set it in .env}"}`.
+   Never write the secret into the settings file.
 2. In `gateway.yaml`, add the sign-in of tokens (`jwtAuth` for models, `mcpAuthentication` for
    tools) and the token details of the checks, as
    [`examples/agentgateway`](../../examples/agentgateway/README.md) has them.

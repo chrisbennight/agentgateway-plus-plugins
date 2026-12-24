@@ -265,7 +265,7 @@
   window.dashboard = Object.freeze({
     register: screen => screens.set(screen.path, screen),
     api, all, $, esc, money, count, icon, status, meterFluid, hbars, pageHeader, table, dialog, notify, refresh,
-    go, secretDialog, teamLabel, checkTeamName, keyState, keyWords, permissionSets,
+    go, secretDialog, teamLabel, checkTeamName, keyStops, keyState, keyWords, permissionSets,
   });
   if (!$('#csrf').value) { location.replace('/dashboard'); return; }
   $('#skip').onclick = event => { event.preventDefault(); $('#main').focus(); };

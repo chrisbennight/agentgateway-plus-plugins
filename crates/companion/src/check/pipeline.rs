@@ -109,13 +109,16 @@ pub enum Identified {
 }
 
 /// A failure of the identity stage after the sign-in named the caller. It is recorded like any
-/// other, unlike a sign-in that failed.
+/// other, under that caller, unlike a sign-in that failed.
 #[derive(Debug)]
-pub struct AfterSignIn(pub Error);
+pub struct AfterSignIn {
+    pub caller: Caller,
+    pub error: Error,
+}
 
 impl std::fmt::Display for AfterSignIn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.error.fmt(f)
     }
 }
 
@@ -400,7 +403,7 @@ where
             Err(StageFailure { stage, error }) => {
                 // The wrapper only says when it failed; the log describes what failed.
                 let error = match error.downcast::<AfterSignIn>() {
-                    Ok(after) => after.0,
+                    Ok(after) => after.error,
                     Err(error) => error,
                 };
                 tracing::warn!(
@@ -497,6 +500,11 @@ where
                 Err(error) => !error.is::<AfterSignIn>(),
                 Ok(_) => false,
             };
+        if let Err(error) = &identified
+            && let Some(after) = error.downcast_ref::<AfterSignIn>()
+        {
+            record.name_caller(&after.caller);
+        }
         let (caller, blocked) = match identified.map_err(failure(Stage::Identity))? {
             Identified::Caller(caller) => (caller, None),
             Identified::Refused(refusal) => return Ok(Answer::Refuse(refusal)),
@@ -1112,7 +1120,10 @@ mod tests {
         let outcome = pipeline.check(&check, now()).await;
         assert_eq!(refusal(&outcome).status, 503);
         assert_eq!(outcome.failed_stage, Some(Stage::Identity));
-        assert_eq!(log.records().len(), 1);
+        let records = log.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].user, alice().user);
+        assert_eq!(records[0].team, alice().team);
     }
 
     #[tokio::test]

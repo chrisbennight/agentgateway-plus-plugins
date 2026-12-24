@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  const {register, api, all, $, pageHeader, hbars, esc, money, count, table, meterFluid, status, dialog, notify, teamLabel, checkTeamName, keyState, keyWords} = window.dashboard;
+  const {register, api, all, $, pageHeader, hbars, esc, money, count, table, meterFluid, status, dialog, notify, teamLabel, checkTeamName, keyStops, keyState, keyWords} = window.dashboard;
   const keys = window.keys;
   const read = ['admin','viewer','team_lead'];
   const spending = [...read, 'finance_viewer'];
@@ -55,7 +55,7 @@
         'Add a model group and a model, then approve it.'],
       [approved.length>0 && approved.every(m=>!m.price_warnings.length), 'models', 'Add prices',
         'Give each approved model a route and a price. A route without a price is still served, but its use never counts against a budget.'],
-      [keys.some(k=>!k.revoked_at && (k.model_access||k.tool_access)), 'people', 'Create an API key',
+      [keys.some(k=>!keyStops(k).length && (k.model_access||k.tool_access)), 'people', 'Create an API key',
         'Make a key that may use models or MCP tools, for an application or a person.'],
     ];
     if (steps.every(([done])=>done)) return '';

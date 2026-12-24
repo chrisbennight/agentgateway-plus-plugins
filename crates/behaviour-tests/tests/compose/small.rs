@@ -292,6 +292,28 @@ impl Deployment {
         String::from_utf8(output.stdout).expect("text")
     }
 
+    /// Runs the guide's command `name` as a person who pastes it does: in a shell that goes on
+    /// after a failure, so the command itself has to stop.
+    fn paste(&mut self, name: &str) -> Output {
+        let script = self.script(name);
+        let mut command = Command::new("bash");
+        command
+            .current_dir(self.folder())
+            .args(["--noprofile", "--norc"]);
+        self.output(command, &script)
+    }
+
+    /// When the container of `service`, which has to be running, was last started.
+    fn started(&self, service: &str) -> String {
+        let id = self.compose_ok(&["ps", "--quiet", service]);
+        let output = Command::new("docker")
+            .args(["inspect", "--format", "{{.State.StartedAt}}", id.trim()])
+            .output()
+            .expect("docker inspect runs");
+        assert!(output.status.success(), "{}", shown(&output));
+        String::from_utf8(output.stdout).expect("text")
+    }
+
     /// Runs the guide's command `name` after the one that reads a key, typing `key`.
     fn try_with_key(&mut self, name: &str, key: &str) -> Output {
         let script = format!("{}{}", self.script("read-key"), self.script(name));
@@ -796,6 +818,26 @@ async fn first_key(deployment: &Deployment, page: &Browser, admin: &str, key: &s
         true,
         "the list goes when everything is done"
     );
+
+    // A blocked key does not work, so the list asks for a key again until it is unblocked.
+    for (change, steps) in [("block", 1), ("unblock", 0)] {
+        let made = api(admin, key, "GET", "/keys/app", None, StatusCode::OK).await;
+        api(
+            admin,
+            key,
+            "POST",
+            &format!("/users/{}/{change}", encoded("key:app")),
+            Some(json!({"version": made["block_version"]})),
+            StatusCode::OK,
+        )
+        .await;
+        page.screen("small-people-again", "people", "People and teams")
+            .await;
+        page.screen("small-overview-again", "overview", "Overview")
+            .await;
+        page.contains("Needs attention").await;
+        assert_eq!(to_do(page).await, steps, "after {change}");
+    }
     secret
 }
 
@@ -996,7 +1038,8 @@ async fn second_companion(deployment: &mut Deployment, gateway: &str, secret: &s
     deployment.compose_ok(&["up", "--wait"]);
 }
 
-/// A backup restores what was there when it was taken.
+/// A backup restores what was there when it was taken. A missing or broken backup changes
+/// nothing: the database in use and the service stay as they were.
 async fn backup_and_restore(
     deployment: &mut Deployment,
     admin: &str,
@@ -1006,10 +1049,9 @@ async fn backup_and_restore(
     revoked: &str,
 ) {
     deployment.run("backup");
-    let size = std::fs::metadata(deployment.folder().join("backup.dump"))
-        .expect("the backup")
-        .len();
-    assert!(size > 0);
+    let file = deployment.folder().join("backup.dump");
+    let backup = std::fs::read(&file).expect("the backup");
+    assert!(!backup.is_empty());
     api(
         admin,
         key,
@@ -1019,18 +1061,41 @@ async fn backup_and_restore(
         StatusCode::CREATED,
     )
     .await;
-    deployment.run("restore");
-    let (status, answer) = send(
-        admin,
-        "GET",
-        &format!("{}/teams/after-backup", companion::admin::API),
-        Some(key),
-        None,
-    )
-    .await;
+    let after_backup = format!("{}/teams/after-backup", companion::admin::API);
+    let started = deployment.started("companion-1");
+    for broken in [None, Some(&backup[..backup.len() / 2])] {
+        match broken {
+            None => std::fs::remove_file(&file).expect("no backup"),
+            Some(half) => std::fs::write(&file, half).expect("half a backup"),
+        }
+        let refused = deployment.paste("restore");
+        assert!(!refused.status.success(), "{}", shown(&refused));
+        assert_eq!(deployment.started("companion-1"), started, "it ran on");
+        let (status, answer) = send(admin, "GET", &after_backup, Some(key), None).await;
+        assert_eq!(status, StatusCode::OK, "the database in use: {answer}");
+        assert_eq!(chat(gateway, secret).await.0, StatusCode::OK);
+    }
+
+    std::fs::write(&file, &backup).expect("the backup again");
+    let restored = deployment.paste("restore");
+    assert!(restored.status.success(), "{}", shown(&restored));
+    let (status, answer) = send(admin, "GET", &after_backup, Some(key), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
     assert_eq!(chat(gateway, secret).await.0, StatusCode::OK);
     assert_eq!(chat(gateway, revoked).await.0, StatusCode::UNAUTHORIZED);
+
+    // The replaced database is kept, and another restore stops before anything until a person
+    // drops it.
+    let started = deployment.started("companion-1");
+    assert!(!deployment.paste("restore").status.success());
+    assert_eq!(deployment.started("companion-1"), started, "it ran on");
+    deployment.run("drop-old-database");
+    assert_eq!(
+        deployment
+            .sql("SELECT count(*) FROM pg_database WHERE datname LIKE 'companion%'")
+            .trim(),
+        "1"
+    );
 }
 
 /// Runs `script` in the page until it returns something other than null or false, for up to 30
