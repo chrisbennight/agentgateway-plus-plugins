@@ -508,8 +508,8 @@ fn key_caller(key: keys::Found, api: Api) -> Identified {
         ))
     } else if key.expired {
         Some(Refusal::credential(
-            "This API key has expired. Ask an administrator for a new one.",
-            "the API key has expired",
+            "This API key has expired or was replaced. Ask an administrator for a new one.",
+            "the API key has expired or its secret was replaced",
         ))
     } else if !access {
         Some(Refusal::new(
