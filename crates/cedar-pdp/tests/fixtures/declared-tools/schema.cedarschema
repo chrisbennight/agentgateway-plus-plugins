@@ -4,6 +4,8 @@ entity Organization;
 entity Team in [Organization];
 
 entity User in [Team, Organization] {
+  // "person" or "key".
+  kind?: String,
   // From the token's `team` and `organization` claims. Absent when the identity provider does
   // not set them, so policies must test `principal has team` before reading it.
   team?: String,

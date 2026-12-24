@@ -25,7 +25,8 @@ budget.
 **For models and tools**
 
 - **Sign-in.** Callers use an access token from your identity provider (OAuth 2.0 or OpenID
-  Connect) or a gateway API key. API keys for tools are off until you turn them on.
+  Connect) or an API key that an administrator creates. A key may use models unless that is
+  turned off, and tools only once that is turned on.
 - **Access rules.** Policies in [Cedar](examples/cedar/README.md), an open-source policy language,
   say which users, teams and organizations may use which models and tools. What no policy permits is
   refused.
@@ -167,7 +168,8 @@ To stop everything and delete its data, run `docker compose --profile mcp down -
 
 ![A caller signs in with an identity provider and calls agentgateway. Before forwarding to a model, KServe or MCP server, the gateway asks the companion service, which asks the Cedar policy service and reads and writes budgets, audit records and charges in PostgreSQL.](docs/architecture.png)
 
-1. agentgateway verifies the caller's access token or API key.
+1. agentgateway verifies the caller's access token. An API key goes to the companion service,
+   which looks it up.
 2. The companion service asks the Cedar policy service whether the caller may use the model or tool,
    checks budgets for model requests, and records the decision before it answers.
 3. If the request is allowed, agentgateway sends it to the server.

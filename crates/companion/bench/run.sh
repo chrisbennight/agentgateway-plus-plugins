@@ -7,7 +7,9 @@
 #                                 requests; configs are baseline (no checks), companion (both
 #                                 checks, policy allows every signed-in caller), and cedar (both
 #                                 checks, each asking the Cedar policy service)
-#                                 (default: baseline companion)
+#                                 (default: baseline companion). Callers sign in with access
+#                                 tokens; companion-keys and cedar-keys are companion and cedar
+#                                 with API keys instead
 #   run.sh compose ...            run docker compose with this setup's settings
 #   run.sh down                   stop and remove everything this setup started
 #
@@ -82,11 +84,16 @@ create_budgets() {
 
 # Starts a fresh stack for one measured configuration.
 start() {
-  case "$1" in
+  case "${1%-keys}" in
     baseline) export GATEWAY_CONFIG=baseline COMPANION_CONFIG=companion ;;
     companion) export GATEWAY_CONFIG=companion COMPANION_CONFIG=companion ;;
     cedar) export GATEWAY_CONFIG=companion COMPANION_CONFIG=companion-cedar ;;
-    *) echo "unknown configuration: $1 (baseline, companion, or cedar)" >&2; exit 2 ;;
+    *) echo "unknown configuration: $1" >&2; exit 2 ;;
+  esac
+  case "$1" in
+    baseline-keys) echo "the baseline has no checks, so it takes no API keys" >&2; exit 2 ;;
+    *-keys) credential=(--credential api-key --database postgres://companion@postgres:5432/companion) ;;
+    *) credential=(--credential token) ;;
   esac
   compose down --volumes --remove-orphans > /dev/null 2>&1 || true
   compose up --detach --wait postgres cedar-pdp companion model
@@ -127,7 +134,7 @@ approve_models() {
 # write-ahead log files as a long-running server would have.
 warm_up() {
   bench load --label "warmup-$GATEWAY_CONFIG-$COMPANION_CONFIG" --concurrency 32 --duration-secs 20 \
-    --warmup-secs 0 > /dev/null
+    --warmup-secs 0 "${credential[@]}" > /dev/null
   psql_run CHECKPOINT > /dev/null
 }
 
@@ -228,7 +235,8 @@ throughput() {
         # Saved after the load's own 5-second warm-up, so the times cover the measured period.
         ( sleep 5 && save_metrics "$label.metrics-before.txt" ) &
       fi
-      bench load --label "$label" --concurrency "$concurrency" --duration-secs 30 --warmup-secs 5 &
+      bench load --label "$label" --concurrency "$concurrency" --duration-secs 30 --warmup-secs 5 \
+        "${credential[@]}" &
       local load_pid=$!
       # CPU use of each container in the middle of the measured period.
       sleep 20

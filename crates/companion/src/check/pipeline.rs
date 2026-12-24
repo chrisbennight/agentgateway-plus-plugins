@@ -5,7 +5,8 @@
 //! 1. **Request id.** The gateway check hands out a new random id; the server check requires a
 //!    well-formed request id, which only the gateway check can set.
 //! 2. **Identity** ([`IdentityStage`]): who is calling. A request without a verified access token
-//!    or API key is refused with 401; at the gateway check, a blocked user or team with 403.
+//!    or a known API key is refused with 401; at the gateway check, a blocked user, key or team with
+//!    403. The gateway check looks the caller up; a server check takes the caller it named.
 //! 3. **Model routing**: the gateway check maps the requested model to its server group, or
 //!    allows a request without a model only on the paths that serve model lists and KServe's
 //!    server-level answers. The server check requires a model that belongs to a group.
@@ -14,8 +15,13 @@
 //!    every budget that applies money left?
 //! 6. **Audit** ([`AuditStage`]): the decision is written durably before it is returned.
 //!
+//! An allowing gateway answer names the caller for the later checks and removes the headers that
+//! can hold a credential, so no API key goes further.
+//!
 //! The first stage that refuses decides; later stages do not run, except the audit record, which
-//! is written for every decision. If any stage fails (returns an error) the request is refused
+//! is written for every decision but one: a credential header that signs nobody in, sent without a
+//! verified token, is refused and only counted, because anyone who can reach the gateway could
+//! fill the log with such requests. If any stage fails (returns an error) the request is refused
 //! with 503, and if the audit record cannot be written the request is refused with 503 even when
 //! the decision was to allow: the service never allows a request without a durable record.
 
@@ -25,7 +31,7 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 
 use crate::check::identity::Caller;
-use crate::check::input::{CheckInput, Point};
+use crate::check::input::{CREDENTIAL_HEADERS, CheckInput, Point};
 use crate::check::routing::{ModelRouting, Route};
 use crate::metrics::{CheckOutcome, Stage};
 use crate::{Error, MODEL_GROUP_HEADER, REQUEST_ID_HEADER, ROUTED_MODEL_HEADER, is_request_id};
@@ -304,9 +310,11 @@ impl AuditRecord {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     /// Allow, setting these headers (replacing any value the caller sent) and removing those.
+    /// The gateway check names the caller for the later checks of the request.
     Allow {
         set: Vec<(String, String)>,
         remove: Vec<String>,
+        identity: Option<Caller>,
     },
     Refuse(Refusal),
 }
@@ -371,7 +379,9 @@ where
             Point::Gateway => None,
             Point::Server { label } => Some(label.clone()),
         };
-        let (answer, failed_stage) = match self.decide(input, now, &mut record, request).await {
+        let mut counted_only = false;
+        let decided = self.decide(input, now, &mut record, request, &mut counted_only);
+        let (answer, failed_stage) = match decided.await {
             Ok(answer) => (answer, None),
             Err(StageFailure { stage, error }) => {
                 tracing::warn!(
@@ -397,7 +407,12 @@ where
             }
         }
         let request_id = record.request_id.clone();
-        match self.audit.record(record).await {
+        let written = if counted_only {
+            Ok(())
+        } else {
+            self.audit.record(record).await
+        };
+        match written {
             Ok(()) => Outcome {
                 outcome: match (&answer, failed_stage) {
                     (_, Some(_)) => CheckOutcome::Failed,
@@ -423,13 +438,15 @@ where
         }
     }
 
-    /// Every stage but the audit record. Fills in `record` as it learns more.
+    /// Every stage but the audit record. Fills in `record` as it learns more, and sets
+    /// `counted_only` for a refusal that is not recorded.
     async fn decide(
         &self,
         input: &CheckInput,
         now: SystemTime,
         record: &mut AuditRecord,
         request: Result<Option<super::service::Upload>, ()>,
+        counted_only: &mut bool,
     ) -> Result<Answer, StageFailure> {
         match &input.point {
             Point::Gateway => {
@@ -457,7 +474,10 @@ where
             .map_err(failure(Stage::Identity))?
         {
             Identified::Caller(caller) => (caller, None),
-            Identified::Refused(refusal) => return Ok(Answer::Refuse(refusal)),
+            Identified::Refused(refusal) => {
+                *counted_only = input.token.is_none() && input.credentials.sent();
+                return Ok(Answer::Refuse(refusal));
+            }
             Identified::Blocked { caller, refusal } => (caller, Some(refusal)),
         };
         record.name_caller(&caller);
@@ -573,7 +593,8 @@ where
                         record.request_id.clone().unwrap_or_default(),
                     ),
                 ],
-                remove: Vec::new(),
+                remove: credential_headers().collect(),
+                identity: Some(caller),
             },
             // A path that needs no model: no group header may reach route matching, whatever
             // the caller sent, so only the exact-path routes can match. The request id goes
@@ -583,17 +604,26 @@ where
                     REQUEST_ID_HEADER.to_owned(),
                     record.request_id.clone().unwrap_or_default(),
                 )],
-                remove: vec![
-                    MODEL_GROUP_HEADER.to_owned(),
-                    ROUTED_MODEL_HEADER.to_owned(),
-                ],
+                remove: [MODEL_GROUP_HEADER, ROUTED_MODEL_HEADER]
+                    .map(str::to_owned)
+                    .into_iter()
+                    .chain(credential_headers())
+                    .collect(),
+                identity: Some(caller),
             },
+            // The gateway check removed the credential. A server check removes nothing: the
+            // headers may by now hold what the gateway sends to the server itself.
             (Point::Server { .. }, _) => Answer::Allow {
                 set: Vec::new(),
                 remove: Vec::new(),
+                identity: None,
             },
         })
     }
+}
+
+fn credential_headers() -> impl Iterator<Item = String> {
+    CREDENTIAL_HEADERS.into_iter().map(str::to_owned)
 }
 
 /// A random 128-bit id written as 32 lowercase hexadecimal digits, from the operating system's
@@ -666,15 +696,19 @@ mod tests {
         }
     }
 
+    fn alice() -> Caller {
+        Caller {
+            kind: CallerKind::Token,
+            user: Some("https://issuer#alice".to_owned()),
+            team: Some("blue".to_owned()),
+            org: None,
+            roles: Vec::new(),
+        }
+    }
+
     impl IdentityStage for Fake {
         async fn identify(&self, _check: &CheckInput) -> Result<Identified, Error> {
-            let alice = Caller {
-                kind: CallerKind::Token,
-                user: Some("https://issuer#alice".to_owned()),
-                team: Some("blue".to_owned()),
-                org: None,
-                roles: Vec::new(),
-            };
+            let alice = alice();
             if let Behaviour::Block = self.behaviour {
                 self.log.ran(self.name);
                 return Ok(Identified::Blocked {
@@ -760,7 +794,8 @@ mod tests {
             routed_model: None,
             routed_group: None,
             token: None,
-            api_key: None,
+            credentials: Default::default(),
+            identity: None,
             upgrade: false,
         }
     }
@@ -800,10 +835,16 @@ mod tests {
             )
             .await;
         assert_eq!(outcome.outcome, CheckOutcome::Allowed);
-        let Answer::Allow { set, remove } = &outcome.answer else {
+        let Answer::Allow {
+            set,
+            remove,
+            identity,
+        } = &outcome.answer
+        else {
             panic!("refused");
         };
-        assert!(remove.is_empty());
+        assert_eq!(remove, &["x-api-key", "authorization"]);
+        assert_eq!(identity.as_ref(), Some(&alice()));
         assert_eq!(
             set[0],
             (MODEL_GROUP_HEADER.to_owned(), "group-a".to_owned())
@@ -838,16 +879,24 @@ mod tests {
         let outcome = pipeline(&log, &[])
             .check(&gateway_check("/v1/models", None), now())
             .await;
-        let Answer::Allow { set, remove } = &outcome.answer else {
+        let Answer::Allow {
+            set,
+            remove,
+            identity,
+        } = &outcome.answer
+        else {
             panic!("refused");
         };
         assert_eq!(
             remove,
             &[
-                MODEL_GROUP_HEADER.to_owned(),
-                ROUTED_MODEL_HEADER.to_owned()
+                MODEL_GROUP_HEADER,
+                ROUTED_MODEL_HEADER,
+                "x-api-key",
+                "authorization"
             ]
         );
+        assert_eq!(identity.as_ref(), Some(&alice()));
         assert_eq!(set.len(), 1, "{set:?}");
         assert_eq!(set[0].0, REQUEST_ID_HEADER);
         let record = &log.records()[0];
@@ -876,7 +925,8 @@ mod tests {
             outcome.answer,
             Answer::Allow {
                 set: Vec::new(),
-                remove: Vec::new()
+                remove: Vec::new(),
+                identity: None,
             }
         );
         let record = &log.records()[0];
@@ -971,6 +1021,35 @@ mod tests {
         assert_eq!(record.team.as_deref(), Some("blue"));
         assert_eq!(record.model.as_deref(), Some("model-a"));
         assert_eq!(record.model_group.as_deref(), Some("group-a"));
+    }
+
+    #[tokio::test]
+    async fn a_credential_header_that_signs_nobody_in_is_refused_and_not_recorded() {
+        let sent = CREDENTIAL_HEADERS.map(|name| (name.to_owned(), "no-such-key".to_owned()));
+        let token = crate::check::input::Token {
+            claims: Default::default(),
+            token_type: None,
+        };
+        for (credential, token, recorded) in [
+            (true, None, false),
+            // A verified token names someone, and a request with nothing is as before.
+            (true, Some(token), true),
+            (false, None, true),
+        ] {
+            let log = Log::default();
+            let mut check = gateway_check("/v1/chat/completions", Some("model-a"));
+            check.token = token;
+            if credential {
+                check.credentials =
+                    crate::check::input::Credentials::read(&HashMap::from(sent.clone()));
+            }
+            let outcome = pipeline(&log, &[("identity", Behaviour::Refuse)])
+                .check(&check, now())
+                .await;
+            assert_eq!(refusal(&outcome).reason, "identity");
+            assert_eq!(outcome.outcome, CheckOutcome::Refused, "still counted");
+            assert_eq!(log.records().len(), usize::from(recorded));
+        }
     }
 
     #[tokio::test]

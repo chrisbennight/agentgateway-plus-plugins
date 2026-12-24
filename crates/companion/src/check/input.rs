@@ -8,14 +8,19 @@
 //! - the requested model, in the metadata entry [`MODEL_ENTRY`] as `{'model': ...}`; at the
 //!   gateway check, `{'bodyTooLarge': true}` instead when the body is larger than agentgateway
 //!   holds before choosing a route (`frontendPolicies.http.maxBufferSize`);
-//! - the verified identity, in three metadata entries: [`TOKEN_ENTRY`] (`{'claims': jwt}`, null
-//!   without a verified token), [`TOKEN_TYPE_ENTRY`] (`{'typ': ...}`, left out when the token has
-//!   no type), and [`KEY_ENTRY`] (`{'apiKey': apiKey}`, null without a verified API key);
-//! - the request's path and headers, which every check request carries.
+//! - at the gateway check, the verified token, in two metadata entries: [`TOKEN_ENTRY`]
+//!   (`{'claims': jwt}`, null without a verified token) and [`TOKEN_TYPE_ENTRY`] (`{'typ': ...}`,
+//!   left out when the token has no type);
+//! - at a server check, the caller the gateway check named, in [`SERVER_IDENTITY_ENTRY`]
+//!   (`extauthz.identity`);
+//! - the request's path and headers, which every check request carries. The gateway check reads
+//!   an API key from them: agentgateway passes it on unverified.
 //!
 //! agentgateway drops a request's HTTP/2 upgrade (`Upgrade: h2c`) before any check, so the request
 //! carries on as HTTP/1.1. Any other upgrade it passes on to the server once the checks allow the
 //! request, and the check sees it as an `upgrade` header (see [`CheckInput::upgrade`]).
+
+use std::collections::HashMap;
 
 use envoy_types::ext_authz::v3::pb::CheckRequest;
 use envoy_types::pb::envoy::service::auth::v3::AttributeContext;
@@ -23,6 +28,7 @@ use envoy_types::pb::google::protobuf::value::Kind;
 use envoy_types::pb::google::protobuf::{ListValue, Struct, Value as ProtoValue};
 use serde_json::{Map, Value};
 
+use crate::check::identity::{Caller, KEY_HEADER};
 use crate::{MODEL_GROUP_HEADER, REQUEST_ID_HEADER, ROUTED_MODEL_HEADER};
 
 /// The metadata entry carrying the requested model.
@@ -31,8 +37,12 @@ pub const MODEL_ENTRY: &str = "agw-plus";
 pub const TOKEN_ENTRY: &str = "agw-plus-token";
 /// The metadata entry carrying a verified token's type header.
 pub const TOKEN_TYPE_ENTRY: &str = "agw-plus-token-type";
-/// The metadata entry carrying a verified API key's metadata.
-pub const KEY_ENTRY: &str = "agw-plus-key";
+/// The metadata entry of a server check carrying the caller the gateway check named.
+pub const SERVER_IDENTITY_ENTRY: &str = "agw-plus-identity";
+
+/// The headers that can hold a credential. agentgateway takes a verified token out of
+/// `Authorization`, so what a check still finds in them is unverified.
+pub const CREDENTIAL_HEADERS: [&str; 2] = [KEY_HEADER, "authorization"];
 
 /// The header asking to switch protocols. agentgateway passes header names on in lowercase.
 const UPGRADE_HEADER: &str = "upgrade";
@@ -78,6 +88,41 @@ pub struct Token {
     pub token_type: Option<String>,
 }
 
+/// The request's [`CREDENTIAL_HEADERS`], by name. Their values are secrets, so printing this
+/// shows only which headers were sent.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Credentials(HashMap<String, String>);
+
+impl Credentials {
+    /// The credential headers among `headers`, which are a request's, by lowercase name.
+    pub fn read(headers: &HashMap<String, String>) -> Self {
+        Self(
+            CREDENTIAL_HEADERS
+                .iter()
+                .filter_map(|name| {
+                    let value = headers.get(*name)?;
+                    Some(((*name).to_owned(), value.clone()))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn headers(&self) -> &HashMap<String, String> {
+        &self.0
+    }
+
+    /// Whether the request carried any of them.
+    pub fn sent(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
 /// What one check request says.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckInput {
@@ -102,9 +147,12 @@ pub struct CheckInput {
     /// The group header as the gateway passed it on, if any: the group the gateway check routed
     /// to. Only the server check trusts it, for the same reason.
     pub routed_group: Option<String>,
+    /// The verified token, at the gateway check.
     pub token: Option<Token>,
-    /// A verified API key's metadata.
-    pub api_key: Option<Map<String, Value>>,
+    /// The credential headers, at the gateway check.
+    pub credentials: Credentials,
+    /// The caller the gateway check named, at a server check.
+    pub identity: Option<Caller>,
     /// Whether the request asks to switch to another protocol, such as WebSocket: it carries an
     /// `upgrade` header. A server that accepts the switch turns the connection into a tunnel
     /// whose later traffic no check sees.
@@ -252,10 +300,22 @@ impl CheckInput {
             field(MODEL_ENTRY, "bodyTooLarge").and_then(|value| value.kind.as_ref()),
             Some(Kind::BoolValue(true))
         );
-        let token = attributes.and_then(verified_token);
-        let api_key = match field(KEY_ENTRY, "apiKey").and_then(|value| value.kind.as_ref()) {
-            Some(Kind::StructValue(key)) => Some(struct_to_json(key)),
-            _ => None,
+        // Only the gateway check signs a caller in. A server check takes the caller it named
+        // and reads no credential.
+        let (token, credentials, identity) = match point {
+            Point::Gateway => (
+                attributes.and_then(verified_token),
+                http.map(|http| Credentials::read(&http.headers))
+                    .unwrap_or_default(),
+                None,
+            ),
+            Point::Server { .. } => (
+                None,
+                Credentials::default(),
+                metadata(SERVER_IDENTITY_ENTRY).and_then(|caller| {
+                    serde_json::from_value(Value::Object(struct_to_json(caller))).ok()
+                }),
+            ),
         };
         let image = if point == Point::Gateway && path == "/v1/images/generations" {
             metadata(MODEL_ENTRY).and_then(|data| {
@@ -311,7 +371,8 @@ impl CheckInput {
             routed_model,
             routed_group,
             token,
-            api_key,
+            credentials,
+            identity,
             upgrade,
         })
     }
@@ -440,6 +501,7 @@ pub mod build {
 mod tests {
     use super::build::check_request;
     use super::*;
+    use crate::check::identity::CallerKind;
     use serde_json::json;
 
     #[test]
@@ -455,7 +517,6 @@ mod tests {
                     json!({"claims": {"iss": "https://issuer", "sub": "alice"}}),
                 ),
                 (TOKEN_TYPE_ENTRY, json!({"typ": "at+jwt"})),
-                (KEY_ENTRY, json!({"apiKey": null})),
             ],
         );
         let input = CheckInput::read(&request).expect("readable");
@@ -466,7 +527,8 @@ mod tests {
         let token = input.token.expect("token");
         assert_eq!(token.claims["sub"], "alice");
         assert_eq!(token.token_type.as_deref(), Some("at+jwt"));
-        assert_eq!(input.api_key, None);
+        assert!(!input.credentials.sent());
+        assert_eq!(input.identity, None);
         assert!(!input.upgrade);
     }
 
@@ -511,29 +573,63 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_server_check_with_an_api_key_and_no_token() {
-        let request = check_request(
-            &[(SERVER_CONTEXT, "a-primary")],
-            "/v1/chat/completions",
-            &[],
-            &[
-                (MODEL_ENTRY, json!({"model": "model-a"})),
-                (TOKEN_ENTRY, json!({"claims": null})),
-                (
-                    KEY_ENTRY,
-                    json!({"apiKey": {"team": "blue", "key": "<redacted>"}}),
-                ),
-            ],
-        );
-        let input = CheckInput::read(&request).expect("readable");
+    fn only_the_gateway_check_reads_credentials_and_never_prints_them() {
+        let secret = format!("{}{}", crate::keys::KEY_PREFIX, "0f".repeat(32));
+        let bearer = format!("Bearer {secret}");
+        let headers = [
+            (KEY_HEADER, secret.as_str()),
+            ("authorization", bearer.as_str()),
+            ("x-other", "kept out"),
+        ];
+        let read = |context| {
+            let request = check_request(&[context], "/v1/chat/completions", &headers, &[]);
+            CheckInput::read(&request).expect("readable")
+        };
+        let gateway = read((CHECK_CONTEXT, GATEWAY_CHECK));
+        assert_eq!(gateway.credentials.headers().len(), 2);
+        assert_eq!(gateway.credentials.headers()[KEY_HEADER], secret);
+        let printed = format!("{gateway:?}");
+        assert!(!printed.contains(&secret), "{printed}");
+        assert!(printed.contains(KEY_HEADER), "{printed}");
+        assert!(!read((SERVER_CONTEXT, "a-primary")).credentials.sent());
+    }
+
+    #[test]
+    fn a_server_check_takes_the_caller_the_gateway_check_named_and_nothing_else() {
+        let caller = json!({"kind": "api_key", "user": "key:ci", "team": null, "org": "acme",
+                            "roles": []});
+        let claims = json!({"claims": {"iss": "https://issuer", "sub": "mallory"}});
+        let entries = [(SERVER_IDENTITY_ENTRY, caller), (TOKEN_ENTRY, claims)];
+        let read = |context, metadata: &[(&str, Value)]| {
+            let request = check_request(&[context], "/v1/chat/completions", &[], metadata);
+            CheckInput::read(&request).expect("readable")
+        };
+        let server = read((SERVER_CONTEXT, "a-primary"), &entries);
         assert_eq!(
-            input.point,
-            Point::Server {
-                label: "a-primary".to_owned()
-            }
+            server.identity,
+            Some(Caller {
+                kind: CallerKind::ApiKey,
+                user: Some("key:ci".to_owned()),
+                team: None,
+                org: Some("acme".to_owned()),
+                roles: Vec::new(),
+            })
         );
-        assert_eq!(input.token, None);
-        assert_eq!(input.api_key.expect("key")["team"], "blue");
+        assert_eq!(server.token, None);
+        // The gateway check signs the caller in itself.
+        assert_eq!(
+            read((CHECK_CONTEXT, GATEWAY_CHECK), &entries).identity,
+            None
+        );
+        for broken in [
+            json!({}),
+            json!({"user": "key:ci"}),
+            json!({"kind": "admin", "user": "key:ci", "roles": []}),
+        ] {
+            let entries = [(SERVER_IDENTITY_ENTRY, broken.clone())];
+            let server = read((SERVER_CONTEXT, "a-primary"), &entries);
+            assert_eq!(server.identity, None, "{broken}");
+        }
     }
 
     #[test]

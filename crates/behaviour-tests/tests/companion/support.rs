@@ -4,7 +4,36 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use behaviour_tests::{gateway::http_client, postgres::Postgres, wait::poll_until};
+use companion::check::input::{
+    MODEL_ENTRY, SERVER_CONTEXT, SERVER_IDENTITY_ENTRY, TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
+};
 use deadpool_postgres::Pool;
+
+/// The token type header, read from the raw token, as the example configuration sends it.
+const TOKEN_TYPE_EXPRESSION: &str =
+    r#"unvalidatedJwtPayload("x." + jwt.rawToken.unredacted().split(".")[0] + ".x").typ"#;
+
+/// What an `extAuthz` check with `context` is sent besides the model `entry`, as the example
+/// configuration sends it: the verified token to the gateway check, and the caller that check
+/// named to a server check.
+pub fn check_metadata(context: &serde_json::Value, entry: &str) -> serde_json::Value {
+    let mut metadata = serde_json::json!({MODEL_ENTRY: entry});
+    if context.get(SERVER_CONTEXT).is_some() {
+        metadata[SERVER_IDENTITY_ENTRY] = "extauthz.identity".into();
+    } else {
+        metadata[TOKEN_ENTRY] = "{'claims': jwt}".into();
+        metadata[TOKEN_TYPE_ENTRY] = format!("{{'typ': {TOKEN_TYPE_EXPRESSION}}}").into();
+    }
+    metadata
+}
+
+/// A new API key secret in the form the service makes them, known to nobody.
+pub fn random_secret() -> String {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).expect("random bytes");
+    let random: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}{random}", companion::keys::KEY_PREFIX)
+}
 
 pub async fn wait_until_ready(started: &companion::server::Started) {
     let readyz = format!("http://127.0.0.1:{}/readyz", started.http.port());

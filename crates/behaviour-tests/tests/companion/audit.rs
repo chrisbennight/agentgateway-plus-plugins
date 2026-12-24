@@ -368,7 +368,8 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
 
     use companion::check::input::build::check_request;
     use companion::check::input::{
-        CHECK_CONTEXT, GATEWAY_CHECK, MODEL_ENTRY, SERVER_CONTEXT, TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
+        CHECK_CONTEXT, GATEWAY_CHECK, MODEL_ENTRY, SERVER_CONTEXT, SERVER_IDENTITY_ENTRY,
+        TOKEN_ENTRY, TOKEN_TYPE_ENTRY,
     };
     use companion::{REQUEST_ID_HEADER, ROUTED_MODEL_HEADER};
     use envoy_types::ext_authz::v3::pb::{CheckRequest, HttpResponse};
@@ -399,12 +400,16 @@ async fn no_answered_check_is_missing_from_the_audit_log_across_a_database_resta
             .into_iter()
             .flatten()
             .collect();
+        // The caller the gateway check names, which a server check receives.
+        let identity = json!({"kind": "token", "user": "https://issuer#alice", "team": null,
+                              "org": null, "roles": ["researcher"]});
         let metadata = [
             (
                 TOKEN_ENTRY,
                 json!({"claims": {"iss": "https://issuer", "sub": "alice", "roles": ["researcher"]}}),
             ),
             (TOKEN_TYPE_ENTRY, json!({"typ": "at+jwt"})),
+            (SERVER_IDENTITY_ENTRY, identity),
             (MODEL_ENTRY, json!({"model": model})),
         ];
         check_request(&[context], "/v1/chat/completions", &headers, &metadata)

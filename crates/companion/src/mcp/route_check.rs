@@ -20,14 +20,14 @@ use std::time::{Instant, SystemTime};
 use deadpool_postgres::Pool;
 use envoy_types::ext_authz::v3::pb::CheckResponse;
 use envoy_types::pb::envoy::service::auth::v3::AttributeContext;
-use serde_json::{Map, json};
+use serde_json::json;
 
-use super::{IDENTITY_ENTRY, MCP_POINT, recorded_method};
+use super::{MCP_POINT, recorded_method};
 use crate::Error;
-use crate::check::identity::{Api, Caller, KEY_HEADER, SignInRule};
-use crate::check::input::{json_to_struct, verified_token};
+use crate::check::identity::{Api, Caller, SignInRule};
+use crate::check::input::{CREDENTIAL_HEADERS, verified_token};
 use crate::check::pipeline::{AuditRecord, AuditStage, Identified, Refusal, new_request_id};
-use crate::check::service::{allowed, denied};
+use crate::check::service::{allowed, denied, identity_metadata};
 use crate::config::Config;
 use crate::metrics::{CheckOutcome, Metrics, Point, Stage};
 
@@ -161,9 +161,8 @@ impl<A: AuditStage> RouteCheck<A> {
 
 /// An allowing answer that names the caller and removes the credentials.
 fn named(caller: &Caller) -> CheckResponse {
-    let mut answer = allowed(&[], &[KEY_HEADER.to_owned(), "authorization".to_owned()]);
-    let entries = Map::from_iter([(IDENTITY_ENTRY.to_owned(), json!(caller))]);
-    answer.dynamic_metadata = Some(json_to_struct(&entries));
+    let mut answer = allowed(&[], &CREDENTIAL_HEADERS.map(str::to_owned));
+    answer.dynamic_metadata = Some(identity_metadata(caller));
     answer
 }
 

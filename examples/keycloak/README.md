@@ -302,20 +302,21 @@ agentgateway 1.8.1 in [`token_exchange`](../../crates/behaviour-tests/README.md#
 | Keycloak refused the exchange (a 400 answer, such as `Requested audience not available`) | 400, JSON error type `token_exchange_refused` | 400, `invalid request` | The request's log entry, with `error` `invalid request` only. Keycloak's reason is logged only at debug level, or in Keycloak's own event log. |
 | Keycloak refused the gateway's own client credentials (401 or 403, such as a wrong client secret) | 500, JSON error type `token_exchange_unavailable` | 500, `backend authentication failed` | The request's log entry, with `error` naming the status Keycloak returned (`token exchange returned status 401 Unauthorized`). |
 | Keycloak could not be reached, or answered with a server error | 502, JSON error type `token_exchange_unavailable` | 502, `backend authentication failed` | The request's log entry, with `error` naming the cause (`token exchange request failed: ...` for a connection failure, `token exchange returned status 503 ...` for a server error). |
-| The caller has no token to exchange (an API-key caller) | 400, `invalid request` (left unchanged) | the same | The request's log entry, with `error` `invalid request`. |
+| The caller has no token to exchange (an API-key caller) | 400, JSON error type `token_required` | 400, `invalid request` | The request's log entry, with `error` `invalid request`. |
 
 How the policy tells these apart, and its limits:
 
 - It reads the error agentgateway made for the request (`proxy.error.message`, in CEL). A failed
   exchange that Keycloak could not serve is `backend authentication failed: token exchange ...`,
   which nothing else produces. A refused exchange is only `invalid request`; the policy counts it
-  as a refusal when the caller signed in with a token (`jwt.sub` is set). In agentgateway
-  1.8.1's source, every other gateway-made `invalid request` for such a caller (a malformed host
-  or path) is answered before a route is chosen, so it never reaches the route's policy; the only
-  other cause on these routes is a configuration mistake, reading the redacted `jwt.rawToken`.
+  as a refusal when the caller signed in with a token (`jwt.sub` is set), and as a missing token
+  when not. In agentgateway 1.8.1's source, every other gateway-made `invalid request` (a
+  malformed host or path) is answered before a route is chosen, so it never reaches the route's
+  policy; the only other cause on these routes is a configuration mistake, reading the redacted
+  `jwt.rawToken`.
 - Everything else passes unchanged: answers from model servers (including their errors and
-  streamed replies), refusals from the server check, and the no-token answer. The behaviour test
-  compares them with and without the policy.
+  streamed replies) and refusals from the server check. The behaviour test compares them with and
+  without the policy.
 - agentgateway documents its error messages as subject to change. The behaviour tests check them
   for the pinned release, so an upgrade that changes them fails the tests instead of silently
   leaving callers with the terse answers.

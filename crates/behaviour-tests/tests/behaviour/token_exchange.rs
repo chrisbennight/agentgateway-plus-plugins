@@ -303,8 +303,9 @@ fn chat_request(gateway: &Gateway, group: &str, token: Option<&str>) -> reqwest:
 ///
 /// Without the policy agentgateway answers in plain text: 400 `invalid request` for the first and
 /// 500 or 502 `backend authentication failed` for the others. A request without a token to
-/// exchange (as from an API-key caller, whom sign-in lets through) keeps agentgateway's 400
-/// `invalid request`, without a call to the token endpoint.
+/// exchange (as from an API-key caller, whom sign-in lets through) makes no call to the token
+/// endpoint; agentgateway answers it 400 `invalid request`, which the policy turns into 400
+/// `token_required`.
 ///
 /// The route retries 502 answers, as the example's do, but a failed exchange is not retried: the
 /// token endpoint is asked once per request. Only the failures with a 5xx status are logged at
@@ -425,12 +426,15 @@ async fn a_failed_token_exchange_refuses_the_request_and_tells_refusal_from_unav
         }
     }
 
-    let (status, body) = send(chat_request(&gateway, "no-token", None)).await;
+    let (status, content_type, body) =
+        send_with_type(chat_request(&gateway, "no-token", None)).await;
     assert_eq!(
-        (status, body.as_str()),
-        (StatusCode::BAD_REQUEST, "invalid request"),
-        "no token to exchange"
+        (status, content_type.as_str()),
+        (StatusCode::BAD_REQUEST, "application/json"),
+        "no token to exchange: {body}"
     );
+    let error: Value = serde_json::from_str(&body).expect("a JSON body");
+    assert_eq!(error["error"]["type"], "token_required", "{body}");
     assert!(
         working.exchanges().is_empty(),
         "the token endpoint was asked to exchange no token: {:?}",

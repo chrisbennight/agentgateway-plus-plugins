@@ -141,10 +141,8 @@ const EXAMPLE_PRICES: &[Price] = &[
     ),
 ];
 
-/// The example's placeholder API key entry, whose hash belongs to no key. The end-to-end scenario
-/// replaces it with the hash of a key the test makes up, in the team `support`, which has no
-/// budget, so the key's requests are not refused for the budget alice's chat uses up.
-const EXAMPLE_API_KEY: &str = "keyHash: sha256:0000000000000000000000000000000000000000000000000000000000000000\n        metadata:\n          name: example-batch-job\n          team: ml-platform";
+/// The team of the API keys the scenarios create. It has no budget, so a key's requests are not
+/// refused for the budget alice's chat uses up.
 const API_KEY_TEAM: &str = "support";
 
 /// The audience of the gateway's access tokens, as in the example configuration. It is also the
@@ -586,20 +584,38 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// A made-up API key and the hex SHA-256 digest agentgateway's configuration holds for it.
-fn made_up_api_key() -> (String, String) {
-    use sha2::Digest;
+/// An API key of the companion service's form that it does not know.
+fn unknown_api_key() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("random bytes");
-    let hex = |bytes: &[u8]| {
-        bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
-    let key = format!("agw-plus-test-{}", hex(&bytes));
-    let digest = hex(&sha2::Sha256::digest(key.as_bytes()));
-    (key, digest)
+    let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}{secret}", companion::keys::KEY_PREFIX)
+}
+
+/// Has erin, an administrator, create the API key `key` through the admin API, and returns its
+/// secret.
+async fn create_key(stack: &Stack, key: Value) -> String {
+    let admin = IdentityProvider::discover(stack)
+        .await
+        .admin_token("erin")
+        .await;
+    let created = client()
+        .post(format!(
+            "http://{}/api/v1/keys",
+            stack.published("agentgateway", "9200")
+        ))
+        .bearer_auth(admin)
+        .json(&key)
+        .send()
+        .await
+        .expect("the admin API");
+    assert_eq!(
+        created.status(),
+        StatusCode::CREATED,
+        "the admin API creates the key"
+    );
+    let created: Value = created.json().await.expect("JSON");
+    created["secret"].as_str().expect("the secret").to_owned()
 }
 
 /// A caller's credential, sent in the header the example configuration reads it from.
@@ -679,27 +695,10 @@ fn assert_compose_runs_the_pinned_agentgateway_image() {
 #[ignore = "builds and starts the whole Compose stack; run with the compose CI job"]
 async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     assert_compose_runs_the_pinned_agentgateway_image();
-    let mut stack = Stack::new("stack");
+    let stack = Stack::new("stack");
     stack.build_and_pull();
 
-    // The example configuration, with a made-up API key: every service becomes healthy (or, for
-    // the one-shot services, finishes successfully).
-    let example = provider::gateway_config();
-    // A made-up API key in place of the example's placeholder; only its hash is written.
-    let (api_key, api_key_digest) = made_up_api_key();
-    assert!(
-        example.contains(EXAMPLE_API_KEY),
-        "the example has the placeholder API key"
-    );
-    let configured = example.replacen(
-        EXAMPLE_API_KEY,
-        &format!(
-            "keyHash: sha256:{api_key_digest}\n        metadata:\n          \
-             name: example-batch-job\n          team: {API_KEY_TEAM}"
-        ),
-        1,
-    );
-    stack.gateway_config = Some(write_config(&stack.project, "priced", &configured));
+    // Every service becomes healthy (or, for the one-shot services, finishes successfully).
     stack.up();
     // The chat model's test-only price.
     stack.save_prices(TEST_CHAT_PRICE);
@@ -877,6 +876,11 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
     expected.sort_unstable();
     assert_eq!(charges, expected, "the charges, by request id");
 
+    let api_key = create_key(
+        &stack,
+        json!({"name": "example-batch-job", "team": API_KEY_TEAM}),
+    )
+    .await;
     let sign_in_credentials =
         sign_in_takes_an_access_token_or_an_api_key(&stack, &gateway, &provider, &api_key).await;
 
@@ -940,13 +944,15 @@ async fn the_stack_starts_healthy_serves_the_first_slice_and_is_removed() {
 /// HS256 using the provider's published public key as the shared secret (the algorithm-confusion
 /// attack) names the provider's key and is refused. Tokens the provider cannot be made to sign
 /// (expired, not yet valid, or from another issuer) are signed by the test with its own key and
-/// name the provider's key, so agentgateway checks them against it and refuses them; the behaviour tests show that each of these is refused for its own reason. Tokens are read
-/// only from `Authorization: Bearer` and API keys only from their own header, so a credential sent
-/// in the other's header is refused by agentgateway, and a valid token sent together with a known
-/// key is refused by the companion service. A known API key is accepted: it reaches the chat
-/// model, the example Cedar rule refuses it the KServe model with 403, and its checks are recorded
-/// under its team. Returns every token and key it sent besides the known API key, so the search
-/// for credentials in logs and the database covers them too.
+/// name the provider's key, so agentgateway checks them against it and refuses them; the behaviour
+/// tests show that each of these is refused for its own reason. Tokens are read only from
+/// `Authorization: Bearer` and, beside an identity provider, API keys only from their own header:
+/// a key sent as a token is refused by agentgateway, and a token sent as a key is refused by the
+/// companion service, which also refuses a valid token sent together with a known key. A known API
+/// key is accepted: it reaches the chat model, the example Cedar rule refuses it the KServe model
+/// with 403, and its checks are recorded under its team. Returns every token and key it sent
+/// besides the known API key, so the search for credentials in logs and the database covers them
+/// too.
 async fn sign_in_takes_an_access_token_or_an_api_key(
     stack: &Stack,
     gateway: &str,
@@ -1018,10 +1024,11 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
 
     let cutoff = stack.sql("SELECT coalesce(max(id), 0) FROM audit_log");
     let cutoff = cutoff.trim();
-    let (_, made_up_key) = made_up_api_key();
+    let made_up_key = unknown_api_key();
     use Credential::{Key, Token};
-    // (what, credentials); the first three reach the companion service's check, which refuses a
-    // request signed in two ways; agentgateway refuses the others itself.
+    // (what, credentials). The companion service's check refuses the first three, the unknown key
+    // and the token sent as a key, and records only the first three: a credential in the key
+    // header that signs nobody in is only counted. agentgateway refuses the others itself.
     let refused: [(&str, &[Credential<'_>]); 12] = [
         ("no credential", &[]),
         ("a token that is not an access token", &[Token(&untyped)]),
@@ -1039,7 +1046,7 @@ async fn sign_in_takes_an_access_token_or_an_api_key(
         ("a token from another issuer", &[Token(&other_issuer)]),
         ("a token for another audience", &[Token(&other_audience)]),
         ("an unknown API key", &[Key(&made_up_key)]),
-        // Each credential is read only from its own header.
+        // Beside an identity provider, each credential works only in its own header.
         ("a known API key sent as a token", &[Token(api_key)]),
         ("a valid token sent as an API key", &[Key(&alice)]),
     ];

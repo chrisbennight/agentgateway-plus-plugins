@@ -9,7 +9,8 @@
 //! - `setup`: empty the ledger and give every benchmark user, team, and organization an hourly
 //!   and a weekly budget.
 //! - `load`: send chat requests through the gateways from many concurrent workers and report
-//!   throughput, latency, and status codes over time.
+//!   throughput, latency, and status codes over time. With `--credential api-key` each user signs
+//!   in with an API key of the companion service, which `load` first writes into its database.
 //! - `overspend`: drive one user past a small limit with concurrent requests and measure how far
 //!   spending went over, compared with the cost of requests not yet charged at that moment.
 //! - `verify`: after a run, check that every answered request has its audit records and a charge,
@@ -50,6 +51,10 @@ const MODEL: &str = "bench-model";
 const INPUT_TOKENS: u64 = 500;
 const OUTPUT_TOKENS: u64 = 250;
 const COST_PER_REQUEST_NANOS: i64 = 1_000_000;
+
+/// The start of every API key secret of the companion service, which looks up only values that
+/// have it.
+const KEY_PREFIX: &str = "agwp_";
 
 /// The limit of every budget in the throughput runs: large enough never to be reached.
 const UNREACHABLE_LIMIT_NANOS: i64 = 1_000_000 * NANOS_PER_DOLLAR;
@@ -258,6 +263,76 @@ async fn database(options: &Options) -> Result<tokio_postgres::Client> {
     Ok(client)
 }
 
+/// Writes an API key for each benchmark user into the companion service's database, replacing
+/// any an earlier run wrote, each with an hourly and a weekly budget that is never reached, as
+/// the users who sign in with tokens have. Returns the keys' secrets, which are random and are
+/// stored only as digests.
+async fn create_keys(options: &Options, population: &Population) -> Result<Vec<String>> {
+    let mut client = database(options).await?;
+    let mut secrets = Vec::with_capacity(population.users);
+    let (mut ids, mut teams, mut orgs) = (Vec::new(), Vec::new(), Vec::new());
+    for user in 0..population.users {
+        let mut random = [0_u8; 32];
+        getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+        let random: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        secrets.push(format!("{KEY_PREFIX}{random}"));
+        let (name, team, org) = population.member(user);
+        ids.push(format!("key:{name}"));
+        teams.push(team);
+        orgs.push(org);
+    }
+    let transaction = client.transaction().await?;
+    transaction
+        .execute(
+            "INSERT INTO organizations (id) SELECT DISTINCT unnest($1::text[])
+             ON CONFLICT (id) DO NOTHING",
+            &[&orgs],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO teams (id) SELECT DISTINCT unnest($1::text[])
+             ON CONFLICT (id) DO NOTHING",
+            &[&teams],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO users (id, kind, team_id, org_id, model_access, tool_access)
+             SELECT id, 'key', team, org, true, false
+             FROM unnest($1::text[], $2::text[], $3::text[]) AS k(id, team, org)
+             ON CONFLICT (id) DO NOTHING",
+            &[&ids, &teams, &orgs],
+        )
+        .await?;
+    transaction
+        .execute("DELETE FROM key_secrets WHERE key_id = ANY($1)", &[&ids])
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO key_secrets (hash, key_id, hint)
+             SELECT sha256(convert_to(secret, 'UTF8')), id, right(secret, 4)
+             FROM unnest($1::text[], $2::text[]) AS k(id, secret)",
+            &[&ids, &secrets],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO budgets (owner_kind, owner_id, period_kind, limit_nanos)
+             SELECT 'user', o.id, p.period, $2 FROM unnest($1::text[]) AS o(id)
+             CROSS JOIN (VALUES ('hour'), ('week')) AS p(period)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM budgets b WHERE b.owner_kind = 'user' AND b.owner_id = o.id)",
+            &[&ids, &UNREACHABLE_LIMIT_NANOS],
+        )
+        .await?;
+    transaction.commit().await?;
+    client
+        .batch_execute("ANALYZE users; ANALYZE key_secrets; ANALYZE budgets")
+        .await?;
+    Ok(secrets)
+}
+
 /// Exits successfully if `--url` answers with a success status; used as a container health check.
 async fn probe(options: &Options) -> Result<()> {
     let url = options.text("url", "http://127.0.0.1:9100/ready");
@@ -352,11 +427,11 @@ const MISSING_ID: &str = "answered-without-request-id";
 
 const CHAT_BODY: &str = r#"{"model":"bench-model","messages":[{"role":"user","content":"Hello"}]}"#;
 
-async fn send(client: &reqwest::Client, url: &str, token: &str) -> Outcome {
+async fn send(client: &reqwest::Client, url: &str, sign_in: &(&str, String)) -> Outcome {
     let started = Instant::now();
     let reply = client
         .post(url)
-        .header("authorization", format!("Bearer {token}"))
+        .header(sign_in.0, &sign_in.1)
         .header("content-type", "application/json")
         .body(CHAT_BODY)
         .send()
@@ -434,15 +509,28 @@ async fn load(options: &Options) -> Result<()> {
     let client = http_client(concurrency)?;
     wait_for_gateways(&client, &gateways).await?;
 
-    let signer = Signer::load(&options.keys_dir())?;
-    let tokens: Arc<Vec<String>> = Arc::new(
-        (0..population.users)
-            .map(|user| {
-                let (name, team, org) = population.member(user);
-                signer.token(&name, &team, &org)
-            })
-            .collect::<Result<_>>()?,
-    );
+    // What each user signs in with: the header and its value.
+    let sign_ins: Vec<(&str, String)> = match options.text("credential", "token").as_str() {
+        "token" => {
+            let signer = Signer::load(&options.keys_dir())?;
+            (0..population.users)
+                .map(|user| {
+                    let (name, team, org) = population.member(user);
+                    let token = signer.token(&name, &team, &org)?;
+                    Ok(("authorization", format!("Bearer {token}")))
+                })
+                .collect::<Result<_>>()?
+        }
+        "api-key" => create_keys(options, &population)
+            .await?
+            .into_iter()
+            .map(|secret| ("x-api-key", secret))
+            .collect(),
+        other => {
+            return Err(format!("--credential must be token or api-key, not {other:?}").into());
+        }
+    };
+    let sign_ins = Arc::new(sign_ins);
     let urls: Arc<Vec<String>> = Arc::new(
         gateways
             .iter()
@@ -455,15 +543,15 @@ async fn load(options: &Options) -> Result<()> {
     let mut workers = Vec::with_capacity(concurrency);
     for worker in 0..concurrency {
         let client = client.clone();
-        let tokens = tokens.clone();
+        let sign_ins = sign_ins.clone();
         let urls = urls.clone();
         workers.push(tokio::spawn(async move {
             let mut random = Random::new()?;
             let mut outcomes = Vec::new();
             let url = &urls[worker % urls.len()];
             while Instant::now() < end {
-                let token = &tokens[random.below(tokens.len())];
-                let outcome = send(&client, url, token).await;
+                let sign_in = &sign_ins[random.below(sign_ins.len())];
+                let outcome = send(&client, url, sign_in).await;
                 if Instant::now() >= warmup_end {
                     outcomes.push(outcome);
                 }
@@ -605,19 +693,20 @@ async fn overspend(options: &Options) -> Result<()> {
                 &[&user, &limit_nanos, &UNREACHABLE_LIMIT_NANOS],
             )
             .await?;
-        let token = Arc::new(signer.token(&subject, "overspend-team", "overspend-org")?);
+        let token = signer.token(&subject, "overspend-team", "overspend-org")?;
+        let sign_in = Arc::new(("authorization", format!("Bearer {token}")));
         let started = Instant::now();
         let mut workers = Vec::new();
         for worker in 0..concurrency {
             let client = client.clone();
-            let token = token.clone();
+            let sign_in = sign_in.clone();
             let url = urls[worker % urls.len()].clone();
             workers.push(tokio::spawn(async move {
                 let mut outcomes = Vec::new();
                 // Each worker stops at its first budget refusal: charges only grow, so every
                 // later request would be refused too.
                 while started.elapsed() < Duration::from_secs(120) {
-                    let outcome = send(&client, &url, &token).await;
+                    let outcome = send(&client, &url, &sign_in).await;
                     let status = outcome.status;
                     outcomes.push(outcome);
                     if status == 429 {
