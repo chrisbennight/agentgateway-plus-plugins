@@ -756,12 +756,13 @@ async fn first_key(deployment: &Deployment, page: &Browser, admin: &str, key: &s
     page.dialog("shown once").await;
     let secret = page
         .script(
-            "return document.querySelector('#dialog input.secret').value;",
+            "return document.querySelector('#secret-dialog input.secret').value;",
             json!([]),
         )
         .await;
     let secret = secret.as_str().expect("a secret").to_owned();
-    page.click("//dialog//button[@data-done]").await;
+    page.click("//dialog[@id='secret-dialog']//button[@data-done]")
+        .await;
     page.heading("key:app").await;
 
     let made = api(admin, key, "GET", "/keys/app", None, StatusCode::OK).await;
