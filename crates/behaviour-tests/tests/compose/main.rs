@@ -46,6 +46,7 @@ mod provider;
 mod rolling;
 mod rotation;
 mod sign_in;
+mod small;
 #[allow(dead_code)]
 #[path = "../companion/support.rs"]
 mod support;

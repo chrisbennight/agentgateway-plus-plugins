@@ -1,7 +1,9 @@
 # Operating the stack
 
 How to run the Docker Compose stack day to day: ports, data, secrets, and applying changes. The
-[README](../README.md#quick-start) covers starting it.
+[README](../README.md#quick-start) covers starting it. The deployment with one companion and no
+identity provider has [a guide of its own](../deploy/small/README.md), which covers its ports,
+HTTPS, backups and upgrades.
 
 ## Ports and access
 

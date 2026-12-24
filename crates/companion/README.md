@@ -1639,7 +1639,12 @@ Open `/` or `/dashboard` at the public admin address and sign in with an identit
 [browser sign-in](#browser-sign-in)) or an [API key](#signing-in-with-an-api-key). The dashboard uses the shared session and loads its scripts, fonts, icons and styles
 from this address. Sign out ends the session at both instances.
 
-- Overview shows this month's totals and warnings. Spending lets you choose a retained month
+- Overview shows this month's totals and warnings. For an administrator it first lists what a
+  new deployment still needs: an approved model, a route and price for every approved model, and
+  a key that may use models or MCP tools. The list is read from the records each time and goes
+  away when all of it is done. A route without a price is served, but its use never counts against
+  a budget.
+- Spending lets you choose a retained month
   in the deployment time zone, change how totals are grouped, follow a value to its breakdown
   and download the filtered report as CSV. Finer intervals need their own retained totals.
 - Budgets shows those closest to a limit first. Administrators can change limits and manage

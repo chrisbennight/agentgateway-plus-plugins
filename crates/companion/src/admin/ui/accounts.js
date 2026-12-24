@@ -44,7 +44,27 @@
   }
   const withState = (html,id,states) => states?.has(id) ? html+' '+keyState(states.get(id)) : html;
 
-  async function attention(me) {
+  // What a new deployment still needs before a key can be used. It is read from the records each
+  // time, so nothing about it is stored and it goes away once everything is done.
+  async function checklist(me,registry) {
+    if (!canWrite(me)) return '';
+    const [models,keys] = await Promise.all([registry, all('/keys?limit=500')]);
+    const approved = models.filter(m=>m.status==='approved');
+    const steps = [
+      [approved.length>0, 'models', 'Approve a model',
+        'Add a model group and a model, then approve it.'],
+      [approved.length>0 && approved.every(m=>!m.price_warnings.length), 'models', 'Add prices',
+        'Give each approved model a route and a price. A route without a price is still served, but its use never counts against a budget.'],
+      [keys.some(k=>!k.revoked_at && (k.model_access||k.tool_access)), 'people', 'Create an API key',
+        'Make a key that may use models or MCP tools, for an application or a person.'],
+    ];
+    if (steps.every(([done])=>done)) return '';
+    return `<section class="panel section-gap" aria-label="Get started"><div class="panel-head"><h2>Get started</h2></div>
+      <ol>${steps.map(([done,path,name,help])=>
+        `<li>${link(path,name)} ${done?status('good','Done'):status('pending','To do')}<br><span class="muted">${help}</span></li>`).join('')}</ol></section>`;
+  }
+
+  async function attention(me,registry) {
     const alerts = [];
     const item = (active,path,label) => { if (active) alerts.push(`<li>${link(path,label)}</li>`); };
     if (me.roles.some(r=>read.includes(r))) {
@@ -54,11 +74,12 @@
     }
     if (full(me)) {
       const [models,health,prices,tools,usage] = await Promise.all([
-        all('/models?limit=500'), api('/health'), api('/price-proposals?status=pending&limit=1'),
+        registry, api('/health'), api('/price-proposals?status=pending&limit=1'),
         api('/tool-reviews?limit=1'),api('/unpriced-usage?limit=1')
       ]);
       item(usage.items.length,'unpriced','Unpriced usage');
-      item(models.some(m=>m.price_warnings.length),'models','Missing routes or prices');
+      item(models.some(m=>m.price_warnings.length),'models',
+        'Missing routes or prices (unpriced use never counts against a budget)');
       item(models.some(m=>m.status==='pending'),'models','Models awaiting approval');
       item(prices.items.length,'proposals','Pending price proposals');
       item(tools.items.length,'reviews','Pending tool reviews');
@@ -88,8 +109,10 @@
         ${full(me)?'<option value="">All teams</option>':''}
         ${teams.map(t=>`<option ${t===team?'selected':''} value="${esc(t)}">${esc(teamLabel(t))}</option>`).join('')}
       </select></label>` : '';
-      const [people,models,alerts,states] = await Promise.all([
-        ...[by,'model'].map(d=>all(reportPath({period:'month',by:d,...filter,limit:500}))), attention(me),
+      const registry = full(me) ? all('/models?limit=500') : null;
+      const [people,models,alerts,steps,states] = await Promise.all([
+        ...[by,'model'].map(d=>all(reportPath({period:'month',by:d,...filter,limit:500}))),
+        attention(me,registry), checklist(me,registry),
         by==='user' ? keysListed(me) : null
       ]);
       function panel(items,dimension) {
@@ -101,7 +124,7 @@
       }
       const html = pageHeader('Overview','This month so far',selector) +
         certificate(models.reduce((sum,m)=>sum+Number(m.cost),0),
-          models.reduce((n,m)=>n+m.requests,0),models.filter(m=>m.model).length,'Used this month') +
+          models.reduce((n,m)=>n+m.requests,0),models.filter(m=>m.model).length,'Used this month') + steps +
         `<div class="grid cols-2 section-gap">${panel(people,by)}${panel(models,'model')}</div>` + alerts;
       return {html,bind(root) {
         const picker = $('#overview-team',root);

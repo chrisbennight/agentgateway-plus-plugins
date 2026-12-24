@@ -1,0 +1,550 @@
+# The agentgateway configuration of the small deployment: one gateway for models and tools, with
+# API keys and no identity provider. README.md beside this file is the guide.
+#
+# THIS IS THE ONE FILE YOU EDIT to add a model provider or an MCP server. Model providers go at
+# the end of the file and MCP servers under `targets`. After an edit, run
+# `docker compose restart agentgateway`.
+#
+# A name written with a dollar sign is replaced by that environment variable, also in comments,
+# and agentgateway does not start while one is not set. Every variable in the environment file
+# (.env) is available here.
+#
+# The routes, checks and timeouts are those of examples/agentgateway, without sign-in by an
+# identity provider and token exchange. A test keeps the shared parts equal. The examples
+# explain the rules for editing them; above all, every route to a server keeps the companion's
+# check, and a failed check refuses the request.
+config:
+  # The admin interface has no sign-in, so it listens on the container's loopback address only.
+  adminAddr: 127.0.0.1:15000
+  # Readiness (/healthz/ready) and Prometheus metrics.
+  readinessAddr: 0.0.0.0:15021
+  statsAddr: 0.0.0.0:15020
+  # Tool calls keep no sessions.
+  session:
+    key: disabled
+  logging:
+    format: json
+
+frontendPolicies:
+  http:
+    # The largest request body, tool result or tool list the gateway holds, here 16 MiB. A larger
+    # model request is refused with 413. `COMPANION_MCP_MAX_MESSAGE_BYTES` must be a little larger.
+    maxBufferSize: 16777216
+  accessLog:
+    # Keep admin requests out of the access log.
+    filter: "destination.port != 9200"
+    add:
+      agw_plus.request_id: 'request.headers["x-agw-plus-request-id"]'
+      agw_plus.llm.input_text_tokens: 'llm.inputTextTokens'
+      agw_plus.llm.input_image_tokens: 'llm.inputImageTokens'
+      agw_plus.llm.service_tier: 'llm.serviceTier'
+      agw_plus.api_key.id: "extauthz.identity.kind == 'api_key' ? extauthz.identity.user : null"
+      agw_plus.api_key.team: "extauthz.identity.kind == 'api_key' ? extauthz.identity.team : null"
+    # The companion charges budgets from these usage reports, so only model requests are exported:
+    # not the admin interface, the tools, the live voice connection the companion opens, or the
+    # checks passing through the check relay.
+    otlp:
+      host: otel-collector:4317
+      protocol: grpc
+      filter: "destination.port != 9200 && destination.port != 3100 && destination.port != 9010 && !(source.address == '127.0.0.1' && request.path == '/envoy.service.auth.v3.Authorization/Check')"
+
+# The companion instances, by host name. The second one runs only when you start it (see
+# "Add a second companion" in README.md); while its name does not resolve, checks go to the first.
+workloads:
+- uid: companion-1
+  name: companion-1
+  namespace: default
+  hostname: companion-1
+  workloadIps: []
+  services:
+    default/companion.local: &companion-ports
+      9000: 9000
+      9100: 9100
+      9200: 9200
+- uid: companion-2
+  name: companion-2
+  namespace: default
+  hostname: companion-2
+  workloadIps: []
+  services:
+    default/companion.local: *companion-ports
+services:
+- name: companion
+  namespace: default
+  hostname: companion.local
+  vips: []
+  ports:
+    9000: 9000
+    9100: 9100
+    9200: 9200
+
+# The addresses the gateway listens on. To serve HTTPS, add a `tls` line to `admin`, `default`
+# and `tools` (see "Use HTTPS" in README.md).
+gateways:
+  # The dashboard and the admin API.
+  admin:
+    port: 9200
+  # The check relay: reachable only from inside this container, carrying only the route
+  # `check-relay`, because every request on it is a check the gateway itself sends.
+  checks:
+    port: 9001
+    bindAddress: 127.0.0.1
+  # The companion's connection to the live voice provider. It adds the provider's key and checks
+  # nothing, so it listens only on the network that the gateway and the companion share.
+  voice:
+    port: 9010
+    bindAddress: "$AGW_PLUS_VOICE_ADDRESS"
+  # Tools.
+  tools:
+    port: 3100
+    # Names the method in the body, for the routes of the tools to match. It replaces any value
+    # the caller sent.
+    transformations:
+      request:
+        set:
+          x-agw-plus-mcp-method: "coalesce(json(request.body).method, '')"
+  # Models.
+  default:
+    port: 3000
+    # The gateway check, which runs on every request before a route is chosen. The companion
+    # service finds the caller; refuses a request with no credential, with both a token and a
+    # key, with a token whose type is not an access token (401), or from a blocked caller (403);
+    # asks the Cedar policy service; writes the audit record; and allows the request with the
+    # model's server group and a new request id in headers that replace any the caller sent, plus
+    # the model it routed on (x-agw-plus-model), which each server check compares with the model
+    # agentgateway parsed. The answer also removes `x-api-key` and `Authorization`, and names the
+    # caller in its metadata, which agentgateway keeps on the request as `extauthz`.
+    # A model in no group is refused, a body over `frontendPolicies.http.maxBufferSize` is
+    # refused with 413, and a request that names no model is allowed only on the exact paths
+    # routed to the companion service below.
+    #
+    # The conditions below pass an upload body and the speech and image details to the check for
+    # a verified token, or for a credential that starts like a companion API key (`agwp_`). That
+    # start is public, so it only filters out unrelated values: the companion service looks the
+    # key up before it reads a body, and holds at most 64 MiB of bodies at once.
+    extAuthz:
+      conditional:
+      - condition: "(jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_') || default(request.headers['authorization'], '').matches('^(?i:bearer) +agwp_')) && request.path in ['/v1/audio/transcriptions', '/v1/images/edits'] && 'content-type' in request.headers && request.headers['content-type'].matches('(?i)^multipart/form-data[[:space:]]*;')"
+        includeRequestBody:
+          maxRequestBytes: 16777216
+          packAsBytes: true
+          allowPartialMessage: false
+        host: 127.0.0.1:9001
+        # Refuse the request when the companion service cannot answer: unreachable, failing, or
+        # slower than the timeout. This is agentgateway's default, written out because sign-in
+        # depends on it: never set a failure mode that allows requests.
+        failureMode: deny
+        # The check waits for the audit log's write to the database, so the time allowed must
+        # outlast a brief slowdown there: a caller refused for lack of time gets a 403, as if a
+        # policy had refused, and clients do not try again after that.
+        policies: &check-timeout
+          http:
+            requestTimeout: 2s
+        protocol: &gateway-protocol
+          grpc:
+            context: {check: gateway}
+            # Metadata entries are CEL expressions. The model comes from the body; for KServe the
+            # companion service reads it from the path instead. For speech the entry also carries
+            # the input text, whose characters are charged; for image generation the size,
+            # quality and number of images; for other APIs the service tier the body asks for,
+            # if any. A body larger than the gateway holds
+            # is left out of `request.body`, and the entry then marks it as too large. An API key
+            # needs no entry: the check reads it from the request's headers. The conditions also name
+            # a verified token, which this deployment has none of until it moves to OAuth.
+            metadata:
+              agw-plus: "has(request.body) ? (request.path == '/v1/audio/speech' && (jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_') || default(request.headers['authorization'], '').matches('^(?i:bearer) +agwp_')) ? (size(request.body) <= 16777216 ? {'model': json(request.body).model, 'input': json(request.body).input, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'bodyTooLarge': true}) : request.path == '/v1/images/generations' && (jwt != null || default(request.headers['x-api-key'], '').startsWith('agwp_') || default(request.headers['authorization'], '').matches('^(?i:bearer) +agwp_')) ? {'model': json(request.body).model, 'size': has(json(request.body).size) ? json(request.body).size : 'auto', 'quality': has(json(request.body).quality) ? json(request.body).quality : 'auto', 'n': has(json(request.body).n) ? json(request.body).n : 1, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null} : {'model': json(request.body).model, 'service_tier': has(json(request.body).service_tier) ? json(request.body).service_tier : null}) : {'bodyTooLarge': true}"
+      - host: 127.0.0.1:9001
+        policies: *check-timeout
+        protocol: *gateway-protocol
+      # No `cache`: a cached decision would skip both the decision and the audit record.
+
+routes:
+# Every check goes to a companion instance that answers, tried again on the other when a
+# connection fails, never after an instance has answered.
+- name: check-relay
+  gateways: checks
+  matches:
+  - path: {pathPrefix: /}
+  policies:
+    retry:
+      attempts: 3
+      backoff: 25ms
+      codes: []
+  backends:
+  - service: {name: default/companion.local, port: 9000}
+    policies:
+      http: {version: HTTP/2.0}
+      tcp: &instance-connect {connectTimeout: 50ms}
+      health: &instance-health {eviction: {duration: 2s}}
+
+# The dashboard and the admin API. The companion verifies each session and key itself.
+- name: companion-admin
+  gateways: admin
+  matches:
+  - path: {pathPrefix: /}
+  policies:
+    retry:
+      attempts: 3
+      backoff: 25ms
+      codes: []
+  backends:
+  - service: {name: default/companion.local, port: 9200}
+    policies:
+      tcp: *instance-connect
+      health: *instance-health
+
+# Live voice and the requests that name no model: the model list and KServe's server-level paths.
+- name: companion-paths
+  matches:
+  - path: {exact: /v1/realtime}
+  - path: {exact: /v1/models}
+  - path: {exact: /models}
+  - path: {exact: /v2}
+  - path: {exact: /v2/health/live}
+  - path: {exact: /v2/health/ready}
+  policies:
+    retry:
+      attempts: 3
+      backoff: 25ms
+      codes: []
+      condition: "'x-agw-plus-starting' in response.headers"
+  backends:
+  - service: {name: default/companion.local, port: 9100}
+    policies:
+      tcp: *instance-connect
+      health: *instance-health
+
+# The live voice provider, reached only by the companion, which has already checked the caller.
+# Live voice is off until the environment file names its model (see "Live voice" in README.md).
+- name: live-voice
+  gateways: voice
+  matches:
+  - path: {exact: /v1/realtime}
+  policies:
+    # The provider expects its own host name.
+    urlRewrite:
+      authority: {full: api.openai.com}
+    backendAuth: {key: "$OPENAI_API_KEY"}
+    backendTLS: {}
+  backends:
+  - host: api.openai.com:443
+
+# Tools, on port 3100 at /mcp. Callers send an API key in `x-api-key` or `Authorization: Bearer`.
+- name: tools
+  gateways: tools
+  matches:
+  - path: {exact: /mcp}
+  policies:
+    # The companion finds out who is calling, and refuses a request that has no valid token or key
+    # or has both. It removes the token or key, so neither reaches a server.
+    extAuthz: &who
+      host: 127.0.0.1:9001
+      # When the companion cannot answer, refuse the request, with a status that clients do not
+      # take for a failed sign-in.
+      failureMode: {denyWithStatus: 503}
+      policies:
+        http: {requestTimeout: 2s}
+      protocol:
+        grpc:
+          context: {check: mcp}
+    # Every request here has passed sign-in. agentgateway answers GET and DELETE on /mcp with 405,
+    # because there are no sessions, and `directResponse` below answers every POST that no server
+    # should see. A refusal here is a 403, which clients take for a failed sign-in.
+    authorization: &transport
+      rules:
+      - allow: |-
+          request.method == 'GET' ||
+          (request.method in ['DELETE', 'POST'] && request.path == '/mcp')
+    # What the gateway answers itself. Only `initialize`, `tools/list` and `tools/call` go on to a
+    # server. The first matching entry answers, and the last two match every other method, so a
+    # method that is not listed never reaches a server.
+    directResponse: &gateway-answers
+      conditional:
+      # Larger than `maxBufferSize`, so the entries below could not read it.
+      - condition: request.method == 'POST' && !has(request.body)
+        status: 413
+      # A session ID left over from another gateway. 404 tells the client to start again.
+      - condition: request.method == 'POST' && 'mcp-session-id' in request.headers
+        status: 404
+        headers: &json {content-type: "'application/json'"}
+        bodyExpression: "toJson({'jsonrpc': '2.0', 'id': null, 'error': {'code': -32001, 'message': 'Session not found'}})"
+      - condition: request.method == 'POST' && coalesce(json(request.body).method, '') == ''
+        status: 400
+        headers: *json
+        bodyExpression: "toJson({'jsonrpc': '2.0', 'id': null, 'error': {'code': -32600, 'message': 'Send one JSON-RPC request or notification at a time'}})"
+      # Notifications need no answer, and no server has a session to apply them to.
+      - condition: |-
+          request.method == 'POST' && coalesce(json(request.body).id, null) == null &&
+          json(request.body).method.startsWith('notifications/')
+        status: 202
+      - condition: request.method == 'POST' && coalesce(json(request.body).id, null) == null
+        status: 400
+        headers: *json
+        bodyExpression: "toJson({'jsonrpc': '2.0', 'id': null, 'error': {'code': -32600, 'message': 'The request needs an id'}})"
+      # The first request of a 2026-07-28 client. If the servers answered it, one that supports only
+      # older versions, or answers 404 as a proxy does for a stopped app, would make agentgateway
+      # tell the client that no server here knows 2026-07-28.
+      - condition: request.method == 'POST' && json(request.body).method == 'server/discover'
+        status: 200
+        headers: *json
+        bodyExpression: |-
+          toJson({'jsonrpc': '2.0', 'id': json(request.body).id, 'result': {
+            'resultType': 'complete', 'supportedVersions': ['2026-07-28'],
+            'capabilities': {'tools': {}}, 'ttlMs': 0, 'cacheScope': 'private'}})
+      # Protocol 2026-07-28 has no ping.
+      - condition: |-
+          request.method == 'POST' && json(request.body).method == 'ping' &&
+          coalesce(request.headers['mcp-protocol-version'], '') != '2026-07-28'
+        status: 200
+        headers: *json
+        bodyExpression: "toJson({'jsonrpc': '2.0', 'id': json(request.body).id, 'result': {}})"
+      # agentgateway tells clients it has prompts and resources, so clients ask for them. This
+      # gateway serves tools only, so the lists are empty.
+      - condition: |-
+          request.method == 'POST' &&
+          json(request.body).method in ['prompts/list', 'resources/list', 'resources/templates/list']
+        status: 200
+        headers: *json
+        bodyExpression: |-
+          toJson({'jsonrpc': '2.0', 'id': json(request.body).id, 'result':
+            {{'prompts/list': 'prompts', 'resources/list': 'resources',
+              'resources/templates/list': 'resourceTemplates'}[json(request.body).method]: []}.merge(
+              coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28'
+              ? {'resultType': 'complete', 'ttlMs': 0, 'cacheScope': 'private'} : {})})
+      # Any other method. Older clients take 404 to mean that their session ended, so they get
+      # the same error with status 200.
+      - condition: |-
+          request.method == 'POST' &&
+          !(json(request.body).method in ['initialize', 'tools/list', 'tools/call']) &&
+          coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28'
+        status: 404
+        headers: *json
+        bodyExpression: &method-not-found "toJson({'jsonrpc': '2.0', 'id': json(request.body).id, 'error': {'code': -32601, 'message': 'Method not found'}})"
+      - condition: |-
+          request.method == 'POST' &&
+          !(json(request.body).method in ['initialize', 'tools/list', 'tools/call'])
+        status: 200
+        headers: *json
+        bodyExpression: *method-not-found
+    # These two apply when a list or a handshake fails as a whole. An expression that reads
+    # `response.body` makes agentgateway hold every answer on the route until it is complete, so
+    # this must stay off the route for tool calls, which would lose their progress messages.
+    transformations: &list-answers
+      response:
+        metadata:
+          # Every server failed, and one refused the credential the gateway uses for it. Clients
+          # take a 401 or 403 for a failed sign-in at this address, so they get a 502 instead,
+          # without that server's own sign-in challenge.
+          refused: |-
+            response.code in [401, 403] &&
+            !(coalesce(proxy.error.reason, '') in ['JwtAuth', 'ExtAuth', 'Authorization'])
+        set:
+          ":status": "metadata.refused ? 502 : response.code"
+          content-type: "metadata.refused ? 'application/json' : response.headers['content-type']"
+          www-authenticate: "metadata.refused ? null : response.headers['www-authenticate']"
+        # For older clients, agentgateway sends a handshake of its own before `tools/list`. When
+        # that is refused, the answer carries its id, 0, and the client would wait for an answer
+        # to its own id until it times out. Put the client's id back.
+        body: |-
+          metadata.refused
+          ? toJson({'jsonrpc': '2.0', 'id': coalesce(json(request.body).id, null), 'error': {'code': -32603, 'message':
+              'No MCP server is available. At least one refused the credential the gateway uses for it. An administrator needs to check it.'}})
+          : (coalesce(json(request.body).method, '') == 'tools/list' &&
+             coalesce(request.headers['mcp-protocol-version'], '') != '2026-07-28' &&
+             coalesce(json(response.body).id, json(request.body).id) != json(request.body).id
+             ? toJson(json(response.body).merge({'id': json(request.body).id})) : null)
+    mcpGuardrails: &checks
+      processors:
+      # Every method that `directResponse` does not answer must be in one of these two entries.
+      - kind: remote
+        host: 127.0.0.1:9001
+        # When the companion cannot answer, refuse the request. This is not the backend's
+        # `failureMode` below, which only decides what happens when an MCP server fails.
+        failureMode: failClosed
+        methods: {tools/call: request}
+        metadata: &metadata
+          # The caller, as the check above answered it.
+          identity: extauthz.identity
+          # Tells the companion about `prefixMode: always` below. Set both or neither.
+          namesPrefixed: 'true'
+        policies:
+          # How long the gateway waits for the check of one call before it refuses the call. It covers
+          # sending the arguments to the companion, the policy's answer and the audit record, not the
+          # tool's own work. A check usually takes milliseconds; arguments of several megabytes or a
+          # slow disk under the audit log take longer.
+          http: {requestTimeout: 2s}
+      # Checking a list of thousands of tools takes longer than checking a call.
+      - kind: remote
+        host: 127.0.0.1:9001
+        failureMode: failClosed
+        methods: {initialize: request, tools/list: full}
+        metadata: *metadata
+        policies:
+          http: {requestTimeout: 10s}
+    # How long a server that has started its answer may be silent. After that the whole list
+    # fails, with the other servers' tools. Lower fails sooner, but also fails a list that a
+    # healthy server is slow to put together. Clients give up after 30 s.
+    timeout: &list-silence {responseIdleTimeout: 20s}
+  backends:
+  - policies: &list-limit
+      # How long each server has to begin its answer to a request before it is left out. A list
+      # takes older clients up to three times this long when a server hangs, and the checks above
+      # come on top. Clients give up after 30 s, so above 9 s one hung server costs them every tool.
+      # Lower gives them the other tools sooner, but leaves out healthy servers that are slow to
+      # wake up.
+      http: {requestTimeout: 8s}
+    mcp: &servers
+      statefulMode: stateless
+      # Puts the server's name before every tool name, as in `tickets_read`, also when there is one
+      # server. So no tool is renamed when you add a second one.
+      prefixMode: always
+      # When a server fails, leave out its tools and keep serving the others. This allows
+      # nothing past the access check, which has its own `failureMode` above.
+      failureMode: failOpen
+      # Your MCP servers, once for both routes; callers see each tool as <name>_<tool>. Add one
+      # entry for each server, for example:
+      #   - name: tickets
+      #     mcp: {host: https://tickets.example.com/mcp}
+      #     policies:
+      #       backendTLS: {}
+      #       backendAuth: {key: "<dollar sign><the name of a variable in .env>"}
+      targets: []
+- name: tool-calls
+  gateways: tools
+  matches:
+  - path: {exact: /mcp}
+    headers:
+    - name: x-agw-plus-mcp-method
+      value: {exact: tools/call}
+  policies:
+    extAuthz: *who
+    authorization: *transport
+    directResponse: *gateway-answers
+    mcpGuardrails: *checks
+    # A failed server gives a bare HTTP error that does not say which server failed, and for an
+    # older client it can carry the id of agentgateway's own handshake, which makes some clients
+    # drop the connection. Turn it into a result of the caller's own request that names the server.
+    # Unchanged are successful answers, sign-in failures (a caller whose token has expired must
+    # sign in again), a refusal by `directResponse`, and a 400 or 422 in which a 2026-07-28 server
+    # says what is wrong with the call. A 404 is not among them, because many web frameworks and
+    # proxies answer a missing app with a 404 in JSON. Do not read `response.body` here (see the `tools` route).
+    transformations: &failed-server
+      request:
+        metadata:
+          # Only requests that passed sign-in get this far.
+          server: mcp.tool.target
+      response:
+        metadata:
+          # The server that failed and its status, or null.
+          failure: |-
+            response.code >= 400 && coalesce(metadata.server, '') != '' &&
+            !(coalesce(proxy.error.reason, '') in ['JwtAuth', 'ExtAuth']) &&
+            !('mcp-session-id' in request.headers) && coalesce(json(request.body).id, null) != null &&
+            !(response.code in [400, 422] &&
+              coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28' &&
+              coalesce(response.headers['content-type'], '').startsWith('application/json'))
+            ? {'server': metadata.server, 'status': response.code} : null
+        set:
+          ":status": "metadata.failure == null ? response.code : 200"
+          content-type: "metadata.failure == null ? response.headers['content-type'] : 'application/json'"
+          # A server's own sign-in challenge is meant for the gateway. A client would follow it.
+          www-authenticate: "metadata.failure == null ? response.headers['www-authenticate'] : null"
+        body: |-
+          metadata.failure == null ? null : toJson({
+            'jsonrpc': '2.0', 'id': json(request.body).id, 'result': {
+              'isError': true,
+              'content': [{'type': 'text', 'text':
+                'The MCP server "' + metadata.failure.server + (metadata.failure.status in [401, 403]
+                ? '" refused the credential the gateway uses for it (HTTP status ' + string(metadata.failure.status) +
+                  '). An administrator needs to check that credential.'
+                : metadata.failure.status in [400, 404, 422]
+                ? '" answered with HTTP status ' + string(metadata.failure.status) +
+                  '. It may have refused the arguments of this call, or it may be failing.'
+                : '" is unavailable or did not answer correctly (HTTP status ' + string(metadata.failure.status) +
+                  '). The tool may not have run.') + ' Other servers are not affected.'}]
+            }.merge(coalesce(request.headers['mcp-protocol-version'], '') == '2026-07-28'
+              ? {'resultType': 'complete'} : {})})
+  backends:
+  - policies: &call-limit
+      # How long a tool may take to begin its answer. Without this, agentgateway stops at 10 s.
+      http: {requestTimeout: 600s}
+    mcp: *servers
+
+# Model providers. Each is one route for one model group: add the group in the dashboard under
+# the same name, then its models, and give each model a route whose server label is the label in
+# `context: {server: ...}` below. Append more providers at the end of this file.
+
+# The group `openai`, with the key OPENAI_API_KEY of the environment file.
+- name: group-openai
+  matches:
+  - path: {pathPrefix: /v1/}
+    headers:
+    - name: x-agw-plus-model-group
+      value: {exact: openai}
+  policies:
+    retry: &retry-server-errors
+      attempts: 2
+      codes: [500, 502, 503, 504]
+    ai: &openai-paths
+      routes:
+        /v1/chat/completions: completions
+        /v1/responses: responses
+        /v1/images/generations: detect
+        /v1/images/edits: detect
+        /v1/audio/speech: detect
+        /v1/audio/transcriptions: detect
+        /v1/embeddings: embeddings
+        /v1/messages: messages
+  backends:
+  - ai:
+      groups:
+      - providers:
+        - name: openai
+          provider:
+            openAI: {}
+          policies:
+            backendAuth: {key: "$OPENAI_API_KEY"}
+            # The check before every attempt on this server: the access rules decide for this
+            # server, and every budget of the caller must have money left.
+            extAuthz:
+              host: 127.0.0.1:9001
+              failureMode: deny
+              policies: &server-timeout
+                http:
+                  requestTimeout: 2s
+              protocol:
+                grpc:
+                  context: {server: openai}
+                  metadata:
+                    agw-plus: &llm-model-entry "{'model': llm.requestModel}"
+                    agw-plus-identity: &identity-entry "extauthz.identity"
+
+# The group `anthropic`, with the key ANTHROPIC_API_KEY of the environment file.
+- name: group-anthropic
+  matches:
+  - path: {pathPrefix: /v1/}
+    headers:
+    - name: x-agw-plus-model-group
+      value: {exact: anthropic}
+  policies:
+    retry: *retry-server-errors
+    ai: *openai-paths
+  backends:
+  - ai:
+      groups:
+      - providers:
+        - name: anthropic
+          provider:
+            anthropic: {}
+          policies:
+            backendAuth: {key: "$ANTHROPIC_API_KEY"}
+            extAuthz:
+              host: 127.0.0.1:9001
+              failureMode: deny
+              policies: *server-timeout
+              protocol:
+                grpc:
+                  context: {server: anthropic}
+                  metadata:
+                    agw-plus: *llm-model-entry
+                    agw-plus-identity: *identity-entry

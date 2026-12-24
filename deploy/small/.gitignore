@@ -1,0 +1,2 @@
+# Backups of the database, made as README.md says. They hold the audit records.
+*.dump

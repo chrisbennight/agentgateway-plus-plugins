@@ -480,7 +480,7 @@ Screens and the tasks each serves.
 | Screen | Purpose | Tasks |
 |---|---|---|
 | **Sign-in** | With an identity provider, straight to it. Without one, and after signing out, a page with a field for an API key, and the provider's button if there is one. | PA-1 |
-| **Overview** | This period's spending, top teams and models, and items needing attention: unpriced usage, completeness warnings, pending price proposals, failing sources, models pending approval, pending tool reviews, budgets over a threshold, lost-report alerts. | PA-2, PA-5, TL-1 |
+| **Overview** | For an admin, until a new deployment is set up, what is left to do: approve a model, give approved models prices, and create a key that may use models or tools, with a note that unpriced use never counts against a budget. The list is read from the records and goes away when all three are done. This period's spending, top teams and models, and items needing attention: unpriced usage, completeness warnings, pending price proposals, failing sources, models pending approval, pending tool reviews, budgets over a threshold, lost-report alerts. | PA-2, PA-5, TL-1 |
 | **Spending** | Spending by user, team, organization, model, route and group over time, with drill-down and CSV export. | PA-2, TL-1, FV-1 |
 | **Budgets** | Every budget with use and reset time; create, change and remove; defaults for new owners; export and import. | PA-3, TL-2 |
 | **People and teams** | People, API keys, teams and organizations; each with budgets, spending, recent requests and block control. A person's or key's page shows its team's budgets beside its own. New teams and keys, and every change to a key, start here. | PA-12, TL-2, TL-3, KEY-8 |
@@ -544,7 +544,9 @@ with the design artwork). The design review must fix two known weaknesses before
   dashboard. Restarting or upgrading one at a time refuses no requests (as today). The only
   exception is the upgrade from 1.x to the next major version: requests to model and MCP servers,
   also those of people who sign in, may be refused until both the companion and the gateway file
-  are changed.
+  are changed. The small deployment without an identity provider ([deploy/small](../../deploy/small/README.md))
+  starts with one instance and refuses requests while it is down, unless a second one is added; two
+  instances remain the recommendation for production.
 - **NFR-7** Data changes (prices, models, groups, budgets, roles, permissions) need no restart and
   apply on every instance within about a second.
 - **NFR-8** A failing price source, roll-up job or charging problem never affects request checks.

@@ -1,0 +1,209 @@
+# A small deployment with API keys and no identity provider: one companion service, PostgreSQL,
+# the Cedar access rule service, the usage collector, and one agentgateway for models and tools.
+# README.md beside this file is the guide. Run every command in this folder:
+#
+#   cp .env.example .env    # then edit .env
+#   docker compose up --wait
+#
+# The images, code and access rules are those of the example stack (../../compose.yaml); only
+# the settings differ. A single instance of each service gives up what two of the companion
+# give the example stack: while it restarts, is upgraded or fails, requests are refused.
+name: agw-plus-small
+
+# The images pinned by digest here are those of ../../compose.yaml; a test keeps them the same.
+services:
+  # Runs once at each start. It gives the gateway and the collector, whose images have no shell,
+  # a small HTTP client for their health checks, gives the collector's queue volume to the
+  # collector's user, and copies the certificate in certs/, if there is one, to where the
+  # gateway's user can read it, so that the key on this computer can stay private.
+  volume-setup:
+    image: docker.io/library/busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
+    network_mode: none
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        cp /bin/busybox /probe/busybox
+        chown 10001:10001 /queue
+        rm -f /tls/*
+        for file in /certs/*.pem; do
+          if [ -f "$$file" ]; then cp "$$file" /tls/; fi
+        done
+        chown -R 65532:65532 /tls
+        chmod 500 /tls
+    volumes:
+      - probe:/probe
+      - collector-queue:/queue
+      - ./certs:/certs:ro
+      - tls:/tls
+
+  # The data of the deployment: identities, keys, budgets, prices, the audit log and spending.
+  # Back it up (README.md, "Back up and restore").
+  postgres:
+    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: companion
+      POSTGRES_DB: companion
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    networks: [companion-private]
+    healthcheck:
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "companion", "--dbname", "companion"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  cedar-pdp:
+    image: ${AGW_PLUS_CEDAR_PDP_IMAGE:?set AGW_PLUS_CEDAR_PDP_IMAGE in .env to the Cedar policy service image of the release}
+    restart: unless-stopped
+    environment:
+      CEDAR_PDP_URL: http://cedar-pdp:8180
+      CEDAR_PDP_SCHEMA: /etc/cedar-pdp/schema.cedarschema
+      CEDAR_PDP_POLICIES: /etc/cedar-pdp/policies
+    # The rules of this folder, checked against the schema of the examples.
+    volumes:
+      - ./cedar/policies:/etc/cedar-pdp/policies:ro
+      - ../../examples/cedar/schema.cedarschema:/etc/cedar-pdp/schema.cedarschema:ro
+    networks: [companion-private]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/cedar-pdp", "--health-check"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  companion-1: &companion
+    image: ${AGW_PLUS_COMPANION_IMAGE:?set AGW_PLUS_COMPANION_IMAGE in .env to the companion image of the release}
+    restart: unless-stopped
+    # The companion service takes its settings from these variables and no file (see "Settings"
+    # in ../../crates/companion/README.md).
+    environment:
+      COMPANION_DATABASE_URL: postgres://companion@postgres:5432/companion
+      COMPANION_DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Small enough for a second instance beside this one within PostgreSQL's 100 connections.
+      COMPANION_DATABASE_POOL_SIZE: "16"
+      COMPANION_DATABASE_AUDIT_WRITERS: "4"
+      COMPANION_DATABASE_CHARGE_POOL_SIZE: "4"
+      COMPANION_LISTEN_CHECKS: 0.0.0.0:9000
+      COMPANION_LISTEN_COST_REPORTS: 0.0.0.0:4317
+      COMPANION_LISTEN_HTTP: 0.0.0.0:9100
+      COMPANION_ADMIN_LISTEN: 0.0.0.0:9200
+      # The address people open the dashboard at.
+      COMPANION_ADMIN_RESOURCE: ${AGW_PLUS_ADMIN_URL:-http://127.0.0.1:9200}
+      COMPANION_POLICY_URL: http://cedar-pdp:8180
+      COMPANION_BUDGETS_TIME_ZONE: ${AGW_PLUS_TIME_ZONE:-UTC}
+      # Live voice is on once .env names its model. The companion connects to the gateway's
+      # private listener, which adds the provider's key.
+      COMPANION_LIVE_VOICE_MODEL: ${AGW_PLUS_LIVE_VOICE_MODEL:-}
+      COMPANION_LIVE_VOICE_ENDPOINT: ${AGW_PLUS_LIVE_VOICE_MODEL:+ws://${AGW_PLUS_VOICE_PREFIX:-10.213.77}.10:9010/v1/realtime}
+    networks:
+      companion-private: {}
+      gateway-private:
+        aliases: [companion]
+      voice: {}
+      admin-edge: {}
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/companion", "--ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      postgres:
+        condition: service_healthy
+      cedar-pdp:
+        condition: service_healthy
+
+  # A second instance, started only when .env has COMPOSE_PROFILES=second-companion (README.md,
+  # "Add a second companion").
+  companion-2:
+    <<: *companion
+    profiles: [second-companion]
+
+  # Keeps each usage report on disk until the companion service has charged it.
+  otel-collector:
+    image: docker.io/otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+    restart: unless-stopped
+    volumes:
+      - ../compose/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - collector-queue:/var/lib/otelcol/queue
+      - probe:/probe:ro
+    networks: [gateway-private]
+    healthcheck:
+      test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:13133/"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      volume-setup:
+        condition: service_completed_successfully
+      companion-1:
+        condition: service_healthy
+
+  agentgateway:
+    # Must equal deploy/agentgateway.image; a test keeps them the same.
+    image: ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
+    restart: unless-stopped
+    command: ["--file", "/etc/agentgateway/config.yaml"]
+    # Every variable in .env reaches the gateway, so that gateway.yaml can name the key of a
+    # provider or server you add. The database password is taken out again.
+    env_file: [.env]
+    environment:
+      POSTGRES_PASSWORD: ""
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AGW_PLUS_VOICE_ADDRESS: ${AGW_PLUS_VOICE_PREFIX:-10.213.77}.10
+    volumes:
+      - ${AGW_PLUS_GATEWAY_CONFIG:-./gateway.yaml}:/etc/agentgateway/config.yaml:ro
+      - tls:/etc/agentgateway/certs:ro
+      - probe:/probe:ro
+    # On this computer only, unless .env sets AGW_PLUS_BIND_ADDRESS (README.md, "Use HTTPS").
+    ports:
+      - ${AGW_PLUS_BIND_ADDRESS:-127.0.0.1}:${AGW_PLUS_GATEWAY_PORT:-3000}:3000
+      - ${AGW_PLUS_BIND_ADDRESS:-127.0.0.1}:${AGW_PLUS_MCP_PORT:-3100}:3100
+      - ${AGW_PLUS_BIND_ADDRESS:-127.0.0.1}:${AGW_PLUS_ADMIN_PORT:-9200}:9200
+    # A model or tool server that runs on this computer is at host.docker.internal.
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    networks:
+      edge: {}
+      gateway-private: {}
+      voice:
+        ipv4_address: ${AGW_PLUS_VOICE_PREFIX:-10.213.77}.10
+    healthcheck:
+      test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:15021/healthz/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      volume-setup:
+        condition: service_completed_successfully
+      companion-1:
+        condition: service_healthy
+      otel-collector:
+        condition: service_healthy
+
+networks:
+  # The published ports, and outgoing requests to model providers and MCP servers.
+  edge: {}
+  gateway-private:
+    internal: true
+  companion-private:
+    internal: true
+  # The gateway's live voice listener and the companion only.
+  voice:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${AGW_PLUS_VOICE_PREFIX:-10.213.77}.0/28
+          # Docker gives the companion an address from this range; the gateway's is outside it.
+          ip_range: ${AGW_PLUS_VOICE_PREFIX:-10.213.77}.0/29
+  # The companion's outgoing requests, to price lists and later an identity provider.
+  admin-edge: {}
+
+volumes:
+  postgres-data:
+  collector-queue:
+  probe:
+  tls:

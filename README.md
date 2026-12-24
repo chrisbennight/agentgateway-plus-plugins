@@ -71,6 +71,10 @@ budget.
 
 ## Quick start
 
+For a deployment of your own on one computer, with API keys and no identity provider, follow the
+[small deployment](deploy/small/README.md). The demo below shows the full stack, with sign-in at an
+identity provider.
+
 You need Git, Docker with Compose and internet access. Ports 3000, 8080 and 9200 on `127.0.0.1` must
 be free, and 3100 for the tools. No model account or GPU is needed.
 
@@ -258,6 +262,7 @@ per-key budgets and rules are enough, run agentgateway alone.
 
 | Task | Where to look |
 |---|---|
+| Run it without an identity provider | [A small deployment](deploy/small/README.md), from checkout to a working key |
 | Connect clients | [curl, Python and MCP clients](examples/clients/README.md), [sign-in and token exchange with Keycloak](examples/keycloak/README.md) |
 | Write access rules | [Examples](examples/cedar/README.md), [how the policy service decides](crates/cedar-pdp/README.md) |
 | Serve models | [Gateway configuration](examples/agentgateway/README.md), [model groups](crates/companion/README.md#model-groups) |

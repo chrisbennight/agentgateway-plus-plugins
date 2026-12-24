@@ -44,7 +44,9 @@
     // A model belongs to a group, so without one there is nothing to add a model to.
     const hasGroups = groups.length > 0;
     const actions = editable ? button('group','Add group',!hasGroups) + (hasGroups ? button('model','Add model',true) : '') : '';
-    const html = pageHeader('Models', 'Review models, their routes and current rates in US dollars.', actions) +
+    const unpriced = models.some(m => m.price_warnings.some(w => w.reason !== 'no_route'))
+      ? '<p>' + status('warning', 'No price') + ' A route without a price is served, but its use never counts against a budget.</p>' : '';
+    const html = pageHeader('Models', 'Review models, their routes and current rates in US dollars.', actions) + unpriced +
       table('Registry', ['Model / group','Status','Provider routes','Current rates', ...(editable ? ['Actions'] : [])],
         models.flatMap((m,i) => (m.routes.length ? m.routes : [null]).map(r => [
           stack(esc(m.name),esc(m.group)),

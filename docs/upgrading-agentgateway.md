@@ -12,7 +12,9 @@ upgrades it automatically.
   `ghcr.io/agentgateway/agentgateway:v1.8.1@sha256:...`. The tag records the version; the digest is
   what Docker runs, so a tag moved on the registry changes nothing here.
 - [`compose.yaml`](../compose.yaml) repeats the same reference, because Compose cannot read it from
-  a file. The test `compose_runs_the_pinned_agentgateway_image` fails if the two differ.
+  a file. The test `compose_runs_the_pinned_agentgateway_image` fails if the two differ. The
+  [small deployment](../deploy/small/README.md) repeats it too, in `deploy/small/compose.yaml`;
+  the test `the_small_deployment_runs_the_pinned_images` fails if it differs from `compose.yaml`.
 - The behaviour tests, the ledger benchmark, and the CI signature check all read
   `deploy/agentgateway.image`.
 - The companion keeps the release's built-in price list, which a new deployment can import as
@@ -112,8 +114,8 @@ Run each command from the repository root. `NEW` is the release tag being consid
    ```
 
    Write `ghcr.io/agentgateway/agentgateway:$NEW@<digest>` into `deploy/agentgateway.image` and
-   the services `agentgateway` and `agentgateway-mcp` in `compose.yaml`, then verify the signature
-   again (step 3).
+   the services `agentgateway` and `agentgateway-mcp` in `compose.yaml` and `agentgateway` in
+   `deploy/small/compose.yaml`, then verify the signature again (step 3).
 
    Always by hand, on the same branch: replace the built-in price list with the new release's and pin its
    checksum, and set `BUILT_IN_RELEASE` in `crates/companion/src/admin/proposals.rs` to `$NEW`:
